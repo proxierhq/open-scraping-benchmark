@@ -1,0 +1,108 @@
+name: proxier-bench-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: proxier-bench-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-proxier}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-proxier_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-proxier}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - proxier-bench-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    cpus: "1.0"
+    mem_limit: 512m
+    networks:
+      - proxier-bench-net
+
+  bench-init:
+    image: proxier-go-engine:dev
+    container_name: proxier-bench-init
+    build:
+      context: .
+      dockerfile: Dockerfile.engine
+    restart: "no"
+    command: ["--migrate", "--seed"]
+    environment:
+      # Override DATABASE_URL with a percent-encoded DSN if POSTGRES_PASSWORD contains reserved URI chars (e.g. '#', '/').
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable}
+      RUNNER_MODE: mock
+      VERDICT_JUDGE: none
+      JEV_MODEL: ${JEV_MODEL:-jev-1.14}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    cpus: "0.5"
+    mem_limit: 256m
+    networks:
+      - proxier-bench-net
+
+  mock-adapter:
+    image: proxier-mock-adapter:dev
+    container_name: proxier-bench-mock-adapter
+    build:
+      context: .
+      dockerfile: Dockerfile.mock-adapter
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    ports:
+      - "127.0.0.1:${MOCK_ADAPTER_PORT:-8090}:8090"
+    cpus: "0.5"
+    mem_limit: 256m
+    networks:
+      - proxier-bench-net
+
+  go-engine:
+    image: proxier-go-engine:dev
+    container_name: proxier-bench-go-engine
+    build:
+      context: .
+      dockerfile: Dockerfile.engine
+    restart: unless-stopped
+    environment:
+      # Override DATABASE_URL with a percent-encoded DSN if POSTGRES_PASSWORD contains reserved URI chars (e.g. '#', '/').
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable}
+      API_BIND_ADDR: ":8080"
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-dev-internal-secret-change-me}
+      RUNNER_LOCATION: ${RUNNER_LOCATION:-EU (Helsinki)}
+      RUNNER_MODE: ${RUNNER_MODE:-mock}
+      VERDICT_JUDGE: ${VERDICT_JUDGE:-none}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      JEV_MODEL: ${JEV_MODEL:-jev-1.14}
+      PROXY_URL_TEMPLATE: ${PROXY_URL_TEMPLATE:-}
+      SCREENSHOT_STORAGE_DIR: /data/screenshots
+    ports:
+      - "127.0.0.1:${ENGINE_PORT:-8080}:8080"
+    volumes:
+      - proxier-bench-screenshots:/data/screenshots
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bench-init:
+        condition: service_completed_successfully
+      mock-adapter:
+        condition: service_started
+    cpus: "1.0"
+    mem_limit: 512m
+    networks:
+      - proxier-bench-net
+
+networks:
+  proxier-bench-net:
+    name: proxier-bench-net
+    driver: bridge
+
+volumes:
+  proxier-bench-pgdata:
+    name: proxier-bench-pgdata
+  proxier-bench-screenshots:
+    name: proxier-bench-screenshots
