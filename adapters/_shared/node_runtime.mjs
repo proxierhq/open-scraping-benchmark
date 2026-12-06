@@ -23,7 +23,10 @@ export const MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_VISIBLE_TEXT_CHARS = 4000;
 export const MAX_TITLE_CHARS = 500;
 export const MAX_HEADER_VALUE_CHARS = 512;
+export const TARGET_VIEWPORT_WIDTH = 1280;
+export const TARGET_VIEWPORT_HEIGHT = 720;
 export const DEFAULT_MEMORY_SCOPE = "container_cgroup";
+export const STACK_MEMORY_SCOPE = "stack_cgroup";
 export const PROCESS_FALLBACK_SCOPE = "process_fallback";
 
 export const DEFAULT_CGROUP_PATHS = Object.freeze([
@@ -251,26 +254,94 @@ export function isWebpBuffer(buf) {
   );
 }
 
-export async function encodeScreenshotWebpB64(rawBytes, quality = 75) {
+export function parseWebpDimensions(raw) {
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || []);
+  if (!isWebpBuffer(buf) || buf.length < 30) {
+    return null;
+  }
+  const chunkId = buf.subarray(12, 16).toString("ascii");
+  if (chunkId === "VP8X") {
+    const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+    const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunkId === "VP8L") {
+    if (buf[20] !== 0x2f) {
+      return null;
+    }
+    const bits = buf.readUInt32LE(21);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >>> 14) & 0x3fff) + 1;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunkId === "VP8 ") {
+    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) {
+      return null;
+    }
+    const width = buf.readUInt16LE(26) & 0x3fff;
+    const height = buf.readUInt16LE(28) & 0x3fff;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  return null;
+}
+
+async function loadSharp() {
+  if (cachedSharpModule !== undefined) {
+    return cachedSharpModule;
+  }
+  try {
+    const mod = await import("sharp");
+    cachedSharpModule = mod.default || mod;
+  } catch {
+    cachedSharpModule = null;
+  }
+  return cachedSharpModule;
+}
+
+export async function encodeScreenshotWebpB64(
+  rawBytes,
+  {
+    quality = 75,
+    targetWidth = TARGET_VIEWPORT_WIDTH,
+    targetHeight = TARGET_VIEWPORT_HEIGHT,
+    sharpLoader = loadSharp,
+  } = {},
+) {
   if (!rawBytes || rawBytes.length === 0) {
     return "";
   }
   const buf = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
+
+  // Fast path when input is already an exact target-sized WebP buffer.
   if (isWebpBuffer(buf)) {
-    return buf.toString("base64");
-  }
-  try {
-    if (cachedSharpModule === undefined) {
-      const mod = await import("sharp");
-      cachedSharpModule = mod.default || mod;
+    const dims = parseWebpDimensions(buf);
+    if (dims && dims.width === targetWidth && dims.height === targetHeight) {
+      return buf.toString("base64");
     }
-    if (!cachedSharpModule) {
+  }
+
+  const sharpFn = await sharpLoader();
+  if (!sharpFn) {
+    return "";
+  }
+
+  // Keep per-image conversion failures isolated so corrupt input never poisons sharp.
+  try {
+    let pipeline = sharpFn(buf);
+    const meta = await pipeline.metadata();
+    if (meta?.width !== targetWidth || meta?.height !== targetHeight) {
+      pipeline = pipeline.resize(targetWidth, targetHeight, {
+        fit: "cover",
+        position: "centre",
+      });
+    }
+    const webpBuf = await pipeline.webp({ quality }).toBuffer();
+    const outDims = parseWebpDimensions(webpBuf);
+    if (!outDims || outDims.width !== targetWidth || outDims.height !== targetHeight) {
       return "";
     }
-    const webpBuf = await cachedSharpModule(buf).webp({ quality }).toBuffer();
     return webpBuf.toString("base64");
   } catch {
-    cachedSharpModule = null;
     return "";
   }
 }
@@ -348,46 +419,67 @@ export class MemorySampler {
 
   _pinScope() {
     let primaryPath = null;
-    let total = 0;
+    let primaryBytes = 0;
     for (const p of this._cgroupPaths) {
       const val = readCgroupBytes(p);
       if (val !== null) {
         primaryPath = p;
-        total = val;
+        primaryBytes = val;
         break;
       }
     }
-    if (primaryPath !== null) {
-      this._pinnedPaths = [primaryPath];
-      for (const extra of this._extraCgroupPaths) {
-        const val = readCgroupBytes(extra);
-        if (val !== null) {
-          this._pinnedPaths.push(extra);
-          total += val;
-        }
-      }
-      this.scope = this._cgroupScope;
-      this.peakBytes = total;
+    if (primaryPath === null) {
+      this._pinnedPaths = [];
+      this.scope = PROCESS_FALLBACK_SCOPE;
+      this.peakBytes = readProcessMemoryBytes();
       return;
     }
-    this._pinnedPaths = [];
-    this.scope = PROCESS_FALLBACK_SCOPE;
-    this.peakBytes = readProcessMemoryBytes();
+
+    if (this._cgroupScope === STACK_MEMORY_SCOPE) {
+      // Only report stack_cgroup when EVERY configured sidecar cgroup path is readable.
+      if (this._extraCgroupPaths.length > 0) {
+        let total = primaryBytes;
+        let allReadable = true;
+        for (const extra of this._extraCgroupPaths) {
+          const val = readCgroupBytes(extra);
+          if (val === null) {
+            allReadable = false;
+            break;
+          }
+          total += val;
+        }
+        if (allReadable) {
+          this._pinnedPaths = [primaryPath, ...this._extraCgroupPaths];
+          this.scope = STACK_MEMORY_SCOPE;
+          this.peakBytes = total;
+          return;
+        }
+      }
+      // Downgrade cleanly to container_cgroup rather than misreporting stack_cgroup.
+      this._pinnedPaths = [primaryPath];
+      this.scope = DEFAULT_MEMORY_SCOPE;
+      this.peakBytes = primaryBytes;
+      return;
+    }
+
+    this._pinnedPaths = [primaryPath];
+    this.scope = this._cgroupScope;
+    this.peakBytes = primaryBytes;
   }
 
   _sampleOnce() {
     if (this._pinnedPaths.length > 0) {
-      // Never mix process_fallback readings into a cgroup-pinned peak.
+      // Never mix process_fallback readings into a cgroup-pinned peak,
+      // and never record partial sums for stack_cgroup when any path is unreadable.
       let total = 0;
-      let anyRead = false;
       for (const p of this._pinnedPaths) {
         const val = readCgroupBytes(p);
-        if (val !== null) {
-          total += val;
-          anyRead = true;
+        if (val === null) {
+          return;
         }
+        total += val;
       }
-      if (anyRead && total > this.peakBytes) {
+      if (total > this.peakBytes) {
         this.peakBytes = total;
       }
       return;
@@ -496,6 +588,7 @@ async function buildScrapeResponse({
   peakMemoryMb,
   memoryScope,
   supportsScreenshots,
+  sharpLoader,
 }) {
   const r = rawResult && typeof rawResult === "object" ? rawResult : {};
   const html = typeof r.html === "string" ? r.html : "";
@@ -556,11 +649,21 @@ async function buildScrapeResponse({
   };
 
   if (req.capture_screenshot && supportsScreenshots) {
-    let webpB64 = String(r.screenshot_webp_b64 ?? r.screenshotWebpB64 ?? "").trim();
-    const rawShot = r.screenshot_bytes ?? r.screenshotBytes;
-    if (!webpB64 && rawShot) {
-      webpB64 = await encodeScreenshotWebpB64(rawShot);
+    let rawShot = r.screenshot_bytes ?? r.screenshotBytes ?? null;
+    const rawB64 = String(r.screenshot_webp_b64 ?? r.screenshotWebpB64 ?? "").trim();
+    if (!rawShot && rawB64) {
+      try {
+        const decoded = Buffer.from(rawB64, "base64");
+        if (decoded.length > 0) {
+          rawShot = decoded;
+        }
+      } catch {
+        rawShot = null;
+      }
     }
+    const webpB64 = rawShot
+      ? await encodeScreenshotWebpB64(rawShot, sharpLoader ? { sharpLoader } : undefined)
+      : "";
     if (webpB64) {
       payload.screenshot_webp_b64 = webpB64;
     }
@@ -577,6 +680,7 @@ export function createAdapterServer({
   extraCgroupPaths = [],
   sampleIntervalMs = DEFAULT_SAMPLE_INTERVAL_MS,
   cgroupScope = DEFAULT_MEMORY_SCOPE,
+  sharpLoader,
 }) {
   const mutex = new AsyncMutex();
 
@@ -683,6 +787,7 @@ export function createAdapterServer({
         peakMemoryMb,
         memoryScope,
         supportsScreenshots,
+        sharpLoader,
       });
     });
 

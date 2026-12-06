@@ -17,18 +17,17 @@ from _shared.py_runtime import (
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
+    launch_kwargs: dict[str, Any] = {"headless": False}
+    if proxy_cfg:
+        launch_kwargs["proxy"] = proxy_cfg
 
-    with InvisiblePlaywright() as p:
-        launch_kwargs: dict[str, Any] = {"headless": False}
-        if proxy_cfg:
-            launch_kwargs["proxy"] = proxy_cfg
-
-        browser = p.firefox.launch(**launch_kwargs)
+    # InvisiblePlaywright 0.3.5 yields an already-launched Browser from its context manager.
+    with InvisiblePlaywright(**launch_kwargs) as browser:
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 720},
+            ignore_https_errors=True,
+        )
         try:
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 720},
-                ignore_https_errors=True,
-            )
             page = context.new_page()
             response = page.goto(req.url, wait_until="domcontentloaded", timeout=req.timeout_ms)
 
@@ -70,7 +69,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 screenshot_bytes=screenshot_bytes,
             )
         finally:
-            browser.close()
+            context.close()
 
 
 if __name__ == "__main__":

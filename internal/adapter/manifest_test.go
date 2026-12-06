@@ -245,8 +245,16 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 			if c.Headed && !hasXvfb {
 				t.Errorf("%s has headed=true in seeds/contenders.json but Dockerfile lacks Xvfb", c.Slug)
 			}
-			if !c.Headed && hasXvfb {
-				t.Errorf("%s has headed=false in seeds/contenders.json but Dockerfile includes Xvfb", c.Slug)
+			if !c.Headed {
+				if hasXvfb {
+					t.Errorf("%s has headed=false in seeds/contenders.json but Dockerfile includes Xvfb", c.Slug)
+				}
+				// Playwright's --with-deps / install-deps and `scrapling install` pull in xvfb transitively.
+				for _, transitive := range []string{"--with-deps", "install-deps", "scrapling install"} {
+					if strings.Contains(df, transitive) {
+						t.Errorf("%s has headed=false but Dockerfile invokes %q which pulls in Xvfb", c.Slug, transitive)
+					}
+				}
 			}
 
 			// Verify adapter code and dependency manifest exist.
@@ -296,8 +304,15 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		t.Errorf("adapters/cloakbrowser/requirements.txt must strictly pin cloakbrowser==0.6.5")
 	}
 
-	// Verify self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names.
-	for _, sidecar := range []string{"firecrawl-api", "firecrawl-playwright", "firecrawl-redis"} {
+	// Verify all required self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names
+	// and never reference anonymous-denied GHCR images.
+	for _, sidecar := range []string{
+		"firecrawl-api",
+		"firecrawl-playwright",
+		"firecrawl-redis",
+		"firecrawl-rabbitmq",
+		"firecrawl-nuq-postgres",
+	} {
 		svc, ok := compose.Services[sidecar]
 		if !ok {
 			t.Errorf("compose.adapters.yaml missing Firecrawl sidecar %q", sidecar)
@@ -305,6 +320,9 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		}
 		if !strings.HasPrefix(svc.ContainerName, "proxier-firecrawl-") {
 			t.Errorf("sidecar %s container_name = %q, want proxier-firecrawl-* prefix", sidecar, svc.ContainerName)
+		}
+		if strings.Contains(svc.Image, "ghcr.io/mendableai/") {
+			t.Errorf("sidecar %s image %q uses anonymous-denied GHCR registry", sidecar, svc.Image)
 		}
 	}
 

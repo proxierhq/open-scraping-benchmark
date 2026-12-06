@@ -83,7 +83,7 @@ async function scrape(req) {
     const headersSubset = filterHeadersSubset(response?.headers(), req.proxy_url);
 
     return {
-      http_status: response ? response.status() : html ? 200 : 0,
+      http_status: response ? response.status() : 0,
       final_url: page.url() || req.url,
       title,
       content_type: headersSubset["content-type"] || (html ? "text/html; charset=utf-8" : ""),

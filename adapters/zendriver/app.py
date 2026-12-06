@@ -7,10 +7,12 @@ import base64
 from typing import Any
 
 import zendriver as zd
+from zendriver import cdp
 
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
+    filter_headers_subset,
     serve_adapter,
 )
 
@@ -26,13 +28,58 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         ],
     )
     try:
+        # Open an isolated blank tab first so we can attach CDP Network listeners BEFORE navigating.
         if req.proxy_url:
             page = await asyncio.wait_for(
-                browser.create_context(url=req.url, proxy_server=req.proxy_url),
+                browser.create_context(url="about:blank", proxy_server=req.proxy_url),
                 timeout=timeout_sec,
             )
         else:
-            page = await asyncio.wait_for(browser.get(req.url), timeout=timeout_sec)
+            page = await asyncio.wait_for(browser.get("about:blank"), timeout=timeout_sec)
+
+        captured: dict[str, Any] = {"status": 0, "headers": {}, "main_frame_id": ""}
+
+        try:
+            await page.send(
+                cdp.emulation.set_device_metrics_override(
+                    width=1280,
+                    height=720,
+                    device_scale_factor=1,
+                    mobile=False,
+                )
+            )
+        except Exception:
+            pass
+
+        try:
+            frame_tree = await page.send(cdp.page.get_frame_tree())
+            frame = getattr(frame_tree, "frame", None)
+            frame_id = getattr(frame, "id_", None) or getattr(frame, "id", None)
+            if frame_id:
+                captured["main_frame_id"] = str(frame_id)
+        except Exception:
+            pass
+
+        await page.send(cdp.network.enable())
+
+        async def _on_response(event: cdp.network.ResponseReceived) -> None:
+            res_type = str(getattr(event, "type_", "") or "").lower()
+            if not res_type.endswith("document"):
+                return
+            frame_id = str(getattr(event, "frame_id", "") or "")
+            if not captured["main_frame_id"] and frame_id:
+                captured["main_frame_id"] = frame_id
+            if captured["main_frame_id"] and frame_id and frame_id != captured["main_frame_id"]:
+                return
+            resp = getattr(event, "response", None)
+            status = int(getattr(resp, "status", 0) or 0)
+            if status > 0:
+                captured["status"] = status
+                captured["headers"] = getattr(resp, "headers", None) or {}
+
+        page.add_handler(cdp.network.ResponseReceived, _on_response)
+
+        await asyncio.wait_for(page.get(req.url), timeout=timeout_sec)
 
         try:
             await asyncio.wait_for(page.wait_for("body"), timeout=min(5.0, timeout_sec))
@@ -59,14 +106,18 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 screenshot_bytes = None
 
-        http_status = 200 if html_text else 0
+        headers_subset = filter_headers_subset(captured["headers"], req.proxy_url)
+        content_type = headers_subset.get("content-type", "")
+        if not content_type and html_text:
+            content_type = "text/html; charset=utf-8"
+
         return ScrapeResult(
-            http_status=http_status,
+            http_status=int(captured["status"]),
             final_url=final_url,
             title=title,
-            content_type="text/html; charset=utf-8" if html_text else "",
+            content_type=content_type,
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
-            headers_subset={"content-type": "text/html; charset=utf-8"} if html_text else {},
+            headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
         )

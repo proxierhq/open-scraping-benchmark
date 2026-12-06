@@ -64,7 +64,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             screenshot_bytes = None
 
     return ScrapeResult(
-        http_status=int(getattr(result, "status_code", 0) or (200 if html_text else 0)),
+        http_status=int(getattr(result, "status_code", 0) or 0),
         final_url=str(getattr(result, "redirected_url", "") or getattr(result, "url", "") or req.url),
         title=str(metadata.get("title", "") or ""),
         content_type=headers_subset.get("content-type", ""),

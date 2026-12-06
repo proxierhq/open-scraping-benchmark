@@ -1,19 +1,30 @@
 /**
  * Self-hosted Firecrawl bridge adapter calling FIRECRAWL_API_URL /v1/scrape.
  *
- * Uses memory_scope = "stack_cgroup" because scraping executes across the
- * adapter and self-hosted Firecrawl sidecar containers.
+ * Memory scope:
+ *   Requests "stack_cgroup" and passes SIDECAR_CGROUP_PATHS into the shared
+ *   runtime, which ONLY reports "stack_cgroup" when EVERY configured sidecar
+ *   cgroup file is readable (otherwise downgrading cleanly to "container_cgroup"
+ *   or "process_fallback").
+ *
+ * Proxy enforcement (fail-closed):
+ *   Self-hosted Firecrawl OSS configures proxies globally via PROXY_SERVER on its
+ *   playwright sidecar and does not natively accept arbitrary per-request proxy
+ *   credentials on /v1/scrape. When req.proxy_url is supplied, this adapter NEVER
+ *   silently falls back to direct egress: it succeeds only when the requested
+ *   proxy matches FIRECRAWL_CONFIGURED_PROXY_URL or when a dynamic proxy gateway
+ *   is explicitly wired via FIRECRAWL_PROXY_ROUTER_URL; otherwise it fails closed
+ *   with error_kind = "proxy_error".
  */
 
+import { pathToFileURL } from "node:url";
 import {
   filterHeadersSubset,
   serveAdapter,
-} from "./_shared/node_runtime.mjs";
+} from "../_shared/node_runtime.mjs";
 
-const FIRECRAWL_API_URL = (process.env.FIRECRAWL_API_URL || "http://firecrawl-api:3002").replace(/\/+$/, "");
-
-function parseSidecarCgroupPaths() {
-  const raw = (process.env.FIRECRAWL_SIDECAR_CGROUP_PATHS || "").trim();
+export function parseSidecarCgroupPaths(env = process.env) {
+  const raw = (env.SIDECAR_CGROUP_PATHS || env.FIRECRAWL_SIDECAR_CGROUP_PATHS || "").trim();
   if (!raw) {
     return [];
   }
@@ -39,16 +50,13 @@ function decodeScreenshotField(value) {
   }
 }
 
-async function callFirecrawl(endpoint, body, timeoutMs) {
+async function callFirecrawl(endpoint, body, headers, timeoutMs, fetchImpl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(endpoint, {
+    const resp = await fetchImpl(endpoint, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
+      headers,
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -65,67 +73,110 @@ async function callFirecrawl(endpoint, body, timeoutMs) {
   }
 }
 
-async function scrape(req) {
-  const endpoint = `${FIRECRAWL_API_URL}/v1/scrape`;
-  const baseBody = {
-    url: req.url,
-    formats: req.capture_screenshot ? ["html", "screenshot"] : ["html"],
-    timeout: req.timeout_ms,
-  };
+export function createFirecrawlScrapeFn({
+  apiUrl = process.env.FIRECRAWL_API_URL || "http://firecrawl-api:3002",
+  configuredProxyUrl = process.env.FIRECRAWL_CONFIGURED_PROXY_URL || "",
+  proxyRouterUrl = process.env.FIRECRAWL_PROXY_ROUTER_URL || "",
+  fetchImpl = fetch,
+} = {}) {
+  const normalizedApiUrl = String(apiUrl).replace(/\/+$/, "");
+  const normalizedConfiguredProxy = String(configuredProxyUrl || "").trim();
+  const normalizedRouterUrl = String(proxyRouterUrl || "").trim();
 
-  let res = await callFirecrawl(endpoint, baseBody, req.timeout_ms + 2000);
-
-  // Self-hosted Firecrawl deployments may reject screenshot format; retry cleanly without it.
-  if (req.capture_screenshot && (!res.ok || !res.json?.success)) {
-    res = await callFirecrawl(
-      endpoint,
-      { url: req.url, formats: ["html"], timeout: req.timeout_ms },
-      req.timeout_ms + 2000,
-    );
-  }
-
-  if (!res.ok || !res.json?.success) {
-    const errDetail = res.json?.error || `firecrawl sidecar returned HTTP ${res.status}`;
-    return {
-      http_status: Number(res.json?.data?.metadata?.statusCode || 0),
-      final_url: req.url,
-      error_kind: "scrape_error",
-      error_message: String(errDetail),
+  return async function scrape(req) {
+    const requestedProxy = String(req.proxy_url || "").trim();
+    const requestHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
     };
-  }
 
-  const data = res.json.data || {};
-  const meta = data.metadata || {};
-  const html = typeof data.html === "string"
-    ? data.html
-    : typeof data.rawHtml === "string"
-      ? data.rawHtml
-      : "";
-  const statusCode = Number(meta.statusCode || (html ? 200 : 0));
-  const contentType = String(meta["content-type"] || meta.contentType || (html ? "text/html; charset=utf-8" : ""));
-  const headersSubset = filterHeadersSubset(
-    { "content-type": contentType, ...(meta.headers || {}) },
-    req.proxy_url,
-  );
-  const screenshotBytes = req.capture_screenshot ? decodeScreenshotField(data.screenshot) : null;
+    if (requestedProxy) {
+      if (normalizedRouterUrl) {
+        // Explicit dynamic proxy gateway configured to route sidecar egress per request.
+        requestHeaders["X-Proxier-Upstream-Proxy"] = requestedProxy;
+      } else if (!normalizedConfiguredProxy || requestedProxy !== normalizedConfiguredProxy) {
+        // Fail closed: never silently ignore proxy_url and fall back to direct egress.
+        return {
+          http_status: 0,
+          final_url: req.url,
+          error_kind: "proxy_error",
+          error_message:
+            "self-hosted firecrawl cannot honor requested proxy_url without matching FIRECRAWL_CONFIGURED_PROXY_URL or FIRECRAWL_PROXY_ROUTER_URL",
+        };
+      }
+    }
 
-  return {
-    http_status: statusCode,
-    final_url: String(meta.sourceURL || meta.url || req.url),
-    title: String(meta.title || ""),
-    content_type: contentType,
-    body_bytes: Buffer.byteLength(html, "utf8"),
-    visible_text_sample: html ? "" : String(data.markdown || ""),
-    headers_subset: headersSubset,
-    html,
-    screenshot_bytes: screenshotBytes,
+    const endpoint = `${normalizedApiUrl}/v1/scrape`;
+    const baseBody = {
+      url: req.url,
+      formats: req.capture_screenshot ? ["html", "screenshot"] : ["html"],
+      timeout: req.timeout_ms,
+    };
+
+    let res = await callFirecrawl(
+      endpoint,
+      baseBody,
+      requestHeaders,
+      req.timeout_ms + 2000,
+      fetchImpl,
+    );
+
+    // Self-hosted Firecrawl deployments may reject screenshot format; retry cleanly without it.
+    if (req.capture_screenshot && (!res.ok || !res.json?.success)) {
+      res = await callFirecrawl(
+        endpoint,
+        { url: req.url, formats: ["html"], timeout: req.timeout_ms },
+        requestHeaders,
+        req.timeout_ms + 2000,
+        fetchImpl,
+      );
+    }
+
+    if (!res.ok || !res.json?.success) {
+      const errDetail = res.json?.error || `firecrawl sidecar returned HTTP ${res.status}`;
+      return {
+        http_status: Number(res.json?.data?.metadata?.statusCode || 0),
+        final_url: req.url,
+        error_kind: "scrape_error",
+        error_message: String(errDetail),
+      };
+    }
+
+    const data = res.json.data || {};
+    const meta = data.metadata || {};
+    const html = typeof data.html === "string"
+      ? data.html
+      : typeof data.rawHtml === "string"
+        ? data.rawHtml
+        : "";
+    const statusCode = Number(meta.statusCode || 0);
+    const contentType = String(meta["content-type"] || meta.contentType || (html ? "text/html; charset=utf-8" : ""));
+    const headersSubset = filterHeadersSubset(
+      { "content-type": contentType, ...(meta.headers || {}) },
+      req.proxy_url,
+    );
+    const screenshotBytes = req.capture_screenshot ? decodeScreenshotField(data.screenshot) : null;
+
+    return {
+      http_status: statusCode,
+      final_url: String(meta.sourceURL || meta.url || req.url),
+      title: String(meta.title || ""),
+      content_type: contentType,
+      body_bytes: Buffer.byteLength(html, "utf8"),
+      visible_text_sample: html ? "" : String(data.markdown || ""),
+      headers_subset: headersSubset,
+      html,
+      screenshot_bytes: screenshotBytes,
+    };
   };
 }
 
-serveAdapter({
-  adapterSlug: "firecrawl",
-  scrapeFn: scrape,
-  supportsScreenshots: true,
-  cgroupScope: "stack_cgroup",
-  extraCgroupPaths: parseSidecarCgroupPaths(),
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  serveAdapter({
+    adapterSlug: "firecrawl",
+    scrapeFn: createFirecrawlScrapeFn(),
+    supportsScreenshots: true,
+    cgroupScope: "stack_cgroup",
+    extraCgroupPaths: parseSidecarCgroupPaths(),
+  });
+}

@@ -1,9 +1,11 @@
-"""Unit tests for adapters/_shared/py_runtime.py."""
+"""Unit tests for adapters/_shared/py_runtime.py and adapter security invariants."""
 
 from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from urllib.request import Request, urlopen
 
@@ -23,14 +26,20 @@ from _shared.py_runtime import (  # noqa: E402
     AdapterServer,
     ScrapeRequest,
     ScrapeResult,
+    encode_screenshot_webp_b64,
     extract_html_metadata,
     filter_headers_subset,
     parse_proxy_url,
+    parse_webp_dimensions,
     scrub_proxy_credentials,
 )
 
-# Valid minimal 1x1 WebP image (44 bytes: RIFF + WEBP + VP8 keyframe).
-SAMPLE_WEBP_BYTES = base64.b64decode(
+# Valid minimal 1280x720 lossless WebP image (86 bytes).
+SAMPLE_1280X720_WEBP_BYTES = base64.b64decode(
+    "UklGRk4AAABXRUJQVlA4TEEAAAAv/8SzAAdQkEIUpv8BBW3bMOUPvzuO6H+G//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//znP/+rAQA="
+)
+# Valid minimal 1x1 WebP image (wrong dimensions; must be normalized or rejected).
+SAMPLE_1X1_WEBP_BYTES = base64.b64decode(
     "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA="
 )
 
@@ -67,6 +76,27 @@ def _post_scrape(base_url: str, body: dict) -> tuple[int, dict]:
     )
     with urlopen(req, timeout=10) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _load_chrome_cdp_module() -> types.ModuleType:
+    """Import adapters/chrome-cdp/app.py cleanly even when websocket-client is absent."""
+    injected_stub = False
+    if "websocket" not in sys.modules:
+        stub = types.ModuleType("websocket")
+        stub.WebSocket = object  # type: ignore[attr-defined]
+        stub.WebSocketTimeoutException = TimeoutError  # type: ignore[attr-defined]
+        sys.modules["websocket"] = stub
+        injected_stub = True
+    try:
+        mod_path = Path(ADAPTERS_DIR) / "chrome-cdp" / "app.py"
+        spec = importlib.util.spec_from_file_location("proxier_test_chrome_cdp", mod_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if injected_stub:
+            sys.modules.pop("websocket", None)
 
 
 class PyRuntimeTest(unittest.TestCase):
@@ -279,31 +309,57 @@ class PyRuntimeTest(unittest.TestCase):
         )
         self.assertNotIn("s3cr3tP4ss!", scrub_proxy_credentials("failed: s3cr3tP4ss!", proxy_url))
 
-    def test_optional_screenshot_inclusion_and_omission(self) -> None:
-        # 1. Adapter supports screenshots -> included only when capture_screenshot=true.
-        srv_browser, url_browser = _start_test_server(
-            lambda req: ScrapeResult(
+    def test_optional_screenshot_1280x720_and_non_poisoning(self) -> None:
+        self.assertEqual(parse_webp_dimensions(SAMPLE_1280X720_WEBP_BYTES), (1280, 720))
+        self.assertEqual(parse_webp_dimensions(SAMPLE_1X1_WEBP_BYTES), (1, 1))
+
+        # 1. Browser adapter handles corrupt image without poisoning subsequent valid 1280x720 images.
+        call_index = {"n": 0}
+
+        def mixed_shot_scrape(req: ScrapeRequest) -> ScrapeResult:
+            call_index["n"] += 1
+            if call_index["n"] == 1:
+                shot = b"not-a-valid-image"
+            else:
+                shot = SAMPLE_1280X720_WEBP_BYTES
+            return ScrapeResult(
                 http_status=200,
                 final_url=req.url,
                 html="<p>Browser</p>",
-                screenshot_bytes=SAMPLE_WEBP_BYTES,
-            ),
+                screenshot_bytes=shot,
+            )
+
+        srv_browser, url_browser = _start_test_server(
+            mixed_shot_scrape,
             supports_screenshots=True,
             cgroup_paths=("/nonexistent",),
         )
         try:
+            # First request: corrupt image cleanly omitted without failing attempt.
+            status1, body1 = _post_scrape(
+                url_browser,
+                {"url": "https://example.com/bad", "capture_screenshot": True},
+            )
+            self.assertEqual(status1, 200)
+            self.assertEqual(body1["http_status"], 200)
+            self.assertEqual(body1["error_kind"], "")
+            self.assertNotIn("screenshot_webp_b64", body1)
+
+            # Second request: capture_screenshot=false omits screenshot.
             _, body_off = _post_scrape(
                 url_browser,
-                {"url": "https://example.com/", "capture_screenshot": False},
+                {"url": "https://example.com/off", "capture_screenshot": False},
             )
             self.assertNotIn("screenshot_webp_b64", body_off)
 
+            # Third request: valid 1280x720 image still succeeds cleanly.
             _, body_on = _post_scrape(
                 url_browser,
-                {"url": "https://example.com/", "capture_screenshot": True},
+                {"url": "https://example.com/ok", "capture_screenshot": True},
             )
             self.assertIn("screenshot_webp_b64", body_on)
-            self.assertEqual(base64.b64decode(body_on["screenshot_webp_b64"]), SAMPLE_WEBP_BYTES)
+            decoded = base64.b64decode(body_on["screenshot_webp_b64"])
+            self.assertEqual(parse_webp_dimensions(decoded), (1280, 720))
         finally:
             srv_browser.shutdown()
             srv_browser.server_close()
@@ -314,7 +370,7 @@ class PyRuntimeTest(unittest.TestCase):
                 http_status=200,
                 final_url=req.url,
                 html="<p>HTTP</p>",
-                screenshot_bytes=SAMPLE_WEBP_BYTES,
+                screenshot_bytes=SAMPLE_1280X720_WEBP_BYTES,
             ),
             supports_screenshots=False,
             cgroup_paths=("/nonexistent",),
@@ -329,29 +385,120 @@ class PyRuntimeTest(unittest.TestCase):
             srv_http.shutdown()
             srv_http.server_close()
 
-        # 3. Corrupt screenshot bytes never fail the scrape attempt.
-        srv_bad, url_bad = _start_test_server(
-            lambda req: ScrapeResult(
-                http_status=200,
-                final_url=req.url,
-                html="<p>Still OK</p>",
-                screenshot_bytes=b"not-a-valid-image",
-            ),
-            supports_screenshots=True,
-            cgroup_paths=("/nonexistent",),
-        )
+        # 3. When Pillow is available, non-1280x720 PNGs are normalized to exact 1280x720 WebP.
         try:
-            status, body_bad = _post_scrape(
-                url_bad,
-                {"url": "https://example.com/", "capture_screenshot": True},
-            )
-            self.assertEqual(status, 200)
-            self.assertEqual(body_bad["http_status"], 200)
-            self.assertEqual(body_bad["error_kind"], "")
-            self.assertNotIn("screenshot_webp_b64", body_bad)
-        finally:
-            srv_bad.shutdown()
-            srv_bad.server_close()
+            from PIL import Image  # type: ignore
+        except ImportError:
+            Image = None  # type: ignore[assignment]
+        if Image is not None:
+            buf = io.BytesIO()
+            Image.new("RGB", (1600, 900), (10, 20, 30)).save(buf, format="PNG")
+            encoded_b64 = encode_screenshot_webp_b64(buf.getvalue())
+            self.assertTrue(encoded_b64)
+            self.assertEqual(parse_webp_dimensions(base64.b64decode(encoded_b64)), (1280, 720))
+
+    def test_chrome_cdp_proxy_auth_scoping_and_main_frame_status(self) -> None:
+        mod = _load_chrome_cdp_module()
+
+        class FakeWS:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                self.sent.append(json.loads(raw))
+
+        ws = FakeWS()
+        cdp = mod._CDPSession(
+            ws,
+            proxy_server="http://proxy.example.net:8000",
+            proxy_auth=("proxyuser", "proxypass"),
+        )
+        cdp.main_frame_id = "frame-main"
+
+        # 1. Origin HTTP 401 challenge MUST NOT receive proxy credentials.
+        cdp._handle_event(
+            {
+                "method": "Fetch.authRequired",
+                "params": {
+                    "requestId": "req-origin-401",
+                    "authChallenge": {
+                        "source": "Server",
+                        "origin": "https://victim.example.com",
+                        "scheme": "Basic",
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            ws.sent[-1]["params"]["authChallengeResponse"],
+            {"response": "Default"},
+        )
+
+        # 2. Different proxy origin MUST NOT receive proxy credentials.
+        cdp._handle_event(
+            {
+                "method": "Fetch.authRequired",
+                "params": {
+                    "requestId": "req-wrong-proxy",
+                    "authChallenge": {
+                        "source": "Proxy",
+                        "origin": "http://other-proxy.example.net:9999",
+                        "scheme": "Basic",
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            ws.sent[-1]["params"]["authChallengeResponse"],
+            {"response": "CancelAuth"},
+        )
+
+        # 3. Exact configured proxy challenge DOES receive proxy credentials.
+        cdp._handle_event(
+            {
+                "method": "Fetch.authRequired",
+                "params": {
+                    "requestId": "req-right-proxy",
+                    "authChallenge": {
+                        "source": "Proxy",
+                        "origin": "http://proxy.example.net:8000",
+                        "scheme": "Basic",
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            ws.sent[-1]["params"]["authChallengeResponse"],
+            {
+                "response": "ProvideCredentials",
+                "username": "proxyuser",
+                "password": "proxypass",
+            },
+        )
+
+        # 4. Top-level Document status 403 is recorded and NOT overwritten by iframe Document 200.
+        cdp._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "frame-main",
+                    "response": {"status": 403, "headers": {"server": "cloudflare"}},
+                },
+            }
+        )
+        cdp._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "frame-iframe-1",
+                    "response": {"status": 200, "headers": {"server": "iframe-srv"}},
+                },
+            }
+        )
+        self.assertEqual(cdp.main_status, 403)
+        self.assertEqual(cdp.main_headers, {"server": "cloudflare"})
 
 
 if __name__ == "__main__":

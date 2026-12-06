@@ -1,16 +1,26 @@
-"""Scrapy HTTP adapter (default HTTP spider via persistent Twisted reactor)."""
+"""Scrapy HTTP adapter (default HTTP spider via AsyncioSelectorReactor)."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from typing import Any
 
-import scrapy
-from scrapy.crawler import CrawlerRunner
-from scrapy.settings import Settings
-from twisted.internet import reactor
+# Install AsyncioSelectorReactor BEFORE importing twisted.internet.reactor (required by Scrapy 2.20).
+from twisted.internet import asyncioreactor
 
-from _shared.py_runtime import (
+try:
+    asyncioreactor.install(asyncio.new_event_loop())
+except Exception:
+    # Reactor already installed in this interpreter.
+    pass
+
+import scrapy  # noqa: E402
+from scrapy.crawler import CrawlerRunner  # noqa: E402
+from scrapy.settings import Settings  # noqa: E402
+from twisted.internet import reactor  # noqa: E402
+
+from _shared.py_runtime import (  # noqa: E402
     ScrapeRequest,
     ScrapeResult,
     classify_error_kind,
@@ -31,7 +41,7 @@ def _ensure_reactor() -> None:
         thread = threading.Thread(
             target=reactor.run,
             kwargs={"installSignalHandlers": False},
-            name="scrapy-twisted-reactor",
+            name="scrapy-asyncio-reactor",
             daemon=True,
         )
         thread.start()
@@ -43,6 +53,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(1.0, req.timeout_ms / 1000.0)
     done = threading.Event()
     outcome: dict[str, Any] = {}
+    state: dict[str, Any] = {}
 
     class SingleURLSpider(scrapy.Spider):
         name = "proxier_single_url"
@@ -87,6 +98,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
     settings = Settings(
         {
+            "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
             "LOG_ENABLED": False,
             "TELNETCONSOLE_ENABLED": False,
             "ROBOTSTXT_OBEY": False,
@@ -99,12 +111,40 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
     def _run_crawl() -> None:
         runner = CrawlerRunner(settings)
-        deferred = runner.crawl(SingleURLSpider)
+        crawler = runner.create_crawler(SingleURLSpider)
+        state["crawler"] = crawler
+        deferred = runner.crawl(crawler)
+        state["deferred"] = deferred
         deferred.addBoth(lambda _res: done.set())
 
     reactor.callFromThread(_run_crawl)
     finished = done.wait(timeout=timeout_sec + 5.0)
     if not finished:
+        cleanup_done = threading.Event()
+
+        def _cancel_crawl() -> None:
+            crawler = state.get("crawler")
+            deferred = state.get("deferred")
+            try:
+                if crawler is not None:
+                    stop_d = crawler.stop()
+                    if stop_d is not None and hasattr(stop_d, "addBoth"):
+                        stop_d.addBoth(lambda _res: cleanup_done.set())
+                    else:
+                        cleanup_done.set()
+                else:
+                    cleanup_done.set()
+            except Exception:
+                cleanup_done.set()
+            try:
+                if deferred is not None and not deferred.called:
+                    deferred.cancel()
+            except Exception:
+                pass
+
+        reactor.callFromThread(_cancel_crawl)
+        cleanup_done.wait(timeout=5.0)
+        done.wait(timeout=2.0)
         return ScrapeResult(
             http_status=0,
             final_url=req.url,

@@ -11,6 +11,7 @@ from botasaurus_driver import Driver
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
+    filter_headers_subset,
     serve_adapter,
 )
 
@@ -24,8 +25,31 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     if req.proxy_url:
         driver_kwargs["proxy"] = req.proxy_url
 
+    captured: dict[str, Any] = {"status": 0, "headers": {}, "main_frame_id": ""}
+
     driver = Driver(**driver_kwargs)
     try:
+        # Record real top-level Document HTTP status/headers via CDP response hook.
+        if hasattr(driver, "after_response_received"):
+            def _on_response(_request_id: Any, response: Any, event: Any) -> None:
+                res_type = str(getattr(event, "type_", "") or "").lower()
+                if not res_type.endswith("document"):
+                    return
+                frame_id = str(getattr(event, "frame_id", "") or "")
+                if not captured["main_frame_id"] and frame_id:
+                    captured["main_frame_id"] = frame_id
+                if captured["main_frame_id"] and frame_id and frame_id != captured["main_frame_id"]:
+                    return
+                status = int(getattr(response, "status", 0) or 0)
+                if status > 0:
+                    captured["status"] = status
+                    captured["headers"] = getattr(response, "headers", None) or {}
+
+            try:
+                driver.after_response_received(_on_response)
+            except Exception:
+                pass
+
         driver.get(req.url, timeout=max(5, int(req.timeout_ms / 1000)))
         html_text = str(driver.page_html or "")
         final_url = str(getattr(driver, "current_url", "") or req.url)
@@ -50,14 +74,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                     except OSError:
                         pass
 
-        http_status = 200 if html_text else 0
+        headers_subset = filter_headers_subset(captured["headers"], req.proxy_url)
+        content_type = headers_subset.get("content-type", "")
+        if not content_type and html_text:
+            content_type = "text/html; charset=utf-8"
+
         return ScrapeResult(
-            http_status=http_status,
+            http_status=int(captured["status"]),
             final_url=final_url,
             title=title,
-            content_type="text/html; charset=utf-8" if html_text else "",
+            content_type=content_type,
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
-            headers_subset={"content-type": "text/html; charset=utf-8"} if html_text else {},
+            headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
         )

@@ -7,15 +7,25 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import {
   createAdapterServer,
+  encodeScreenshotWebpB64,
   extractHtmlMetadata,
   filterHeadersSubset,
   parseProxyUrl,
+  parseWebpDimensions,
   scrubProxyCredentials,
 } from "./node_runtime.mjs";
+import { createFirecrawlScrapeFn } from "../firecrawl/app.mjs";
 
-// Valid minimal 1x1 WebP image (44 bytes: RIFF + WEBP + VP8 keyframe).
-const SAMPLE_WEBP_B64 = "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA=";
-const SAMPLE_WEBP_BUF = Buffer.from(SAMPLE_WEBP_B64, "base64");
+// Valid minimal 1280x720 lossless WebP image (86 bytes).
+const SAMPLE_1280X720_WEBP_B64 =
+  "UklGRk4AAABXRUJQVlA4TEEAAAAv/8SzAAdQkEIUpv8BBW3bMOUPvzuO6H+G//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//znP/+rAQA=";
+const SAMPLE_1280X720_WEBP_BUF = Buffer.from(SAMPLE_1280X720_WEBP_B64, "base64");
+
+// Valid minimal 1x1 WebP image (wrong dimensions; must be normalized or omitted).
+const SAMPLE_1X1_WEBP_BUF = Buffer.from(
+  "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA=",
+  "base64",
+);
 
 async function startTestServer(options) {
   const server = createAdapterServer({
@@ -87,14 +97,15 @@ test("healthz stays responsive and scrape enforces concurrency = 1", async () =>
   }
 });
 
-test("periodic cgroup sampler captures mid-attempt memory spike and stack_cgroup sum", async () => {
+test("periodic cgroup sampler sums stack_cgroup when all sidecars are readable and downgrades when any is missing", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proxier-node-cgroup-"));
   const primaryFile = path.join(tmpDir, "memory.current");
   const sidecarFile = path.join(tmpDir, "sidecar.current");
   fs.writeFileSync(primaryFile, String(50 * 1024 * 1024));
   fs.writeFileSync(sidecarFile, String(30 * 1024 * 1024));
 
-  const { baseUrl, close } = await startTestServer({
+  // 1. All configured sidecar cgroups readable -> reports stack_cgroup with combined peak.
+  const fullStackSrv = await startTestServer({
     cgroupPaths: [primaryFile],
     extraCgroupPaths: [sidecarFile],
     cgroupScope: "stack_cgroup",
@@ -112,12 +123,53 @@ test("periodic cgroup sampler captures mid-attempt memory spike and stack_cgroup
   });
 
   try {
-    const { status, body } = await postScrape(baseUrl, { url: "https://example.com/" });
+    const { status, body } = await postScrape(fullStackSrv.baseUrl, { url: "https://example.com/" });
     assert.equal(status, 200);
     assert.equal(body.memory_scope, "stack_cgroup");
     assert.ok(body.peak_memory_mb >= 249 && body.peak_memory_mb <= 251, `got ${body.peak_memory_mb}`);
   } finally {
-    await close();
+    await fullStackSrv.close();
+  }
+
+  // 2. Missing sidecar cgroup -> MUST downgrade cleanly to container_cgroup (never claim stack_cgroup).
+  fs.writeFileSync(primaryFile, String(45 * 1024 * 1024));
+  const missingSidecarSrv = await startTestServer({
+    cgroupPaths: [primaryFile],
+    extraCgroupPaths: [sidecarFile, path.join(tmpDir, "missing-sidecar.current")],
+    cgroupScope: "stack_cgroup",
+    sampleIntervalMs: 15,
+    async scrapeFn(req) {
+      await delay(25);
+      return { http_status: 200, final_url: req.url, html: "<p>Partial</p>" };
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(missingSidecarSrv.baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 45);
+  } finally {
+    await missingSidecarSrv.close();
+  }
+
+  // 3. No sidecar paths configured -> downgrades cleanly to container_cgroup.
+  const emptySidecarSrv = await startTestServer({
+    cgroupPaths: [primaryFile],
+    extraCgroupPaths: [],
+    cgroupScope: "stack_cgroup",
+    sampleIntervalMs: 15,
+    async scrapeFn(req) {
+      return { http_status: 200, final_url: req.url, html: "<p>Single</p>" };
+    },
+  });
+  try {
+    const { status, body } = await postScrape(emptySidecarSrv.baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 45);
+  } finally {
+    await emptySidecarSrv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -241,36 +293,94 @@ test("proxy credentials are strictly redacted on scrape errors", async () => {
   assert.ok(!scrubProxyCredentials("bad myS3cretPass!", proxyUrl).includes("myS3cretPass!"));
 });
 
-test("optional screenshots are included only when requested and supported, never failing attempt", async () => {
+test("screenshot 1280x720 enforcement and corrupt input never poisons encoder", async () => {
+  assert.deepEqual(parseWebpDimensions(SAMPLE_1280X720_WEBP_BUF), { width: 1280, height: 720 });
+  assert.deepEqual(parseWebpDimensions(SAMPLE_1X1_WEBP_BUF), { width: 1, height: 1 });
+
+  // Fake sharp encoder that fails on corrupt input and resizes non-1280x720 images to 1280x720.
+  let resizeCalls = 0;
+  let sharpInvocations = 0;
+  const fakeSharp = (buf) => {
+    sharpInvocations += 1;
+    const isCorrupt = buf.toString("utf8") === "invalid-image-bytes";
+    const pipeline = {
+      async metadata() {
+        if (isCorrupt) throw new Error("corrupt image header");
+        return { width: 1600, height: 900 };
+      },
+      resize(w, h, opts) {
+        assert.equal(w, 1280);
+        assert.equal(h, 720);
+        assert.equal(opts.fit, "cover");
+        resizeCalls += 1;
+        return pipeline;
+      },
+      webp({ quality }) {
+        assert.equal(quality, 75);
+        return {
+          async toBuffer() {
+            return SAMPLE_1280X720_WEBP_BUF;
+          },
+        };
+      },
+    };
+    return pipeline;
+  };
+  const sharpLoader = async () => fakeSharp;
+
+  // Verify direct encoder call handles corrupt input, then succeeds on subsequent PNG buffer.
+  assert.equal(await encodeScreenshotWebpB64(Buffer.from("invalid-image-bytes"), { sharpLoader }), "");
+  const converted = await encodeScreenshotWebpB64(Buffer.from("fake-1600x900-png"), { sharpLoader });
+  assert.equal(converted, SAMPLE_1280X720_WEBP_B64);
+  assert.equal(resizeCalls, 1);
+
+  // Verify full HTTP server round-trip: corrupt image first, then valid resized image.
+  let callNum = 0;
   const browserSrv = await startTestServer({
     supportsScreenshots: true,
     cgroupPaths: ["/nonexistent"],
+    sharpLoader,
     async scrapeFn(req) {
+      callNum += 1;
+      const shot = callNum === 1
+        ? Buffer.from("invalid-image-bytes")
+        : Buffer.from("fake-1600x900-png");
       return {
         http_status: 200,
         final_url: req.url,
         html: "<p>Shot</p>",
-        screenshot_bytes: SAMPLE_WEBP_BUF,
+        screenshot_bytes: shot,
       };
     },
   });
 
   try {
+    const corrupt = await postScrape(browserSrv.baseUrl, {
+      url: "https://example.com/corrupt",
+      capture_screenshot: true,
+    });
+    assert.equal(corrupt.status, 200);
+    assert.equal(corrupt.body.http_status, 200);
+    assert.equal(corrupt.body.error_kind, "");
+    assert.equal("screenshot_webp_b64" in corrupt.body, false);
+
     const off = await postScrape(browserSrv.baseUrl, {
-      url: "https://example.com/",
+      url: "https://example.com/off",
       capture_screenshot: false,
     });
     assert.equal("screenshot_webp_b64" in off.body, false);
 
     const on = await postScrape(browserSrv.baseUrl, {
-      url: "https://example.com/",
+      url: "https://example.com/ok",
       capture_screenshot: true,
     });
-    assert.equal(on.body.screenshot_webp_b64, SAMPLE_WEBP_B64);
+    assert.equal(on.body.screenshot_webp_b64, SAMPLE_1280X720_WEBP_B64);
+    assert.ok(sharpInvocations >= 4);
   } finally {
     await browserSrv.close();
   }
 
+  // HTTP-only adapter omits screenshot even if capture_screenshot=true.
   const noShotSrv = await startTestServer({
     supportsScreenshots: false,
     cgroupPaths: ["/nonexistent"],
@@ -279,7 +389,7 @@ test("optional screenshots are included only when requested and supported, never
         http_status: 200,
         final_url: req.url,
         html: "<p>NoShot</p>",
-        screenshot_bytes: SAMPLE_WEBP_BUF,
+        screenshot_bytes: SAMPLE_1280X720_WEBP_BUF,
       };
     },
   });
@@ -292,29 +402,53 @@ test("optional screenshots are included only when requested and supported, never
   } finally {
     await noShotSrv.close();
   }
+});
 
-  const corruptSrv = await startTestServer({
-    supportsScreenshots: true,
-    cgroupPaths: ["/nonexistent"],
-    async scrapeFn(req) {
-      return {
-        http_status: 200,
-        final_url: req.url,
-        html: "<p>CorruptShot</p>",
-        screenshot_bytes: Buffer.from("invalid-image-bytes"),
-      };
-    },
+test("firecrawl adapter fails closed on unsupported per-request proxy_url and never fabricates HTTP 200", async () => {
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return {
+      status: 200,
+      ok: true,
+      async text() {
+        return JSON.stringify({
+          success: true,
+          data: {
+            html: "<html><head><title>Blocked</title></head><body>Access Denied</body></html>",
+            metadata: { sourceURL: "https://example.com/" },
+          },
+        });
+      },
+    };
+  };
+
+  const scrapeFailClosed = createFirecrawlScrapeFn({
+    apiUrl: "http://127.0.0.1:3002",
+    configuredProxyUrl: "",
+    proxyRouterUrl: "",
+    fetchImpl: mockFetch,
   });
-  try {
-    const res = await postScrape(corruptSrv.baseUrl, {
-      url: "https://example.com/",
-      capture_screenshot: true,
-    });
-    assert.equal(res.status, 200);
-    assert.equal(res.body.http_status, 200);
-    assert.equal(res.body.error_kind, "");
-    assert.equal("screenshot_webp_b64" in res.body, false);
-  } finally {
-    await corruptSrv.close();
-  }
+
+  // 1. Providing proxy_url without matching/dynamic proxy config MUST fail closed with zero fetch calls.
+  const proxyRes = await scrapeFailClosed({
+    url: "https://example.com/",
+    proxy_url: "http://user-session-1:secret@proxy.example.net:8000",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(fetchCalls, 0);
+  assert.equal(proxyRes.http_status, 0);
+  assert.equal(proxyRes.error_kind, "proxy_error");
+
+  // 2. Direct call (no proxy_url) calls Firecrawl and preserves missing statusCode as 0 (never fabricates 200).
+  const directRes = await scrapeFailClosed({
+    url: "https://example.com/",
+    proxy_url: "",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(fetchCalls, 1);
+  assert.equal(directRes.http_status, 0);
+  assert.equal(directRes.error_kind ?? "", "");
 });

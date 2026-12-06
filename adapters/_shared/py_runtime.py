@@ -39,6 +39,8 @@ MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
 DEFAULT_VISIBLE_TEXT_CHARS = 4000
 MAX_TITLE_CHARS = 500
 MAX_HEADER_VALUE_CHARS = 512
+TARGET_VIEWPORT_WIDTH = 1280
+TARGET_VIEWPORT_HEIGHT = 720
 DEFAULT_MEMORY_SCOPE = "container_cgroup"
 PROCESS_FALLBACK_SCOPE = "process_fallback"
 
@@ -266,28 +268,72 @@ def is_webp_bytes(raw: bytes | bytearray) -> bool:
     return len(raw) >= 12 and bytes(raw[:4]) == b"RIFF" and bytes(raw[8:12]) == b"WEBP"
 
 
-def encode_screenshot_webp_b64(raw_bytes: bytes | bytearray | None, quality: int = 75) -> str:
-    """Convert raw PNG/JPEG/WebP screenshot bytes into base64-encoded WebP.
+def parse_webp_dimensions(raw: bytes | bytearray) -> tuple[int, int] | None:
+    """Return (width, height) from a WebP VP8/VP8L/VP8X header, or None if invalid."""
+    data = bytes(raw)
+    if not is_webp_bytes(data) or len(data) < 30:
+        return None
+    chunk_id = data[12:16]
+    if chunk_id == b"VP8X":
+        width = 1 + (data[24] | (data[25] << 8) | (data[26] << 16))
+        height = 1 + (data[27] | (data[28] << 8) | (data[29] << 16))
+        return (width, height) if width > 0 and height > 0 else None
+    if chunk_id == b"VP8L":
+        if data[20] != 0x2F:
+            return None
+        bits = int.from_bytes(data[21:25], "little")
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+        return (width, height) if width > 0 and height > 0 else None
+    if chunk_id == b"VP8 ":
+        if data[23:26] != b"\x9d\x01\x2a":
+            return None
+        width = int.from_bytes(data[26:28], "little") & 0x3FFF
+        height = int.from_bytes(data[28:30], "little") & 0x3FFF
+        return (width, height) if width > 0 and height > 0 else None
+    return None
 
-    Returns an empty string if input is empty, Pillow is unavailable, or encoding fails.
-    Never raises so screenshot conversion issues never fail a scrape attempt.
+
+def encode_screenshot_webp_b64(
+    raw_bytes: bytes | bytearray | None,
+    quality: int = 75,
+    target_size: tuple[int, int] = (TARGET_VIEWPORT_WIDTH, TARGET_VIEWPORT_HEIGHT),
+) -> str:
+    """Convert raw PNG/JPEG/WebP screenshot bytes into exact 1280x720 base64 WebP.
+
+    Returns an empty string if input is empty, conversion fails, or dimensions
+    cannot be normalized to target_size. Never raises so screenshot issues never
+    fail a scrape attempt.
     """
     if not raw_bytes:
         return ""
     data = bytes(raw_bytes)
+    target_w, target_h = target_size
+
+    # Fast path when input is already exact target-sized WebP.
     if is_webp_bytes(data):
-        return base64.b64encode(data).decode("ascii")
+        dims = parse_webp_dimensions(data)
+        if dims == (target_w, target_h):
+            return base64.b64encode(data).decode("ascii")
+
     try:
-        from PIL import Image  # type: ignore
+        from PIL import Image, ImageOps  # type: ignore
     except Exception:
         return ""
+
     try:
         with Image.open(io.BytesIO(data)) as img:
             if img.mode not in ("RGB", "RGBA"):
                 img = img.convert("RGB")
+            if img.size != (target_w, target_h):
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                img = ImageOps.fit(img, (target_w, target_h), method=resample)
             out = io.BytesIO()
             img.save(out, format="WEBP", quality=quality)
-            return base64.b64encode(out.getvalue()).decode("ascii")
+            encoded = out.getvalue()
+            if parse_webp_dimensions(encoded) != (target_w, target_h):
+                return ""
+            return base64.b64encode(encoded).decode("ascii")
     except Exception:
         return ""
 
@@ -506,9 +552,13 @@ def _build_scrape_response(
     }
 
     if req.capture_screenshot and supports_screenshots:
-        webp_b64 = res.screenshot_webp_b64.strip()
-        if not webp_b64 and res.screenshot_bytes:
-            webp_b64 = encode_screenshot_webp_b64(res.screenshot_bytes)
+        raw_shot: bytes | None = res.screenshot_bytes
+        if not raw_shot and res.screenshot_webp_b64.strip():
+            try:
+                raw_shot = base64.b64decode(res.screenshot_webp_b64.strip())
+            except Exception:
+                raw_shot = None
+        webp_b64 = encode_screenshot_webp_b64(raw_shot) if raw_shot else ""
         if webp_b64:
             payload["screenshot_webp_b64"] = webp_b64
 

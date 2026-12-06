@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 import websocket
@@ -24,6 +25,51 @@ from _shared.py_runtime import (
 )
 
 CHROMIUM_BIN = os.environ.get("CHROMIUM_BIN", "/usr/bin/chromium")
+
+_DEFAULT_PORTS = {
+    "http": 80,
+    "https": 443,
+    "socks4": 1080,
+    "socks4a": 1080,
+    "socks5": 1080,
+    "socks5h": 1080,
+}
+
+
+def _parse_host_port(raw_origin: str) -> tuple[str, int | None] | None:
+    cleaned = (raw_origin or "").strip()
+    if not cleaned:
+        return None
+    candidate = cleaned if "://" in cleaned else f"http://{cleaned}"
+    parsed = urlparse(candidate)
+    if not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    port = parsed.port
+    if port is None and "://" in cleaned:
+        port = _DEFAULT_PORTS.get(parsed.scheme.lower())
+    return host, port
+
+
+def _should_provide_proxy_auth(auth_challenge: dict[str, Any] | None, proxy_server: str) -> bool:
+    """Return True strictly when a Proxy auth challenge matches the configured proxy host and port."""
+    if not auth_challenge or not proxy_server:
+        return False
+    if str(auth_challenge.get("source") or "") != "Proxy":
+        return False
+    proxy_hp = _parse_host_port(proxy_server)
+    challenge_hp = _parse_host_port(str(auth_challenge.get("origin") or ""))
+    if proxy_hp is None or challenge_hp is None:
+        return False
+    proxy_host, proxy_port = proxy_hp
+    chal_host, chal_port = challenge_hp
+    if chal_host != proxy_host:
+        return False
+    if proxy_port is not None and chal_port is not None:
+        return chal_port == proxy_port
+    if proxy_port is not None and chal_port is None:
+        return proxy_port in (80, 443, 1080)
+    return True
 
 
 def _pick_free_port() -> int:
@@ -47,13 +93,20 @@ def _wait_for_cdp_target(port: int, deadline: float) -> str:
 
 
 class _CDPSession:
-    def __init__(self, ws: websocket.WebSocket, proxy_auth: tuple[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        ws: websocket.WebSocket,
+        proxy_server: str = "",
+        proxy_auth: tuple[str, str] | None = None,
+    ) -> None:
         self._ws = ws
         self._next_id = 1
+        self._proxy_server = proxy_server
         self._proxy_auth = proxy_auth
-        self.main_status = 0
+        self.main_frame_id: str = ""
+        self.main_status: int = 0
         self.main_headers: dict[str, Any] = {}
-        self.load_fired = False
+        self.load_fired: bool = False
 
     def send(self, method: str, params: dict[str, Any] | None = None) -> int:
         msg_id = self._next_id
@@ -68,11 +121,13 @@ class _CDPSession:
         method = event.get("method")
         params = event.get("params") or {}
         if method == "Network.responseReceived" and params.get("type") == "Document":
-            resp = params.get("response") or {}
-            status = int(resp.get("status") or 0)
-            if status > 0:
-                self.main_status = status
-                self.main_headers = resp.get("headers") or {}
+            frame_id = str(params.get("frameId") or "")
+            if self.main_frame_id and frame_id == self.main_frame_id:
+                resp = params.get("response") or {}
+                status = int(resp.get("status") or 0)
+                if status > 0:
+                    self.main_status = status
+                    self.main_headers = resp.get("headers") or {}
         elif method == "Page.loadEventFired":
             self.load_fired = True
         elif method == "Fetch.requestPaused":
@@ -81,27 +136,38 @@ class _CDPSession:
                 self.send("Fetch.continueRequest", {"requestId": req_id})
         elif method == "Fetch.authRequired":
             req_id = params.get("requestId")
-            if req_id:
-                if self._proxy_auth is not None:
-                    self.send(
-                        "Fetch.continueWithAuth",
-                        {
-                            "requestId": req_id,
-                            "authChallengeResponse": {
-                                "response": "ProvideCredentials",
-                                "username": self._proxy_auth[0],
-                                "password": self._proxy_auth[1],
-                            },
+            if not req_id:
+                return
+            auth_challenge = params.get("authChallenge") or {}
+            if self._proxy_auth is not None and _should_provide_proxy_auth(auth_challenge, self._proxy_server):
+                self.send(
+                    "Fetch.continueWithAuth",
+                    {
+                        "requestId": req_id,
+                        "authChallengeResponse": {
+                            "response": "ProvideCredentials",
+                            "username": self._proxy_auth[0],
+                            "password": self._proxy_auth[1],
                         },
-                    )
-                else:
-                    self.send(
-                        "Fetch.continueWithAuth",
-                        {
-                            "requestId": req_id,
-                            "authChallengeResponse": {"response": "Default"},
-                        },
-                    )
+                    },
+                )
+            elif str(auth_challenge.get("source") or "") == "Proxy":
+                self.send(
+                    "Fetch.continueWithAuth",
+                    {
+                        "requestId": req_id,
+                        "authChallengeResponse": {"response": "CancelAuth"},
+                    },
+                )
+            else:
+                # Never supply proxy credentials to origin HTTP 401 challenges.
+                self.send(
+                    "Fetch.continueWithAuth",
+                    {
+                        "requestId": req_id,
+                        "authChallengeResponse": {"response": "Default"},
+                    },
+                )
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout_sec: float = 10.0) -> dict[str, Any]:
         msg_id = self.send(method, params)
@@ -139,6 +205,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     user_data_dir = tempfile.mkdtemp(prefix="proxier-chrome-cdp-")
 
     proxy_cfg = parse_proxy_url(req.proxy_url)
+    proxy_server = ""
     proxy_auth: tuple[str, str] | None = None
 
     cmd = [
@@ -155,7 +222,8 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         "about:blank",
     ]
     if proxy_cfg:
-        cmd.append(f"--proxy-server={proxy_cfg['server']}")
+        proxy_server = proxy_cfg["server"]
+        cmd.append(f"--proxy-server={proxy_server}")
         if "username" in proxy_cfg or "password" in proxy_cfg:
             proxy_auth = (proxy_cfg.get("username", ""), proxy_cfg.get("password", ""))
 
@@ -168,7 +236,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     try:
         ws_url = _wait_for_cdp_target(port, min(deadline, time.monotonic() + 10.0))
         ws = websocket.create_connection(ws_url, timeout=max(2.0, deadline - time.monotonic()))
-        cdp = _CDPSession(ws, proxy_auth=proxy_auth)
+        cdp = _CDPSession(ws, proxy_server=proxy_server, proxy_auth=proxy_auth)
 
         cdp.call("Page.enable", timeout_sec=5.0)
         cdp.call("Network.enable", timeout_sec=5.0)
@@ -177,10 +245,17 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
             timeout_sec=5.0,
         )
+        frame_tree = cdp.call("Page.getFrameTree", timeout_sec=5.0)
+        root_frame = (frame_tree.get("frameTree") or {}).get("frame") or {}
+        if root_frame.get("id"):
+            cdp.main_frame_id = str(root_frame["id"])
+
         if proxy_auth is not None:
             cdp.call("Fetch.enable", {"handleAuthRequests": True}, timeout_sec=5.0)
 
-        cdp.call("Page.navigate", {"url": req.url}, timeout_sec=max(2.0, deadline - time.monotonic()))
+        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=max(2.0, deadline - time.monotonic()))
+        if nav_res.get("frameId"):
+            cdp.main_frame_id = str(nav_res["frameId"])
         cdp.wait_for_load(deadline)
 
         eval_timeout = min(5.0, max(1.0, deadline - time.monotonic()))

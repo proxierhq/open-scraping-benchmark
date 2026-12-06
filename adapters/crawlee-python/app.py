@@ -9,6 +9,7 @@ from typing import Any
 from crawlee.configuration import Configuration
 from crawlee.crawlers import PlaywrightCrawler, PlaywrightCrawlingContext
 from crawlee.proxy_configuration import ProxyConfiguration
+from crawlee.storage_clients import MemoryStorageClient
 
 from _shared.py_runtime import (
     ScrapeRequest,
@@ -22,7 +23,9 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(5.0, req.timeout_ms / 1000.0)
     outcome: dict[str, Any] = {}
 
-    config = Configuration(persist_storage=False, purge_on_start=True)
+    # Crawlee 1.11.5 uses an isolated in-memory MemoryStorageClient per attempt.
+    config = Configuration(purge_on_start=True)
+    storage_client = MemoryStorageClient()
     proxy_configuration = (
         ProxyConfiguration(proxy_urls=[req.proxy_url]) if req.proxy_url else None
     )
@@ -34,6 +37,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         request_handler_timeout=timedelta(seconds=timeout_sec + 5.0),
         proxy_configuration=proxy_configuration,
         configuration=config,
+        storage_client=storage_client,
         browser_launch_options={
             "args": ["--no-sandbox", "--disable-dev-shm-usage"],
         },

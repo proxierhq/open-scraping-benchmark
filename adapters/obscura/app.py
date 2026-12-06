@@ -51,9 +51,10 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         )
 
     html_text = raw_out.decode("utf-8", errors="replace")
-    http_status = 200 if html_text else 0
+    # Obscura's --dump html CLI does not emit HTTP status metadata; report 0 (unknown)
+    # rather than fabricating 200 on an HTML block/error page.
     return ScrapeResult(
-        http_status=http_status,
+        http_status=0,
         final_url=req.url,
         content_type="text/html; charset=utf-8" if html_text else "",
         body_bytes=len(raw_out),

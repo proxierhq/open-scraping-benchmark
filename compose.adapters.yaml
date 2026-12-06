@@ -79,6 +79,14 @@ services:
     environment:
       ADAPTER_BIND_ADDR: ":8090"
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
+      FIRECRAWL_CONFIGURED_PROXY_URL: "${FIRECRAWL_CONFIGURED_PROXY_URL:-}"
+      FIRECRAWL_PROXY_ROUTER_URL: "${FIRECRAWL_PROXY_ROUTER_URL:-}"
+      # Comma-separated cgroup memory.current paths under /host-cgroup for all
+      # Firecrawl sidecars. When unset or any path is unreadable, the runtime
+      # automatically downgrades memory_scope to container_cgroup.
+      SIDECAR_CGROUP_PATHS: "${FIRECRAWL_SIDECAR_CGROUP_PATHS:-}"
+    volumes:
+      - /sys/fs/cgroup:/host-cgroup:ro
     depends_on:
       - firecrawl-api
     cpus: "0.5"
@@ -98,12 +106,55 @@ services:
     networks:
       - proxier-adapters-net
 
+  firecrawl-rabbitmq:
+    image: rabbitmq:3-alpine
+    container_name: proxier-firecrawl-rabbitmq
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    cpus: "0.5"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
+  firecrawl-nuq-postgres:
+    image: proxier-firecrawl-nuq-postgres:v2.8.0
+    container_name: proxier-firecrawl-nuq-postgres
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/nuq-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${FIRECRAWL_POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${FIRECRAWL_POSTGRES_PASSWORD:-postgres}"
+      POSTGRES_DB: "${FIRECRAWL_POSTGRES_DB:-postgres}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    cpus: "0.5"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
   firecrawl-playwright:
-    image: ghcr.io/mendableai/playwright-service:latest
+    image: proxier-firecrawl-playwright:v2.8.0
     container_name: proxier-firecrawl-playwright
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/playwright-service-ts
     restart: unless-stopped
     environment:
       PORT: "3000"
+      PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-}"
+      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-}"
+      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-}"
     shm_size: 256m
     cpus: "1.0"
     mem_limit: 1536m
@@ -112,19 +163,33 @@ services:
       - proxier-adapters-net
 
   firecrawl-api:
-    image: ghcr.io/mendableai/firecrawl:latest
+    image: proxier-firecrawl-api:v2.8.0
     container_name: proxier-firecrawl-api
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/api
     restart: unless-stopped
     environment:
       HOST: "0.0.0.0"
       PORT: "3002"
       REDIS_URL: "redis://firecrawl-redis:6379"
       REDIS_RATE_LIMIT_URL: "redis://firecrawl-redis:6379"
+      NUQ_RABBITMQ_URL: "amqp://firecrawl-rabbitmq:5672"
+      POSTGRES_HOST: "firecrawl-nuq-postgres"
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "${FIRECRAWL_POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${FIRECRAWL_POSTGRES_PASSWORD:-postgres}"
+      POSTGRES_DB: "${FIRECRAWL_POSTGRES_DB:-postgres}"
       PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
       USE_DB_AUTHENTICATION: "false"
     depends_on:
-      - firecrawl-redis
-      - firecrawl-playwright
+      firecrawl-redis:
+        condition: service_started
+      firecrawl-playwright:
+        condition: service_started
+      firecrawl-rabbitmq:
+        condition: service_healthy
+      firecrawl-nuq-postgres:
+        condition: service_healthy
     cpus: "1.0"
     mem_limit: 1024m
     pids_limit: 128
