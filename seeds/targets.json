@@ -1,0 +1,849 @@
+[
+  {
+    "domain": "walgreens.com",
+    "url": "https://www.walgreens.com/",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "farfetch.com",
+    "url": "https://www.farfetch.com/shopping/women/dresses-1/items.aspx",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "aa.com",
+    "url": "https://www.aa.com/homePage.do",
+    "category": "travel",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "bedbathandbeyond.com",
+    "url": "https://buybuybaby.bedbathandbeyond.com/Baby/Cloud-Muslin-Sage-WHite-5pc-Bedding-Set-Levtex-Baby/43435980/product.html",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "united.com",
+    "url": "https://www.united.com/en/us",
+    "category": "travel",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "marriott.com",
+    "url": "https://www.marriott.com/en-us/hotels/nycmq-new-york-marriott-marquis/overview/",
+    "category": "travel",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "kohls.com",
+    "url": "https://www.kohls.com/",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "lululemon.com",
+    "url": "https://shop.lululemon.com/p/mens-jackets-and-hoodies-hoodies/Ease-The-Day-Hoodie/_/prod20009295",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "ups.com",
+    "url": "https://www.ups.com/us/en/home",
+    "category": "other",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "kroger.com",
+    "url": "https://www.kroger.com/p/kroger-vitamin-d-whole-milk/0001111041700",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "homedepot.com",
+    "url": "https://www.homedepot.com/p/Milwaukee-M18-FUEL-18-Volt-Lithium-Ion-Brushless-Cordless-Gen-II-18-Gauge-Brad-Nailer-Tool-Only-2746-20/309752194",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "emirates.com",
+    "url": "https://www.emirates.com/us/english/",
+    "category": "travel",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "mouser.com",
+    "url": "https://www.mouser.com/ProductDetail/DFRobot/FIT1030?qs=6avfeC6zeS76UUpWZZX%252B0w%3D%3D",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "louisvuitton.com",
+    "url": "https://us.louisvuitton.com/eng-us/products/lv-tilted-sneaker-nvprod7310009v/1AJS39",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "petsmart.com",
+    "url": "https://www.petsmart.com/",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "jcpenney.com",
+    "url": "https://www.jcpenney.com/",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "apartments.com",
+    "url": "https://www.apartments.com/new-york-ny/",
+    "category": "real_estate",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "zara.com",
+    "url": "https://www.zara.com/us/en/100-linen-zip-up-overshirt-p04410115.html",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "hilton.com",
+    "url": "https://www.hilton.com/en/hotels/nycnhhh-new-york-hilton-midtown/",
+    "category": "travel",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "adidas.com",
+    "url": "https://www.adidas.com/us/men-shoes",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "bestbuy.com",
+    "url": "https://www.bestbuy.com/?intl=nosplash",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "imdb.com",
+    "url": "https://www.imdb.com/chart/top/",
+    "category": "reference",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "redfin.com",
+    "url": "https://www.redfin.com/",
+    "category": "real_estate",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "booking.com",
+    "url": "https://www.booking.com/index.html?lang=en-us&selected_currency=USD",
+    "category": "travel",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "rentalcars.com",
+    "url": "https://www.rentalcars.com/",
+    "category": "travel",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "cycletrader.com",
+    "url": "https://www.cycletrader.com/",
+    "category": "classifieds",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "compass.com",
+    "url": "https://www.compass.com/homes-for-sale/chicago-il/",
+    "category": "real_estate",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "rent.com",
+    "url": "https://www.rent.com/",
+    "category": "real_estate",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "commercialtrucktrader.com",
+    "url": "https://www.commercialtrucktrader.com/",
+    "category": "classifieds",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "apartmentguide.com",
+    "url": "https://www.apartmentguide.com/",
+    "category": "real_estate",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "equipmenttrader.com",
+    "url": "https://www.equipmenttrader.com/",
+    "category": "classifieds",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "aerotrader.com",
+    "url": "https://www.aerotrader.com/",
+    "category": "classifieds",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "atvtrader.com",
+    "url": "https://www.atvtrader.com/",
+    "category": "classifieds",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "gamestop.com",
+    "url": "https://www.gamestop.com/",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "indeed.com",
+    "url": "https://www.indeed.com/",
+    "category": "jobs",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "cars.com",
+    "url": "https://www.cars.com/vehicledetail/31cd78d0-912d-4453-8a36-11d2714eb76e/",
+    "category": "classifieds",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "stockx.com",
+    "url": "https://stockx.com/category/sneakers",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "glassdoor.com",
+    "url": "https://www.glassdoor.com/Reviews/Google-Reviews-E9079.htm",
+    "category": "jobs",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "redbubble.com",
+    "url": "https://www.redbubble.com/",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "digikey.com",
+    "url": "https://www.digikey.com/en/products/detail/texas-instruments/NE555P/277057",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "ssense.com",
+    "url": "https://www.ssense.com/en-us/men",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "newegg.com",
+    "url": "https://www.newegg.com/",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "quora.com",
+    "url": "https://www.quora.com/What-is-the-best-way-to-learn-to-program",
+    "category": "reference",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "upwork.com",
+    "url": "https://www.upwork.com/freelance-jobs/",
+    "category": "jobs",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "carvana.com",
+    "url": "https://www.carvana.com/cars",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "axs.com",
+    "url": "https://www.axs.com/events",
+    "category": "tickets",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "asda.com",
+    "url": "https://www.asda.com/groceries/product/frozen-waffles-shapes-wedges/mccain-potato-smiles-454g/478142",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "goat.com",
+    "url": "https://www.goat.com/sneakers",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "zoopla.co.uk",
+    "url": "https://www.zoopla.co.uk/for-sale/property/london/",
+    "category": "real_estate",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "vestiairecollective.com",
+    "url": "https://www.vestiairecollective.com/",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "crunchbase.com",
+    "url": "https://www.crunchbase.com/",
+    "category": "reference",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "autozone.com",
+    "url": "https://www.autozone.com/p/valvoline-motor-oil-vv179/539362",
+    "category": "retail",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "cargurus.com",
+    "url": "https://www.cargurus.com/details/440130010",
+    "category": "classifieds",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "hoka.com",
+    "url": "https://www.hoka.com/en/us/mens-road/",
+    "category": "retail",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "seloger.com",
+    "url": "https://www.seloger.com/",
+    "category": "real_estate",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "etsy.com",
+    "url": "https://www.etsy.com/c/jewelry",
+    "category": "retail",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "budget.com",
+    "url": "https://www.budget.com/",
+    "category": "travel",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "yelp.com",
+    "url": "https://www.yelp.com/search?find_desc=pizza&find_loc=New+York%2C+NY",
+    "category": "reviews",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "allegro.pl",
+    "url": "https://allegro.pl/",
+    "category": "retail",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "neimanmarcus.com",
+    "url": "https://www.neimanmarcus.com/",
+    "category": "retail",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "stubhub.com",
+    "url": "https://www.stubhub.com/",
+    "category": "tickets",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "tripadvisor.com",
+    "url": "https://www.tripadvisor.com/Tourism-g60763-New_York_City_New_York-Vacations.html",
+    "category": "travel",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "seatgeek.com",
+    "url": "https://seatgeek.com/",
+    "category": "tickets",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "flyfrontier.com",
+    "url": "https://www.flyfrontier.com/",
+    "category": "travel",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "monster.com",
+    "url": "https://www.monster.com/jobs/q-software-engineer-jobs",
+    "category": "jobs",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "avis.com",
+    "url": "https://www.avis.com/",
+    "category": "travel",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "leboncoin.fr",
+    "url": "https://www.leboncoin.fr/",
+    "category": "classifieds",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "saksfifthavenue.com",
+    "url": "https://www.saksfifthavenue.com/product/loewe-striped-slim-zip-front-top-0400026423433.html",
+    "category": "retail",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "reuters.com",
+    "url": "https://www.reuters.com/",
+    "category": "news",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "carfax.com",
+    "url": "https://www.carfax.com/",
+    "category": "classifieds",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "nordstromrack.com",
+    "url": "https://www.nordstromrack.com/",
+    "category": "retail",
+    "anti_bot": "F5/Shape",
+    "enabled": true
+  },
+  {
+    "domain": "nordstrom.com",
+    "url": "https://www.nordstrom.com/",
+    "category": "retail",
+    "anti_bot": "F5/Shape",
+    "enabled": true
+  },
+  {
+    "domain": "cineplex.com",
+    "url": "https://www.cineplex.com/",
+    "category": "tickets",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "hertz.com",
+    "url": "https://www.hertz.com/rentacar/reservation/",
+    "category": "travel",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "nationalcar.com",
+    "url": "https://www.nationalcar.com/",
+    "category": "travel",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "coles.com.au",
+    "url": "https://www.coles.com.au/",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "harveynorman.com.au",
+    "url": "https://www.harveynorman.com.au/",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "heb.com",
+    "url": "https://www.heb.com/category/shop/dairy-eggs/2863/490016",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "alamo.com",
+    "url": "https://www.alamo.com/",
+    "category": "travel",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "copart.com",
+    "url": "https://www.copart.com/",
+    "category": "classifieds",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "auction.com",
+    "url": "https://www.auction.com/",
+    "category": "real_estate",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "transat.com",
+    "url": "https://www.transat.com/en-CA",
+    "category": "travel",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "albertsons.com",
+    "url": "https://www.albertsons.com/",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "menards.com",
+    "url": "https://www.menards.com/",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "safeway.com",
+    "url": "https://www.safeway.com/",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "iaai.com",
+    "url": "https://www.iaai.com/",
+    "category": "classifieds",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "davidjones.com",
+    "url": "https://www.davidjones.com/",
+    "category": "retail",
+    "anti_bot": "Imperva",
+    "enabled": true
+  },
+  {
+    "domain": "realtor.com",
+    "url": "https://www.realtor.com/realestateandhomes-search/New-York_NY",
+    "category": "real_estate",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "footlocker.com",
+    "url": "https://www.footlocker.com/",
+    "category": "retail",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "myer.com.au",
+    "url": "https://www.myer.com.au/",
+    "category": "retail",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "costco.com",
+    "url": "https://www.costco.com/",
+    "category": "retail",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "ticketmaster.com",
+    "url": "https://www.ticketmaster.com/",
+    "category": "tickets",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "kidsfootlocker.com",
+    "url": "https://www.kidsfootlocker.com/",
+    "category": "retail",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "hyatt.com",
+    "url": "https://www.hyatt.com/loyalty/en-US",
+    "category": "travel",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "wizzair.com",
+    "url": "https://wizzair.com/",
+    "category": "travel",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "champssports.com",
+    "url": "https://www.champssports.com/",
+    "category": "retail",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "arcteryx.com",
+    "url": "https://arcteryx.com/us/en",
+    "category": "retail",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "realestate.com.au",
+    "url": "https://www.realestate.com.au/",
+    "category": "real_estate",
+    "anti_bot": "Kasada",
+    "enabled": true
+  },
+  {
+    "domain": "fiverr.com",
+    "url": "https://www.fiverr.com/categories/graphics-design",
+    "category": "jobs",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "harborfreight.com",
+    "url": "https://www.harborfreight.com/",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "ralphlauren.com",
+    "url": "https://www.ralphlauren.com/men-clothing-button-down-shirts/garment-dyed-oxford-shirt/460022.html",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "bathandbodyworks.com",
+    "url": "https://www.bathandbodyworks.com/",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "chegg.com",
+    "url": "https://www.chegg.com/",
+    "category": "other",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "totalwine.com",
+    "url": "https://www.totalwine.com/",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "hotpads.com",
+    "url": "https://hotpads.com/new-york-ny/apartments-for-rent",
+    "category": "real_estate",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "sallybeauty.com",
+    "url": "https://www.sallybeauty.com/hair-color/",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "skyscanner.net",
+    "url": "https://www.skyscanner.net/transport/flights/nyca/lond/",
+    "category": "travel",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "trulia.com",
+    "url": "https://www.trulia.com/NY/New_York/",
+    "category": "real_estate",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "zillow.com",
+    "url": "https://www.zillow.com/",
+    "category": "real_estate",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "belk.com",
+    "url": "https://www.belk.com/",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "wayfair.com",
+    "url": "https://www.wayfair.com/",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "wikipedia.org",
+    "url": "https://en.wikipedia.org/wiki/Web_scraping",
+    "category": "reference",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "python.org",
+    "url": "https://www.python.org/",
+    "category": "open_source",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "fandango.com",
+    "url": "https://www.fandango.com/",
+    "category": "tickets",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "libreoffice.org",
+    "url": "https://www.libreoffice.org/",
+    "category": "open_source",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "openstreetmap.org",
+    "url": "https://www.openstreetmap.org/about",
+    "category": "reference",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "wiktionary.org",
+    "url": "https://en.wiktionary.org/wiki/Wiktionary:Main_Page",
+    "category": "reference",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "woot.com",
+    "url": "https://www.woot.com/",
+    "category": "retail",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "freebsd.org",
+    "url": "https://www.freebsd.org/",
+    "category": "open_source",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "underarmour.com",
+    "url": "https://www.underarmour.com/",
+    "category": "retail",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "ruby-lang.org",
+    "url": "https://www.ruby-lang.org/",
+    "category": "open_source",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  }
+]

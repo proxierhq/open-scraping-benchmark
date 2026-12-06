@@ -1,0 +1,18 @@
+# Internal agent instructions symlink — NEVER commit or publish
+AGENTS.md
+
+# Local environment secrets — NEVER commit
+.env
+.env.*
+!.env.example
+
+# Build & local runtime data
+/bin/
+/dist/
+/data/
+/screenshots/
+*.exe
+*.out
+coverage.txt
+.DS_Store
+*.swp
