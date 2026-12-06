@@ -14,7 +14,7 @@ services:
     volumes:
       - proxier-bench-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-proxier} -d ${POSTGRES_DB:-proxier}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -32,9 +32,10 @@ services:
     restart: "no"
     command: ["--migrate", "--seed"]
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable
-      RUNNER_MODE: ${RUNNER_MODE:-mock}
-      VERDICT_JUDGE: ${VERDICT_JUDGE:-none}
+      # Override DATABASE_URL with a percent-encoded DSN if POSTGRES_PASSWORD contains reserved URI chars (e.g. '#', '/').
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable}
+      RUNNER_MODE: mock
+      VERDICT_JUDGE: none
       JEV_MODEL: ${JEV_MODEL:-jev-1.14}
     depends_on:
       postgres:
@@ -46,7 +47,7 @@ services:
 
   mock-adapter:
     image: proxier-mock-adapter:dev
-    container_name: proxier-mock-adapter
+    container_name: proxier-bench-mock-adapter
     build:
       context: .
       dockerfile: Dockerfile.mock-adapter
@@ -62,13 +63,14 @@ services:
 
   go-engine:
     image: proxier-go-engine:dev
-    container_name: proxier-go-engine
+    container_name: proxier-bench-go-engine
     build:
       context: .
       dockerfile: Dockerfile.engine
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable
+      # Override DATABASE_URL with a percent-encoded DSN if POSTGRES_PASSWORD contains reserved URI chars (e.g. '#', '/').
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable}
       API_BIND_ADDR: ":8080"
       INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-dev-internal-secret-change-me}
       RUNNER_LOCATION: ${RUNNER_LOCATION:-EU (Helsinki)}
