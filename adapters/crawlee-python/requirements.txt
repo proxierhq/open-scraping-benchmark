@@ -1,0 +1,2 @@
+crawlee[playwright]>=1.0,<2.0
+Pillow>=11.0,<13.0

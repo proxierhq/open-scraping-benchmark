@@ -1,0 +1,358 @@
+"""Unit tests for adapters/_shared/py_runtime.py."""
+
+from __future__ import annotations
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.request import Request, urlopen
+
+# Allow running directly via `python3 -m unittest adapters/_shared/test_py_runtime.py`.
+ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
+if ADAPTERS_DIR not in sys.path:
+    sys.path.insert(0, ADAPTERS_DIR)
+
+from _shared.py_runtime import (  # noqa: E402
+    AdapterServer,
+    ScrapeRequest,
+    ScrapeResult,
+    extract_html_metadata,
+    filter_headers_subset,
+    parse_proxy_url,
+    scrub_proxy_credentials,
+)
+
+# Valid minimal 1x1 WebP image (44 bytes: RIFF + WEBP + VP8 keyframe).
+SAMPLE_WEBP_BYTES = base64.b64decode(
+    "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA="
+)
+
+
+def _start_test_server(
+    scrape_fn,
+    *,
+    adapter_slug: str = "test-py",
+    supports_screenshots: bool = False,
+    cgroup_paths: tuple[str, ...] = (),
+    sample_interval_sec: float = 0.015,
+) -> tuple[AdapterServer, str]:
+    srv = AdapterServer(
+        bind_addr=("127.0.0.1", 0),
+        adapter_slug=adapter_slug,
+        scrape_fn=scrape_fn,
+        supports_screenshots=supports_screenshots,
+        cgroup_paths=cgroup_paths,
+        sample_interval_sec=sample_interval_sec,
+    )
+    host, port = srv.server_address[:2]
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    return srv, f"http://{host}:{port}"
+
+
+def _post_scrape(base_url: str, body: dict) -> tuple[int, dict]:
+    raw = json.dumps(body).encode("utf-8")
+    req = Request(
+        f"{base_url}/scrape",
+        data=raw,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+class PyRuntimeTest(unittest.TestCase):
+    def test_healthz_and_concurrency_serialization(self) -> None:
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        entered_first = threading.Event()
+
+        def slow_scrape(req: ScrapeRequest) -> ScrapeResult:
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            entered_first.set()
+            time.sleep(0.12)
+            with lock:
+                active -= 1
+            return ScrapeResult(
+                http_status=200,
+                final_url=req.url,
+                html="<html><head><title>OK</title></head><body><p>Hello</p></body></html>",
+            )
+
+        srv, base_url = _start_test_server(slow_scrape, cgroup_paths=("/nonexistent/cgroup",))
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(_post_scrape, base_url, {"url": "https://example.com/1", "timeout_ms": 5000})
+                self.assertTrue(entered_first.wait(timeout=3.0))
+                # /healthz must respond immediately even while a scrape holds the mutex.
+                with urlopen(f"{base_url}/healthz", timeout=2) as health_resp:
+                    self.assertEqual(health_resp.status, 200)
+                    self.assertEqual(
+                        json.loads(health_resp.read().decode("utf-8")),
+                        {"status": "ok", "adapter": "test-py"},
+                    )
+                fut2 = pool.submit(_post_scrape, base_url, {"url": "https://example.com/2", "timeout_ms": 5000})
+                status1, body1 = fut1.result(timeout=10)
+                status2, body2 = fut2.result(timeout=10)
+
+            self.assertEqual(status1, 200)
+            self.assertEqual(status2, 200)
+            self.assertEqual(max_active, 1, "expected strict concurrency = 1 serialization")
+            self.assertEqual(body1["title"], "OK")
+            self.assertEqual(body2["title"], "OK")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_periodic_cgroup_peak_memory_capture(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proxier-py-cgroup-") as tmpdir:
+            cgroup_file = os.path.join(tmpdir, "memory.current")
+            with open(cgroup_file, "w", encoding="utf-8") as fh:
+                fh.write(str(50 * 1024 * 1024))
+
+            def spiking_scrape(req: ScrapeRequest) -> ScrapeResult:
+                time.sleep(0.03)
+                # Spike memory mid-attempt to 200 MiB, hold across multiple sampler ticks, then drop back.
+                with open(cgroup_file, "w", encoding="utf-8") as fh:
+                    fh.write(str(200 * 1024 * 1024))
+                time.sleep(0.08)
+                with open(cgroup_file, "w", encoding="utf-8") as fh:
+                    fh.write(str(60 * 1024 * 1024))
+                time.sleep(0.03)
+                return ScrapeResult(http_status=200, final_url=req.url, html="<html><body>Spiked</body></html>")
+
+            srv, base_url = _start_test_server(
+                spiking_scrape,
+                cgroup_paths=(cgroup_file,),
+                sample_interval_sec=0.015,
+            )
+            try:
+                status, body = _post_scrape(base_url, {"url": "https://example.com/", "timeout_ms": 5000})
+                self.assertEqual(status, 200)
+                self.assertEqual(body["memory_scope"], "container_cgroup")
+                self.assertGreaterEqual(body["peak_memory_mb"], 199.0)
+                self.assertLessEqual(body["peak_memory_mb"], 201.0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_single_scope_pinning_never_mixes_scopes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proxier-py-pin-") as tmpdir:
+            cgroup_file = os.path.join(tmpdir, "memory.current")
+            # Intentionally tiny reading (1 MiB) below process RSS to prove fallback is never mixed in.
+            with open(cgroup_file, "w", encoding="utf-8") as fh:
+                fh.write(str(1 * 1024 * 1024))
+
+            def deleting_scrape(req: ScrapeRequest) -> ScrapeResult:
+                time.sleep(0.02)
+                os.unlink(cgroup_file)
+                time.sleep(0.05)
+                return ScrapeResult(http_status=200, final_url=req.url, html="<html><body>Pinned</body></html>")
+
+            srv, base_url = _start_test_server(
+                deleting_scrape,
+                cgroup_paths=(cgroup_file,),
+                sample_interval_sec=0.01,
+            )
+            try:
+                status, body = _post_scrape(base_url, {"url": "https://example.com/"})
+                self.assertEqual(status, 200)
+                self.assertEqual(body["memory_scope"], "container_cgroup")
+                self.assertEqual(body["peak_memory_mb"], 1.0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # When no cgroup file exists at start, pins to process_fallback.
+        srv2, base_url2 = _start_test_server(
+            lambda req: ScrapeResult(http_status=200, final_url=req.url, html="<p>Fallback</p>"),
+            cgroup_paths=("/nonexistent/v2", "/nonexistent/v1"),
+        )
+        try:
+            status, body = _post_scrape(base_url2, {"url": "https://example.com/"})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["memory_scope"], "process_fallback")
+            self.assertGreater(body["peak_memory_mb"], 0)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+    def test_html_metadata_and_header_filtering(self) -> None:
+        html = """
+        <!doctype html>
+        <html>
+          <head>
+            <title>  Example &amp; Benchmark   Title </title>
+            <style>.hidden { color: red; }</style>
+            <script>const secret = "do not include script";</script>
+          </head>
+          <body>
+            <noscript>No JS fallback text</noscript>
+            <h1>Hello   World</h1>
+            <p>Visible &lt;content&gt; here.</p>
+            <svg><text>SVG Noise</text></svg>
+          </body>
+        </html>
+        """
+        title, visible = extract_html_metadata(html)
+        self.assertEqual(title, "Example & Benchmark Title")
+        self.assertIn("Hello World", visible)
+        self.assertIn("Visible <content> here.", visible)
+        self.assertNotIn("do not include script", visible)
+        self.assertNotIn("color: red", visible)
+        self.assertNotIn("No JS fallback", visible)
+        self.assertNotIn("SVG Noise", visible)
+
+        long_html = "<p>" + ("a" * 6000) + "</p>"
+        _, capped = extract_html_metadata(long_html)
+        self.assertEqual(len(capped), 4000)
+
+        headers = filter_headers_subset(
+            {
+                "Content-Type": "text/html; charset=utf-8",
+                "Server": "cloudflare",
+                "CF-Ray": "8ab123-HEL",
+                "Set-Cookie": "session=secret",
+                "Authorization": "Bearer topsecret",
+                "X-DataDome": "protected",
+            }
+        )
+        self.assertEqual(
+            headers,
+            {
+                "content-type": "text/html; charset=utf-8",
+                "server": "cloudflare",
+                "cf-ray": "8ab123-HEL",
+                "x-datadome": "protected",
+            },
+        )
+
+    def test_proxy_credential_redaction_on_error(self) -> None:
+        proxy_url = "http://user-session-98765:s3cr3tP4ss!@proxy.example.net:8000"
+
+        def failing_scrape(req: ScrapeRequest) -> ScrapeResult:
+            raise RuntimeError(
+                f"proxy tunnel failed via {req.proxy_url} for user-session-98765 with s3cr3tP4ss!"
+            )
+
+        srv, base_url = _start_test_server(failing_scrape, cgroup_paths=("/nonexistent",))
+        try:
+            status, body = _post_scrape(
+                base_url,
+                {
+                    "url": "https://example.com/",
+                    "proxy_url": proxy_url,
+                    "timeout_ms": 5000,
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body["http_status"], 0)
+            self.assertEqual(body["error_kind"], "proxy_error")
+            serialized = json.dumps(body)
+            self.assertNotIn("user-session-98765", serialized)
+            self.assertNotIn("s3cr3tP4ss!", serialized)
+            self.assertIn("<redacted>", body["error_message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        parsed = parse_proxy_url(proxy_url)
+        self.assertEqual(
+            parsed,
+            {
+                "server": "http://proxy.example.net:8000",
+                "username": "user-session-98765",
+                "password": "s3cr3tP4ss!",
+            },
+        )
+        self.assertNotIn("s3cr3tP4ss!", scrub_proxy_credentials("failed: s3cr3tP4ss!", proxy_url))
+
+    def test_optional_screenshot_inclusion_and_omission(self) -> None:
+        # 1. Adapter supports screenshots -> included only when capture_screenshot=true.
+        srv_browser, url_browser = _start_test_server(
+            lambda req: ScrapeResult(
+                http_status=200,
+                final_url=req.url,
+                html="<p>Browser</p>",
+                screenshot_bytes=SAMPLE_WEBP_BYTES,
+            ),
+            supports_screenshots=True,
+            cgroup_paths=("/nonexistent",),
+        )
+        try:
+            _, body_off = _post_scrape(
+                url_browser,
+                {"url": "https://example.com/", "capture_screenshot": False},
+            )
+            self.assertNotIn("screenshot_webp_b64", body_off)
+
+            _, body_on = _post_scrape(
+                url_browser,
+                {"url": "https://example.com/", "capture_screenshot": True},
+            )
+            self.assertIn("screenshot_webp_b64", body_on)
+            self.assertEqual(base64.b64decode(body_on["screenshot_webp_b64"]), SAMPLE_WEBP_BYTES)
+        finally:
+            srv_browser.shutdown()
+            srv_browser.server_close()
+
+        # 2. HTTP-only adapter omits screenshot even if capture_screenshot=true.
+        srv_http, url_http = _start_test_server(
+            lambda req: ScrapeResult(
+                http_status=200,
+                final_url=req.url,
+                html="<p>HTTP</p>",
+                screenshot_bytes=SAMPLE_WEBP_BYTES,
+            ),
+            supports_screenshots=False,
+            cgroup_paths=("/nonexistent",),
+        )
+        try:
+            _, body_http = _post_scrape(
+                url_http,
+                {"url": "https://example.com/", "capture_screenshot": True},
+            )
+            self.assertNotIn("screenshot_webp_b64", body_http)
+        finally:
+            srv_http.shutdown()
+            srv_http.server_close()
+
+        # 3. Corrupt screenshot bytes never fail the scrape attempt.
+        srv_bad, url_bad = _start_test_server(
+            lambda req: ScrapeResult(
+                http_status=200,
+                final_url=req.url,
+                html="<p>Still OK</p>",
+                screenshot_bytes=b"not-a-valid-image",
+            ),
+            supports_screenshots=True,
+            cgroup_paths=("/nonexistent",),
+        )
+        try:
+            status, body_bad = _post_scrape(
+                url_bad,
+                {"url": "https://example.com/", "capture_screenshot": True},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body_bad["http_status"], 200)
+            self.assertEqual(body_bad["error_kind"], "")
+            self.assertNotIn("screenshot_webp_b64", body_bad)
+        finally:
+            srv_bad.shutdown()
+            srv_bad.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

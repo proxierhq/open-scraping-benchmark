@@ -1,0 +1,1 @@
+# Obscura adapter uses the Python stdlib runtime and invokes the native Rust obscura binary.

@@ -1,0 +1,701 @@
+"""Shared HTTP server runtime for containerized Python scraping adapters.
+
+Implements the uniform adapter contract:
+  - GET  /healthz -> 200 {"status": "ok", "adapter": "<slug>"}
+  - POST /scrape  -> 200 ScrapeResponse JSON
+
+Guarantees:
+  - Concurrency = 1 active scrape attempt per container (strict mutex)
+  - Periodic Linux cgroup memory sampling (~25ms) pinned to a single scope
+  - Zero proxy credential echoing in errors, responses, or logs
+  - HTML metadata/visible text extraction and allowlisted response headers
+  - Optional PNG/JPEG -> WebP (quality=75) screenshot encoding via Pillow
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import html as html_lib
+from html.parser import HTMLParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import re
+import resource
+import signal
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import unquote, urlparse
+
+DEFAULT_BIND_ADDR = "127.0.0.1:8090"
+DEFAULT_TIMEOUT_MS = 30000
+DEFAULT_SAMPLE_INTERVAL_SEC = 0.025
+MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
+DEFAULT_VISIBLE_TEXT_CHARS = 4000
+MAX_TITLE_CHARS = 500
+MAX_HEADER_VALUE_CHARS = 512
+DEFAULT_MEMORY_SCOPE = "container_cgroup"
+PROCESS_FALLBACK_SCOPE = "process_fallback"
+
+DEFAULT_CGROUP_PATHS = (
+    "/sys/fs/cgroup/memory.current",
+    "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+)
+
+ALLOWED_HEADERS = frozenset(
+    {
+        "content-type",
+        "server",
+        "cf-ray",
+        "cf-mitigated",
+        "x-datadome",
+        "x-kpsdk-ct",
+        "x-amzn-waf-action",
+        "x-frame-options",
+        "location",
+    }
+)
+
+_URL_CREDENTIALS_RE = re.compile(
+    r"((?:https?|socks[45]h?)://)([^/\s@]+)@",
+    re.IGNORECASE,
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_IGNORED_HTML_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+
+
+@dataclass(frozen=True)
+class ScrapeRequest:
+    url: str
+    proxy_url: str = ""
+    timeout_ms: int = DEFAULT_TIMEOUT_MS
+    capture_screenshot: bool = False
+
+
+@dataclass
+class ScrapeResult:
+    http_status: int = 0
+    final_url: str = ""
+    title: str = ""
+    content_type: str = ""
+    body_bytes: int = 0
+    visible_text_sample: str = ""
+    headers_subset: dict[str, str] = field(default_factory=dict)
+    error_kind: str = ""
+    error_message: str = ""
+    screenshot_bytes: bytes | None = None
+    screenshot_webp_b64: str = ""
+    html: str = ""
+
+
+def parse_bind_addr(raw: str | None) -> tuple[str, int]:
+    """Parse an ADAPTER_BIND_ADDR string like ':8090' or '127.0.0.1:8090'."""
+    addr = (raw or "").strip() or DEFAULT_BIND_ADDR
+    if addr.startswith("["):
+        bracket_end = addr.find("]")
+        if bracket_end == -1 or bracket_end + 1 >= len(addr) or addr[bracket_end + 1] != ":":
+            raise ValueError(f"invalid bind address: {addr!r}")
+        host = addr[1:bracket_end]
+        port = int(addr[bracket_end + 2 :])
+        return host, port
+    if ":" not in addr:
+        raise ValueError(f"invalid bind address: {addr!r}")
+    host, port_str = addr.rsplit(":", 1)
+    if host == "":
+        host = "0.0.0.0"
+    return host, int(port_str)
+
+
+def parse_proxy_url(proxy_url: str) -> dict[str, str] | None:
+    """Split a proxy URL into {server, username?, password?} for browser engines."""
+    cleaned = (proxy_url or "").strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    server = f"{parsed.scheme}://{host}"
+    if parsed.port is not None:
+        server = f"{server}:{parsed.port}"
+    result: dict[str, str] = {"server": server}
+    if parsed.username is not None:
+        result["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        result["password"] = unquote(parsed.password)
+    return result
+
+
+def scrub_proxy_credentials(text: str, proxy_url: str = "") -> str:
+    """Redact proxy credentials and any embedded URL userinfo from error text/logs."""
+    if not text:
+        return ""
+    scrubbed = _URL_CREDENTIALS_RE.sub(r"\1<redacted>@", str(text))
+    cleaned_proxy = (proxy_url or "").strip()
+    if cleaned_proxy:
+        parsed = urlparse(cleaned_proxy)
+        safe_proxy = _URL_CREDENTIALS_RE.sub(r"\1<redacted>@", cleaned_proxy)
+        scrubbed = scrubbed.replace(cleaned_proxy, safe_proxy)
+        candidates: list[str] = []
+        if "@" in parsed.netloc:
+            userinfo = parsed.netloc.rsplit("@", 1)[0]
+            candidates.append(userinfo)
+            candidates.append(unquote(userinfo))
+        if parsed.username:
+            candidates.append(parsed.username)
+            candidates.append(unquote(parsed.username))
+        if parsed.password:
+            candidates.append(parsed.password)
+            candidates.append(unquote(parsed.password))
+        # Replace longest secrets first to avoid partial remnants.
+        for secret in sorted({c for c in candidates if c}, key=len, reverse=True):
+            scrubbed = scrubbed.replace(secret, "<redacted>")
+    return scrubbed
+
+
+def filter_headers_subset(
+    headers: Mapping[str, Any] | Iterable[tuple[Any, Any]] | None,
+    proxy_url: str = "",
+) -> dict[str, str]:
+    """Keep only the safe allowlisted subset of lowercased response headers."""
+    if not headers:
+        return {}
+    items = headers.items() if isinstance(headers, Mapping) else headers
+    subset: dict[str, str] = {}
+    for raw_key, raw_val in items:
+        if raw_key is None or raw_val is None:
+            continue
+        key = (
+            raw_key.decode("latin-1", errors="replace")
+            if isinstance(raw_key, (bytes, bytearray))
+            else str(raw_key)
+        ).strip().lower()
+        if key not in ALLOWED_HEADERS:
+            continue
+        if isinstance(raw_val, (bytes, bytearray)):
+            val = raw_val.decode("latin-1", errors="replace")
+        elif isinstance(raw_val, (list, tuple)):
+            parts = [
+                v.decode("latin-1", errors="replace") if isinstance(v, (bytes, bytearray)) else str(v)
+                for v in raw_val
+                if v is not None
+            ]
+            val = ", ".join(p.strip() for p in parts if p.strip())
+        else:
+            val = str(raw_val)
+        val = _WHITESPACE_RE.sub(" ", val).strip()
+        if not val:
+            continue
+        val = scrub_proxy_credentials(val, proxy_url)[:MAX_HEADER_VALUE_CHARS]
+        if key in subset and subset[key] != val:
+            subset[key] = f"{subset[key]}, {val}"[:MAX_HEADER_VALUE_CHARS]
+        else:
+            subset[key] = val
+    return subset
+
+
+class _MetadataHTMLParser(HTMLParser):
+    def __init__(self, max_text_chars: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self._max_text_chars = max_text_chars
+        self._ignored_depth = 0
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self._text_parts: list[str] = []
+        self._text_len = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _IGNORED_HTML_TAGS:
+            self._ignored_depth += 1
+        elif tag_lower == "title" and self._ignored_depth == 0:
+            self._in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _IGNORED_HTML_TAGS and self._ignored_depth > 0:
+            self._ignored_depth -= 1
+        elif tag_lower == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if not data or self._ignored_depth > 0:
+            return
+        if self._in_title:
+            if sum(len(p) for p in self._title_parts) < MAX_TITLE_CHARS * 2:
+                self._title_parts.append(data)
+            return
+        if self._text_len >= self._max_text_chars * 2:
+            return
+        self._text_parts.append(data)
+        self._text_len += len(data)
+
+    def result(self) -> tuple[str, str]:
+        raw_title = html_lib.unescape("".join(self._title_parts))
+        title = _WHITESPACE_RE.sub(" ", raw_title).strip()[:MAX_TITLE_CHARS]
+        raw_text = html_lib.unescape(" ".join(self._text_parts))
+        visible_text = _WHITESPACE_RE.sub(" ", raw_text).strip()[: self._max_text_chars]
+        return title, visible_text
+
+
+def extract_html_metadata(
+    html_text: str,
+    max_text_chars: int = DEFAULT_VISIBLE_TEXT_CHARS,
+) -> tuple[str, str]:
+    """Extract collapsed <title> and visible body text (ignoring script/style/noscript)."""
+    if not html_text:
+        return "", ""
+    parser = _MetadataHTMLParser(max_text_chars=max(1, max_text_chars))
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        # Fallback for severely broken HTML fragments.
+        pass
+    return parser.result()
+
+
+def is_webp_bytes(raw: bytes | bytearray) -> bool:
+    return len(raw) >= 12 and bytes(raw[:4]) == b"RIFF" and bytes(raw[8:12]) == b"WEBP"
+
+
+def encode_screenshot_webp_b64(raw_bytes: bytes | bytearray | None, quality: int = 75) -> str:
+    """Convert raw PNG/JPEG/WebP screenshot bytes into base64-encoded WebP.
+
+    Returns an empty string if input is empty, Pillow is unavailable, or encoding fails.
+    Never raises so screenshot conversion issues never fail a scrape attempt.
+    """
+    if not raw_bytes:
+        return ""
+    data = bytes(raw_bytes)
+    if is_webp_bytes(data):
+        return base64.b64encode(data).decode("ascii")
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        return ""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            out = io.BytesIO()
+            img.save(out, format="WEBP", quality=quality)
+            return base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:
+        return ""
+
+
+def classify_error_kind(exc: BaseException) -> str:
+    """Classify an exception into a normalized adapter error_kind string."""
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    combined = f"{name} {msg}"
+    if "timeout" in combined or "timed out" in combined:
+        return "timeout"
+    if "proxy" in combined or "407" in combined or "tunnel connection failed" in combined:
+        return "proxy_error"
+    if any(
+        token in combined
+        for token in (
+            "connection",
+            "dns",
+            "name or service not known",
+            "err_name_not_resolved",
+            "err_connection",
+            "ssl",
+            "tls",
+            "certificate",
+            "socket",
+            "network",
+        )
+    ):
+        return "network_error"
+    if any(
+        token in combined
+        for token in (
+            "browser",
+            "target closed",
+            "executable",
+            "crash",
+            "chromium",
+            "firefox",
+            "cdp",
+            "webdriver",
+        )
+    ):
+        return "browser_error"
+    return "scrape_error"
+
+
+def _read_cgroup_bytes(path: str) -> int | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _read_process_memory_bytes() -> int:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        rss_kb = int(parts[1])
+                        if rss_kb > 0:
+                            return rss_kb * 1024
+    except (OSError, ValueError):
+        pass
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if usage > 0:
+        # On Linux ru_maxrss is in KiB.
+        return int(usage) * 1024
+    return 1024 * 1024
+
+
+class MemorySampler:
+    """Periodic peak memory sampler pinned to a single measurement scope."""
+
+    def __init__(
+        self,
+        cgroup_paths: Iterable[str] = DEFAULT_CGROUP_PATHS,
+        interval_sec: float = DEFAULT_SAMPLE_INTERVAL_SEC,
+        cgroup_scope: str = DEFAULT_MEMORY_SCOPE,
+    ) -> None:
+        self._cgroup_paths = tuple(cgroup_paths)
+        self._interval_sec = max(0.005, float(interval_sec))
+        self._cgroup_scope = cgroup_scope or DEFAULT_MEMORY_SCOPE
+        self.scope: str = PROCESS_FALLBACK_SCOPE
+        self._pinned_path: str | None = None
+        self.peak_bytes: int = 0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _pin_scope(self) -> None:
+        for path in self._cgroup_paths:
+            reading = _read_cgroup_bytes(path)
+            if reading is not None:
+                self.scope = self._cgroup_scope
+                self._pinned_path = path
+                self.peak_bytes = reading
+                return
+        self.scope = PROCESS_FALLBACK_SCOPE
+        self._pinned_path = None
+        self.peak_bytes = _read_process_memory_bytes()
+
+    def _sample_once(self) -> None:
+        if self._pinned_path is not None:
+            # Never mix process_fallback readings into a cgroup-pinned peak.
+            reading = _read_cgroup_bytes(self._pinned_path)
+            if reading is not None and reading > self.peak_bytes:
+                self.peak_bytes = reading
+            return
+        reading = _read_process_memory_bytes()
+        if reading > self.peak_bytes:
+            self.peak_bytes = reading
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(self._interval_sec):
+            self._sample_once()
+
+    def start(self) -> None:
+        self._pin_scope()
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="cgroup-mem-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> tuple[float, str]:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self._sample_once()
+        peak_mb = round(self.peak_bytes / (1024.0 * 1024.0), 2)
+        return peak_mb, self.scope
+
+
+def _validate_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("valid http or https url is required")
+    return cleaned
+
+
+def _build_scrape_response(
+    req: ScrapeRequest,
+    raw_result: ScrapeResult | Mapping[str, Any] | None,
+    timing_ms: int,
+    peak_memory_mb: float,
+    memory_scope: str,
+    supports_screenshots: bool,
+) -> dict[str, Any]:
+    if isinstance(raw_result, ScrapeResult):
+        res = raw_result
+    elif isinstance(raw_result, Mapping):
+        res = ScrapeResult(
+            http_status=int(raw_result.get("http_status", 0) or 0),
+            final_url=str(raw_result.get("final_url", "") or ""),
+            title=str(raw_result.get("title", "") or ""),
+            content_type=str(raw_result.get("content_type", "") or ""),
+            body_bytes=int(raw_result.get("body_bytes", 0) or 0),
+            visible_text_sample=str(raw_result.get("visible_text_sample", "") or ""),
+            headers_subset=filter_headers_subset(raw_result.get("headers_subset"), req.proxy_url),
+            error_kind=str(raw_result.get("error_kind", "") or ""),
+            error_message=str(raw_result.get("error_message", "") or ""),
+            screenshot_bytes=raw_result.get("screenshot_bytes"),
+            screenshot_webp_b64=str(raw_result.get("screenshot_webp_b64", "") or ""),
+            html=str(raw_result.get("html", "") or ""),
+        )
+    else:
+        res = ScrapeResult()
+
+    title = res.title
+    visible_text = res.visible_text_sample
+    if res.html and (not title or not visible_text):
+        extracted_title, extracted_text = extract_html_metadata(res.html)
+        if not title:
+            title = extracted_title
+        if not visible_text:
+            visible_text = extracted_text
+
+    title = _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS]
+    visible_text = _WHITESPACE_RE.sub(" ", visible_text).strip()[:DEFAULT_VISIBLE_TEXT_CHARS]
+
+    body_bytes = int(res.body_bytes)
+    if body_bytes <= 0 and res.html:
+        body_bytes = len(res.html.encode("utf-8", errors="replace"))
+
+    headers_subset = filter_headers_subset(res.headers_subset, req.proxy_url)
+    content_type = (res.content_type or headers_subset.get("content-type", "")).strip()
+    if content_type and "content-type" not in headers_subset:
+        headers_subset["content-type"] = content_type[:MAX_HEADER_VALUE_CHARS]
+
+    final_url = scrub_proxy_credentials((res.final_url or req.url).strip(), req.proxy_url)
+    error_message = scrub_proxy_credentials(res.error_message, req.proxy_url)
+
+    payload: dict[str, Any] = {
+        "http_status": int(res.http_status),
+        "final_url": final_url,
+        "title": title,
+        "content_type": content_type,
+        "body_bytes": body_bytes,
+        "visible_text_sample": visible_text,
+        "headers_subset": headers_subset,
+        "timing_ms": max(1, int(timing_ms)),
+        "peak_memory_mb": peak_memory_mb,
+        "memory_scope": memory_scope,
+        "error_kind": res.error_kind,
+        "error_message": error_message,
+    }
+
+    if req.capture_screenshot and supports_screenshots:
+        webp_b64 = res.screenshot_webp_b64.strip()
+        if not webp_b64 and res.screenshot_bytes:
+            webp_b64 = encode_screenshot_webp_b64(res.screenshot_bytes)
+        if webp_b64:
+            payload["screenshot_webp_b64"] = webp_b64
+
+    return payload
+
+
+class AdapterServer(ThreadingHTTPServer):
+    """HTTP server enforcing concurrency=1 scrape execution and cgroup memory sampling."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        bind_addr: tuple[str, int],
+        adapter_slug: str,
+        scrape_fn: Callable[[ScrapeRequest], ScrapeResult | Mapping[str, Any]],
+        *,
+        supports_screenshots: bool = False,
+        cgroup_paths: Iterable[str] = DEFAULT_CGROUP_PATHS,
+        sample_interval_sec: float = DEFAULT_SAMPLE_INTERVAL_SEC,
+        cgroup_scope: str = DEFAULT_MEMORY_SCOPE,
+    ) -> None:
+        self.adapter_slug = adapter_slug
+        self.scrape_fn = scrape_fn
+        self.supports_screenshots = supports_screenshots
+        self.cgroup_paths = tuple(cgroup_paths)
+        self.sample_interval_sec = sample_interval_sec
+        self.cgroup_scope = cgroup_scope
+        self.scrape_lock = threading.Lock()
+        super().__init__(bind_addr, _AdapterRequestHandler)
+
+
+class _AdapterRequestHandler(BaseHTTPRequestHandler):
+    server: AdapterServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Suppress default access logs to prevent noisy output or accidental secret logging.
+        return
+
+    def _write_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        body = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/healthz":
+            self._write_json(
+                HTTPStatus.OK,
+                {"status": "ok", "adapter": self.server.adapter_slug},
+            )
+            return
+        self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path != "/scrape":
+            self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+
+        content_length_raw = self.headers.get("Content-Length")
+        if content_length_raw is None:
+            self._write_json(HTTPStatus.BAD_REQUEST, {"error": "content-length header is required"})
+            return
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            self._write_json(HTTPStatus.BAD_REQUEST, {"error": "invalid content-length"})
+            return
+        if content_length < 0 or content_length > MAX_REQUEST_BODY_BYTES:
+            self._write_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
+            return
+
+        raw_body = self.rfile.read(content_length)
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._write_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json request body"})
+            return
+        if not isinstance(parsed, dict):
+            self._write_json(HTTPStatus.BAD_REQUEST, {"error": "json object request body is required"})
+            return
+
+        try:
+            target_url = _validate_url(str(parsed.get("url", "")))
+        except ValueError as err:
+            self._write_json(HTTPStatus.BAD_REQUEST, {"error": str(err)})
+            return
+
+        raw_timeout = parsed.get("timeout_ms", DEFAULT_TIMEOUT_MS)
+        try:
+            timeout_ms = int(raw_timeout)
+        except (TypeError, ValueError):
+            timeout_ms = DEFAULT_TIMEOUT_MS
+        if timeout_ms <= 0:
+            timeout_ms = DEFAULT_TIMEOUT_MS
+
+        req = ScrapeRequest(
+            url=target_url,
+            proxy_url=str(parsed.get("proxy_url") or "").strip(),
+            timeout_ms=timeout_ms,
+            capture_screenshot=bool(parsed.get("capture_screenshot", False)),
+        )
+
+        # Enforce strict concurrency = 1 active attempt per container.
+        with self.server.scrape_lock:
+            start_ns = time.monotonic_ns()
+            sampler = MemorySampler(
+                cgroup_paths=self.server.cgroup_paths,
+                interval_sec=self.server.sample_interval_sec,
+                cgroup_scope=self.server.cgroup_scope,
+            )
+            sampler.start()
+            result: ScrapeResult | Mapping[str, Any] | None = None
+            caught_exc: BaseException | None = None
+            try:
+                result = self.server.scrape_fn(req)
+            except Exception as exc:
+                caught_exc = exc
+            finally:
+                peak_mb, scope = sampler.stop()
+                timing_ms = max(1, int((time.monotonic_ns() - start_ns) // 1_000_000))
+
+            if caught_exc is not None:
+                err_kind = classify_error_kind(caught_exc)
+                err_msg = scrub_proxy_credentials(
+                    f"{type(caught_exc).__name__}: {caught_exc}",
+                    req.proxy_url,
+                )
+                payload = _build_scrape_response(
+                    req=req,
+                    raw_result=ScrapeResult(
+                        http_status=0,
+                        final_url=req.url,
+                        error_kind=err_kind,
+                        error_message=err_msg,
+                    ),
+                    timing_ms=timing_ms,
+                    peak_memory_mb=peak_mb,
+                    memory_scope=scope,
+                    supports_screenshots=self.server.supports_screenshots,
+                )
+            else:
+                payload = _build_scrape_response(
+                    req=req,
+                    raw_result=result,
+                    timing_ms=timing_ms,
+                    peak_memory_mb=peak_mb,
+                    memory_scope=scope,
+                    supports_screenshots=self.server.supports_screenshots,
+                )
+
+        self._write_json(HTTPStatus.OK, payload)
+
+
+def serve_adapter(
+    adapter_slug: str,
+    scrape_fn: Callable[[ScrapeRequest], ScrapeResult | Mapping[str, Any]],
+    *,
+    supports_screenshots: bool = False,
+    cgroup_scope: str = DEFAULT_MEMORY_SCOPE,
+) -> None:
+    """Start the adapter HTTP server bound to ADAPTER_BIND_ADDR with clean shutdown."""
+    bind_addr = parse_bind_addr(os.environ.get("ADAPTER_BIND_ADDR"))
+    server = AdapterServer(
+        bind_addr=bind_addr,
+        adapter_slug=adapter_slug,
+        scrape_fn=scrape_fn,
+        supports_screenshots=supports_screenshots,
+        cgroup_scope=cgroup_scope,
+    )
+
+    def _shutdown_handler(signum: int, _frame: Any) -> None:
+        sys.stderr.write(f"[{adapter_slug}] received signal {signum}; shutting down\n")
+        sys.stderr.flush()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
+    sys.stderr.write(f"[{adapter_slug}] listening on {bind_addr[0]}:{bind_addr[1]}\n")
+    sys.stderr.flush()
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.server_close()

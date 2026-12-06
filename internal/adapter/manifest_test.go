@@ -1,0 +1,367 @@
+package adapter
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+type contenderSeed struct {
+	Slug                string  `json:"slug"`
+	DisplayName         string  `json:"display_name"`
+	Kind                string  `json:"kind"`
+	Language            string  `json:"language"`
+	Headed              bool    `json:"headed"`
+	SupportsScreenshots bool    `json:"supports_screenshots"`
+	MemoryScope         string  `json:"memory_scope"`
+	VersionPin          *string `json:"version_pin"`
+}
+
+type composeService struct {
+	Name          string
+	Image         string
+	ContainerName string
+	BuildContext  string
+	Dockerfile    string
+	CPUs          string
+	MemLimit      string
+	PIDsLimit     string
+	HasPorts      bool
+	Networks      []string
+}
+
+type composeManifest struct {
+	Name     string
+	Services map[string]*composeService
+	Networks map[string]string
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to resolve test file path")
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+}
+
+// parseComposeManifest parses the structured compose.adapters.yaml file without external YAML deps.
+func parseComposeManifest(t *testing.T, path string) *composeManifest {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer f.Close()
+
+	m := &composeManifest{
+		Services: map[string]*composeService{},
+		Networks: map[string]string{},
+	}
+
+	section := ""
+	var curSvc *composeService
+	subSection := ""
+	curNet := ""
+
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		raw := scanner.Text()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(raw) - len(strings.TrimLeft(raw, " "))
+		if strings.Contains(raw[:indent], "\t") {
+			t.Fatalf("%s:%d contains tab indentation", path, lineNo)
+		}
+
+		if indent == 0 {
+			curSvc = nil
+			subSection = ""
+			curNet = ""
+			key, val, ok := strings.Cut(trimmed, ":")
+			if !ok {
+				t.Fatalf("%s:%d invalid top-level YAML line: %q", path, lineNo, trimmed)
+			}
+			key = strings.TrimSpace(key)
+			val = strings.Trim(strings.TrimSpace(val), `"'`)
+			switch key {
+			case "name":
+				m.Name = val
+				section = ""
+			case "services":
+				section = "services"
+			case "networks":
+				section = "networks"
+			default:
+				section = key
+			}
+			continue
+		}
+
+		switch section {
+		case "services":
+			if indent == 2 {
+				key, _, ok := strings.Cut(trimmed, ":")
+				if !ok {
+					t.Fatalf("%s:%d invalid service entry: %q", path, lineNo, trimmed)
+				}
+				svcName := strings.TrimSpace(key)
+				if _, exists := m.Services[svcName]; exists {
+					t.Fatalf("%s:%d duplicate service %q", path, lineNo, svcName)
+				}
+				curSvc = &composeService{Name: svcName}
+				m.Services[svcName] = curSvc
+				subSection = ""
+				continue
+			}
+			if curSvc == nil {
+				t.Fatalf("%s:%d property outside service block: %q", path, lineNo, trimmed)
+			}
+			if indent == 4 {
+				key, val, ok := strings.Cut(trimmed, ":")
+				if !ok {
+					t.Fatalf("%s:%d invalid service property: %q", path, lineNo, trimmed)
+				}
+				key = strings.TrimSpace(key)
+				val = strings.Trim(strings.TrimSpace(val), `"'`)
+				subSection = key
+				switch key {
+				case "image":
+					curSvc.Image = val
+				case "container_name":
+					curSvc.ContainerName = val
+				case "cpus":
+					curSvc.CPUs = val
+				case "mem_limit":
+					curSvc.MemLimit = val
+				case "pids_limit":
+					curSvc.PIDsLimit = val
+				case "ports":
+					curSvc.HasPorts = true
+				}
+				continue
+			}
+			if indent == 6 {
+				switch subSection {
+				case "build":
+					key, val, ok := strings.Cut(trimmed, ":")
+					if !ok {
+						t.Fatalf("%s:%d invalid build property: %q", path, lineNo, trimmed)
+					}
+					key = strings.TrimSpace(key)
+					val = strings.Trim(strings.TrimSpace(val), `"'`)
+					switch key {
+					case "context":
+						curSvc.BuildContext = val
+					case "dockerfile":
+						curSvc.Dockerfile = val
+					}
+				case "networks":
+					if strings.HasPrefix(trimmed, "- ") {
+						curSvc.Networks = append(curSvc.Networks, strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+					}
+				case "ports":
+					curSvc.HasPorts = true
+				}
+			}
+
+		case "networks":
+			if indent == 2 {
+				key, _, ok := strings.Cut(trimmed, ":")
+				if !ok {
+					t.Fatalf("%s:%d invalid network entry: %q", path, lineNo, trimmed)
+				}
+				curNet = strings.TrimSpace(key)
+				m.Networks[curNet] = curNet
+			} else if indent == 4 && curNet != "" {
+				key, val, ok := strings.Cut(trimmed, ":")
+				if ok && strings.TrimSpace(key) == "name" {
+					m.Networks[curNet] = strings.Trim(strings.TrimSpace(val), `"'`)
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
+	}
+	return m
+}
+
+func TestAdapterManifestIntegrity(t *testing.T) {
+	root := repoRoot(t)
+
+	seedBytes, err := os.ReadFile(filepath.Join(root, "seeds", "contenders.json"))
+	if err != nil {
+		t.Fatalf("read seeds/contenders.json: %v", err)
+	}
+	var contenders []contenderSeed
+	if err := json.Unmarshal(seedBytes, &contenders); err != nil {
+		t.Fatalf("decode seeds/contenders.json: %v", err)
+	}
+	if len(contenders) != 20 {
+		t.Fatalf("contenders count = %d, want 20", len(contenders))
+	}
+
+	composePath := filepath.Join(root, "compose.adapters.yaml")
+	compose := parseComposeManifest(t, composePath)
+
+	if compose.Name != "proxier-adapters" {
+		t.Errorf("compose name = %q, want %q", compose.Name, "proxier-adapters")
+	}
+	if _, ok := compose.Networks["proxier-adapters-net"]; !ok {
+		t.Errorf("compose.adapters.yaml missing network proxier-adapters-net")
+	}
+
+	// Verify every contender has Dockerfile, entrypoint, deps, Xvfb alignment, and compose service.
+	for _, c := range contenders {
+		t.Run("contender/"+c.Slug, func(t *testing.T) {
+			adapterDir := filepath.Join(root, "adapters", c.Slug)
+			dockerfilePath := filepath.Join(adapterDir, "Dockerfile")
+			dfBytes, err := os.ReadFile(dockerfilePath)
+			if err != nil {
+				t.Fatalf("missing Dockerfile for %s: %v", c.Slug, err)
+			}
+			df := string(dfBytes)
+
+			if !strings.Contains(df, "ADAPTER_BIND_ADDR=:8090") {
+				t.Errorf("%s Dockerfile missing ENV ADAPTER_BIND_ADDR=:8090", c.Slug)
+			}
+			if !strings.Contains(df, "EXPOSE 8090") {
+				t.Errorf("%s Dockerfile missing EXPOSE 8090", c.Slug)
+			}
+			if !strings.Contains(df, "\nUSER ") {
+				t.Errorf("%s Dockerfile must drop to a non-root USER", c.Slug)
+			}
+
+			hasXvfb := strings.Contains(df, "xvfb") || strings.Contains(df, "entrypoint-xvfb.sh")
+			if c.Headed && !hasXvfb {
+				t.Errorf("%s has headed=true in seeds/contenders.json but Dockerfile lacks Xvfb", c.Slug)
+			}
+			if !c.Headed && hasXvfb {
+				t.Errorf("%s has headed=false in seeds/contenders.json but Dockerfile includes Xvfb", c.Slug)
+			}
+
+			// Verify adapter code and dependency manifest exist.
+			hasPy := fileExists(filepath.Join(adapterDir, "app.py")) && fileExists(filepath.Join(adapterDir, "requirements.txt"))
+			hasNode := fileExists(filepath.Join(adapterDir, "app.mjs")) && fileExists(filepath.Join(adapterDir, "package.json"))
+			if !hasPy && !hasNode {
+				t.Errorf("%s must contain either (app.py + requirements.txt) or (app.mjs + package.json)", c.Slug)
+			}
+
+			// Verify compose service definition.
+			svcName := "adapter-" + c.Slug
+			svc, ok := compose.Services[svcName]
+			if !ok {
+				t.Fatalf("compose.adapters.yaml missing service %q", svcName)
+			}
+			wantContainer := "proxier-adapter-" + c.Slug
+			if svc.ContainerName != wantContainer {
+				t.Errorf("%s container_name = %q, want %q", svcName, svc.ContainerName, wantContainer)
+			}
+			wantImage := "proxier-adapter-" + c.Slug + ":latest"
+			if svc.Image != wantImage {
+				t.Errorf("%s image = %q, want %q", svcName, svc.Image, wantImage)
+			}
+			if svc.BuildContext != "./adapters" {
+				t.Errorf("%s build.context = %q, want ./adapters", svcName, svc.BuildContext)
+			}
+			wantDockerfile := c.Slug + "/Dockerfile"
+			if svc.Dockerfile != wantDockerfile {
+				t.Errorf("%s build.dockerfile = %q, want %q", svcName, svc.Dockerfile, wantDockerfile)
+			}
+		})
+	}
+
+	// Verify cloakbrowser is strictly pinned to 0.6.5 (last keyless open-source release).
+	cloakReqBytes, err := os.ReadFile(filepath.Join(root, "adapters", "cloakbrowser", "requirements.txt"))
+	if err != nil {
+		t.Fatalf("read adapters/cloakbrowser/requirements.txt: %v", err)
+	}
+	foundCloakPin := false
+	for _, line := range strings.Split(string(cloakReqBytes), "\n") {
+		if strings.TrimSpace(line) == "cloakbrowser==0.6.5" {
+			foundCloakPin = true
+			break
+		}
+	}
+	if !foundCloakPin {
+		t.Errorf("adapters/cloakbrowser/requirements.txt must strictly pin cloakbrowser==0.6.5")
+	}
+
+	// Verify self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names.
+	for _, sidecar := range []string{"firecrawl-api", "firecrawl-playwright", "firecrawl-redis"} {
+		svc, ok := compose.Services[sidecar]
+		if !ok {
+			t.Errorf("compose.adapters.yaml missing Firecrawl sidecar %q", sidecar)
+			continue
+		}
+		if !strings.HasPrefix(svc.ContainerName, "proxier-firecrawl-") {
+			t.Errorf("sidecar %s container_name = %q, want proxier-firecrawl-* prefix", sidecar, svc.ContainerName)
+		}
+	}
+
+	// Verify resource caps, proxier- prefix, private network, and zero host ports on EVERY service.
+	for name, svc := range compose.Services {
+		if !strings.HasPrefix(svc.ContainerName, "proxier-") {
+			t.Errorf("service %s container_name %q must have proxier- prefix", name, svc.ContainerName)
+		}
+		if svc.HasPorts {
+			t.Errorf("service %s must NOT publish any host ports", name)
+		}
+		if svc.CPUs == "" {
+			t.Errorf("service %s missing cpus cap", name)
+		}
+		if svc.MemLimit == "" {
+			t.Errorf("service %s missing mem_limit cap", name)
+		}
+		if svc.PIDsLimit == "" {
+			t.Errorf("service %s missing pids_limit cap", name)
+		}
+		onPrivateNet := false
+		for _, n := range svc.Networks {
+			if n == "proxier-adapters-net" {
+				onPrivateNet = true
+				break
+			}
+		}
+		if !onPrivateNet {
+			t.Errorf("service %s must attach to proxier-adapters-net", name)
+		}
+	}
+
+	// Verify shared runtime files exist.
+	for _, rel := range []string{
+		"adapters/_shared/py_runtime.py",
+		"adapters/_shared/node_runtime.mjs",
+		"adapters/_shared/entrypoint-xvfb.sh",
+	} {
+		if !fileExists(filepath.Join(root, rel)) {
+			t.Errorf("missing shared runtime file %s", rel)
+		}
+	}
+
+	// Verify compose.adapters.yaml has no stray port bindings or host env_file references.
+	composeRawBytes, err := os.ReadFile(composePath)
+	if err != nil {
+		t.Fatalf("read compose.adapters.yaml: %v", err)
+	}
+	composeRaw := strings.ToLower(string(composeRawBytes))
+	for _, disallowed := range []string{"\n    ports:", "env_file:", "agents.md", "host.docker.internal"} {
+		if strings.Contains(composeRaw, disallowed) {
+			t.Errorf("compose.adapters.yaml contains disallowed directive %q", disallowed)
+		}
+	}
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
