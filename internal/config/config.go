@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -249,12 +250,17 @@ func ScrubProxyURL(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
+	// Reject any Unicode whitespace or query/fragment delimiters anywhere in proxy URLs
+	// so unescaped credentials can never survive into parsed paths, queries, or fragments.
+	if strings.IndexFunc(trimmed, unicode.IsSpace) != -1 || strings.ContainsAny(trimmed, "?#") {
+		return redactedInvalid
+	}
 
 	const placeholder = "__SESSION_PLACEHOLDER__"
 	normalized := strings.ReplaceAll(trimmed, "{session}", placeholder)
 
 	u, err := url.Parse(normalized)
-	if err == nil && u.Scheme != "" && u.Host != "" {
+	if err == nil && u.Scheme != "" && u.Host != "" && isSafeProxyHost(u.Host) {
 		if u.User == nil {
 			if strings.Contains(trimmed, "@") {
 				return redactedInvalid
@@ -272,37 +278,52 @@ func ScrubProxyURL(raw string) string {
 		return u.Scheme + "://" + redactedAuth + "@" + rest
 	}
 
-	// Controlled fallback only for well-formed scheme://userinfo@host inputs whose
-	// userinfo contained an unescaped '@' (e.g., password containing '@').
+	// Controlled fallback only for scheme://userinfo@host inputs whose userinfo
+	// contains an unescaped '@' (e.g., password containing '@'), validating that
+	// the extracted scheme + host parses cleanly with a valid port.
 	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx > 0 {
-		prefix := trimmed[:schemeIdx+3]
+		scheme := trimmed[:schemeIdx]
 		afterScheme := trimmed[schemeIdx+3:]
-		if strings.ContainsAny(afterScheme, " \t\r\n") {
-			return redactedInvalid
-		}
-		pathStart := strings.IndexAny(afterScheme, "/?#")
+		pathStart := strings.IndexByte(afterScheme, '/')
 		authority := afterScheme
-		suffix := ""
+		pathSuffix := ""
 		if pathStart != -1 {
 			authority = afterScheme[:pathStart]
-			suffix = afterScheme[pathStart:]
-		}
-		// If '#' or '?' appeared before '@', unescaped delimiters in credentials
-		// split the authority — fail closed instead of echoing suffix.
-		if strings.Contains(suffix, "@") {
-			return redactedInvalid
+			pathSuffix = afterScheme[pathStart:]
 		}
 		if atIdx := strings.LastIndex(authority, "@"); atIdx != -1 {
 			userinfo := authority[:atIdx]
 			host := authority[atIdx+1:]
-			if host != "" && !strings.Contains(host, "@") {
-				if strings.Contains(userinfo, ":") {
-					return prefix + "***:***@" + host + suffix
+			if !strings.Contains(host, "@") && !strings.Contains(pathSuffix, "@") {
+				if parsedHostURL, hostErr := url.Parse(scheme + "://" + host + pathSuffix); hostErr == nil &&
+					parsedHostURL.Scheme != "" &&
+					parsedHostURL.Host == host &&
+					isSafeProxyHost(parsedHostURL.Host) {
+					if strings.Contains(userinfo, ":") {
+						return scheme + "://***:***@" + host + pathSuffix
+					}
+					return scheme + "://***@" + host + pathSuffix
 				}
-				return prefix + "***@" + host + suffix
 			}
 		}
 	}
 
 	return redactedInvalid
+}
+
+func isSafeProxyHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	u, err := url.Parse("http://" + host)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
 }

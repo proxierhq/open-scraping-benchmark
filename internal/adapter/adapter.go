@@ -117,16 +117,17 @@ func (c *Client) Scrape(ctx context.Context, baseURL string, scrapeReq ScrapeReq
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("adapter scrape returned HTTP %d", resp.StatusCode)
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read adapter scrape response: %w", err)
+		return nil, errors.New("read adapter scrape response body failed")
 	}
 	if len(body) > maxResponseBodyBytes {
 		return nil, fmt.Errorf("adapter scrape response exceeded %d bytes", maxResponseBodyBytes)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("adapter scrape returned HTTP %d", resp.StatusCode)
 	}
 
 	var parsed ScrapeResponse

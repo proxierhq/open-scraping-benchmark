@@ -208,6 +208,26 @@ func TestScrubProxyURL(t *testing.T) {
 			in:   "raw-secret-token",
 			want: "[redacted-invalid-proxy-url]",
 		},
+		{
+			name: "nonnumeric port in fallback fails closed",
+			in:   "http://alice:p@ss@proxy.example.com:secretport",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "unicode whitespace fails closed",
+			in:   "http://alice:top\u00a0secret@proxy.example.com:8080",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "credential text after query delimiter with earlier at fails closed",
+			in:   "http://alice@proxy.example.com:8080?secret=topsecret",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "credential text after fragment delimiter with earlier at fails closed",
+			in:   "http://alice@proxy.example.com:8080#topsecret",
+			want: "[redacted-invalid-proxy-url]",
+		},
 	}
 
 	for _, tc := range tests {
