@@ -1,0 +1,399 @@
+package verdict
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestNewJevJudgeValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  JevConfig
+	}{
+		{
+			name: "missing api key",
+			cfg:  JevConfig{Model: "jev-1.14"},
+		},
+		{
+			name: "api key with newline",
+			cfg:  JevConfig{APIKey: "secret\r\nInjected: yes", Model: "jev-1.14"},
+		},
+		{
+			name: "empty model",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: ""},
+		},
+		{
+			name: "rejects jev-latest",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-latest"},
+		},
+		{
+			name: "rejects uppercase JEV-LATEST",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "JEV-LATEST"},
+		},
+		{
+			name: "rejects bare latest",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "latest"},
+		},
+		{
+			name: "rejects unsupported scheme",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", BaseURL: "file:///etc/passwd"},
+		},
+		{
+			name: "rejects negative timeout",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: -time.Second},
+		},
+		{
+			name: "rejects negative daily cap",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", DailyCap: -1},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewJevJudge(tc.cfg); err == nil {
+				t.Fatalf("NewJevJudge(%+v) expected error, got nil", tc.cfg)
+			}
+		})
+	}
+}
+
+func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
+	const testAPIKey = "ts_secret_test_token_12345"
+	const testModel = "jev-1.14"
+
+	var capturedAuth string
+	var capturedBody jevRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		capturedAuth = r.Header.Get("Authorization")
+		if err := json.NewDecoder(r.Body).Decode(&capturedBody); err != nil {
+			t.Errorf("decode request body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "jev-1.14",
+			"answers": {
+				"verdict": {
+					"choice": "blocked",
+					"confidence": 0.94,
+					"probabilities": {"pass": 0.04, "blocked": 0.94, "error": 0.02}
+				},
+				"is_blocked_or_challenge": {
+					"noul": true
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:   testAPIKey,
+		Model:    testModel,
+		BaseURL:  srv.URL,
+		Timeout:  2 * time.Second,
+		DailyCap: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	decision, err := judge.Judge(context.Background(), Input{
+		TargetURL:         "https://user:pass@example.com/page",
+		FinalURL:          "https://example.com/page",
+		HTTPStatus:        200,
+		Title:             "Hold on",
+		ContentType:       "text/html",
+		BodyBytes:         800,
+		VisibleTextSample: "Short page text",
+		HeadersSubset: map[string]string{
+			"server":        "cloudflare",
+			"Cookie":        "session=supersecret",
+			"Authorization": "Bearer leakme",
+			"Set-Cookie":    "sid=secret",
+		},
+	}, "Short page text")
+	if err != nil {
+		t.Fatalf("Judge error: %v", err)
+	}
+
+	if capturedAuth != "Bearer "+testAPIKey {
+		t.Fatalf("Authorization header = %q, want %q", capturedAuth, "Bearer "+testAPIKey)
+	}
+	if capturedBody.Model != testModel {
+		t.Errorf("request model = %q, want %q", capturedBody.Model, testModel)
+	}
+	if strings.Contains(capturedBody.State.TargetURL, "user:pass") {
+		t.Errorf("request state target_url leaked userinfo: %q", capturedBody.State.TargetURL)
+	}
+	if _, leaked := capturedBody.State.HeadersSubset["cookie"]; leaked {
+		t.Errorf("sensitive cookie header was forwarded to judge")
+	}
+	if _, leaked := capturedBody.State.HeadersSubset["authorization"]; leaked {
+		t.Errorf("sensitive authorization header was forwarded to judge")
+	}
+	if _, leaked := capturedBody.State.HeadersSubset["set-cookie"]; leaked {
+		t.Errorf("sensitive set-cookie header was forwarded to judge")
+	}
+	if capturedBody.State.HeadersSubset["server"] != "cloudflare" {
+		t.Errorf("safe server header = %q, want cloudflare", capturedBody.State.HeadersSubset["server"])
+	}
+	if q, ok := capturedBody.Questions["verdict"]; !ok || q.Type != "choice" || len(q.Choices) != 3 {
+		t.Errorf("verdict question malformed: %+v", q)
+	}
+	if q, ok := capturedBody.Questions["is_blocked_or_challenge"]; !ok || q.Type != "noul" {
+		t.Errorf("is_blocked_or_challenge question malformed: %+v", q)
+	}
+
+	if decision.Verdict != VerdictBlocked {
+		t.Errorf("Verdict = %q, want %q", decision.Verdict, VerdictBlocked)
+	}
+	if decision.Reason != "jev_classified_blocked" {
+		t.Errorf("Reason = %q, want jev_classified_blocked", decision.Reason)
+	}
+	if decision.Model != testModel {
+		t.Errorf("Model = %q, want %q", decision.Model, testModel)
+	}
+	if decision.Confidence == nil || *decision.Confidence != 0.94 {
+		t.Errorf("Confidence = %v, want 0.94", decision.Confidence)
+	}
+	if decision.IsBlockedOrChallenge == nil || !*decision.IsBlockedOrChallenge {
+		t.Errorf("IsBlockedOrChallenge = %v, want true", decision.IsBlockedOrChallenge)
+	}
+}
+
+func TestJevJudgeProbabilitiesFallbackAndStringNoul(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"answers": {
+				"verdict": {
+					"choice": "pass",
+					"probabilities": {"pass": 0.87, "blocked": 0.10, "error": 0.03}
+				},
+				"is_blocked_or_challenge": {
+					"noul": "no"
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+	decision, err := judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Hello")
+	if err != nil {
+		t.Fatalf("Judge error: %v", err)
+	}
+	if decision.Verdict != VerdictPass {
+		t.Fatalf("Verdict = %q, want pass", decision.Verdict)
+	}
+	if decision.Confidence == nil || *decision.Confidence != 0.87 {
+		t.Fatalf("Confidence = %v, want 0.87", decision.Confidence)
+	}
+	if decision.IsBlockedOrChallenge == nil || *decision.IsBlockedOrChallenge {
+		t.Fatalf("IsBlockedOrChallenge = %v, want false", decision.IsBlockedOrChallenge)
+	}
+}
+
+func TestJevJudgeRejectsRedirectsAndNeverForwardsBearer(t *testing.T) {
+	var redirectTargetHit atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHit.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:  "ts_super_secret_key",
+		Model:   "jev-1.14",
+		BaseURL: redirectSrv.URL,
+		HTTPClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return nil },
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	_, err = judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Short")
+	if !errors.Is(err, ErrRedirectsDisabled) {
+		t.Fatalf("Judge error = %v, want ErrRedirectsDisabled", err)
+	}
+	if redirectTargetHit.Load() != 0 {
+		t.Fatalf("redirect target was contacted %d times; Bearer token must never be forwarded", redirectTargetHit.Load())
+	}
+}
+
+func TestJevJudgeNon200ErrorRedactsBodyAndAPIKey(t *testing.T) {
+	const apiKey = "ts_super_secret_token_999"
+	const upstreamLeak = "internal stack trace with sensitive payload " + apiKey
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(upstreamLeak))
+	}))
+	defer srv.Close()
+
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:  apiKey,
+		Model:   "jev-1.14",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	_, err = judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Short")
+	if err == nil {
+		t.Fatal("expected error for HTTP 500 response")
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") {
+		t.Errorf("error = %q, want HTTP 500 mention", err.Error())
+	}
+	if strings.Contains(err.Error(), apiKey) || strings.Contains(err.Error(), "stack trace") {
+		t.Fatalf("error leaked upstream body or API key: %q", err.Error())
+	}
+}
+
+func TestJevJudgeDailyBudgetCapAndUTCDayRollover(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"verdict":{"choice":"pass","confidence":0.9}}}`))
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	currentTime := time.Date(2026, 12, 6, 23, 59, 0, 0, time.UTC)
+
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:   "ts_key",
+		Model:    "jev-1.14",
+		BaseURL:  srv.URL,
+		DailyCap: 2,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return currentTime
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	input := Input{TargetURL: "https://example.com", HTTPStatus: 200}
+
+	// Calls 1 and 2 succeed.
+	for i := 0; i < 2; i++ {
+		if _, err := judge.Judge(context.Background(), input, "Short"); err != nil {
+			t.Fatalf("call %d unexpected error: %v", i+1, err)
+		}
+	}
+
+	// Call 3 exceeds daily cap without hitting upstream server.
+	if _, err := judge.Judge(context.Background(), input, "Short"); !errors.Is(err, ErrDailyBudgetExceeded) {
+		t.Fatalf("call 3 error = %v, want ErrDailyBudgetExceeded", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("upstream hits = %d, want 2", hits.Load())
+	}
+
+	// Advance clock across UTC midnight -> budget resets cleanly.
+	clockMu.Lock()
+	currentTime = time.Date(2026, 12, 7, 0, 0, 1, 0, time.UTC)
+	clockMu.Unlock()
+
+	if _, err := judge.Judge(context.Background(), input, "Short"); err != nil {
+		t.Fatalf("call after UTC rollover failed: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("upstream hits after rollover = %d, want 3", hits.Load())
+	}
+	used, capVal, day := judge.DailyUsage()
+	if used != 1 || capVal != 2 || day != "2026-12-07" {
+		t.Fatalf("DailyUsage() = (%d, %d, %q), want (1, 2, \"2026-12-07\")", used, capVal, day)
+	}
+}
+
+func TestJevJudgeConcurrentBudgetSafety(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"verdict":{"choice":"pass","confidence":0.9}}}`))
+	}))
+	defer srv.Close()
+
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:   "ts_key",
+		Model:    "jev-1.14",
+		BaseURL:  srv.URL,
+		DailyCap: 5,
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var succeeded atomic.Int32
+	var capped atomic.Int32
+
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, callErr := judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Short")
+			if callErr == nil {
+				succeeded.Add(1)
+			} else if errors.Is(callErr, ErrDailyBudgetExceeded) {
+				capped.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", callErr)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if succeeded.Load() != 5 || capped.Load() != 11 || hits.Load() != 5 {
+		t.Fatalf("succeeded=%d capped=%d hits=%d, want 5, 11, 5", succeeded.Load(), capped.Load(), hits.Load())
+	}
+}
+
+func TestJevJudgeRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxJevResponseBytes+64)))
+	}))
+	defer srv.Close()
+
+	judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	_, err = judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Short")
+	if err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
+}

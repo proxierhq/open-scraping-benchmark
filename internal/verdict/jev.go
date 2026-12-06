@@ -1,0 +1,508 @@
+package verdict
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+const (
+	DefaultJevBaseURL   = "https://api.typesafe.ai/v1/systemone"
+	DefaultJevTimeout   = 3 * time.Second
+	DefaultJevDailyCap  = 5000
+	maxJevResponseBytes = 1 << 20 // 1 MiB response cap
+	maxStateURLRunes    = 500
+	maxStateTitleRunes  = 250
+	maxHeaderValueRunes = 200
+)
+
+var (
+	// ErrDailyBudgetExceeded is returned when the UTC daily Jev call budget has been exhausted.
+	ErrDailyBudgetExceeded = errors.New("jev daily call budget exceeded")
+	// ErrRedirectsDisabled is returned if the upstream endpoint attempts an HTTP redirect.
+	ErrRedirectsDisabled = errors.New("jev client redirects are not allowed")
+)
+
+// JudgeDecision is the structured classification returned by a Tier 2 SemanticJudge.
+type JudgeDecision struct {
+	Verdict              Verdict
+	Confidence           *float64
+	IsBlockedOrChallenge *bool
+	Model                string
+	Reason               string
+}
+
+// SemanticJudge classifies Tier 1 ambiguous scrape attempts using an optional Tier 2 judge.
+type SemanticJudge interface {
+	Judge(ctx context.Context, input Input, sanitizedText string) (JudgeDecision, error)
+}
+
+// JevConfig configures a JevJudge client targeting TypeSafe AI's SystemOne endpoint.
+type JevConfig struct {
+	APIKey     string
+	Model      string
+	BaseURL    string
+	Timeout    time.Duration
+	DailyCap   int
+	HTTPClient *http.Client
+	Now        func() time.Time
+}
+
+// JevJudge calls TypeSafe AI's SystemOne API directly over net/http with a pinned
+// model ID, strict timeout, disabled redirects, and a UTC-day call budget cap.
+type JevJudge struct {
+	apiKey     string
+	model      string
+	baseURL    string
+	timeout    time.Duration
+	dailyCap   int
+	httpClient *http.Client
+	now        func() time.Time
+
+	budgetMu   sync.Mutex
+	budgetDay  string
+	budgetUsed int
+}
+
+// NewJevJudge validates JevConfig and returns a ready JevJudge.
+// It rejects empty API keys, empty models, and floating `*-latest` model aliases.
+func NewJevJudge(cfg JevConfig) (*JevJudge, error) {
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if apiKey == "" {
+		return nil, errors.New("jev api key is required")
+	}
+	if strings.ContainsAny(apiKey, "\r\n") {
+		return nil, errors.New("jev api key contains invalid newline characters")
+	}
+
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		return nil, errors.New("jev model must be an explicit pinned model ID")
+	}
+	if strings.IndexFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
+		return nil, errors.New("jev model contains invalid whitespace or control characters")
+	}
+	lowerModel := strings.ToLower(model)
+	if lowerModel == "latest" || strings.HasSuffix(lowerModel, "-latest") {
+		return nil, fmt.Errorf("jev model %q must be an explicit pinned model ID (floating *-latest aliases are not allowed)", model)
+	}
+
+	baseURL := strings.TrimSpace(cfg.BaseURL)
+	if baseURL == "" {
+		baseURL = DefaultJevBaseURL
+	}
+	parsedURL, err := url.Parse(baseURL)
+	if err != nil || parsedURL.Host == "" {
+		return nil, errors.New("jev base URL must be a valid absolute URL")
+	}
+	switch strings.ToLower(parsedURL.Scheme) {
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("jev base URL has unsupported scheme %q", parsedURL.Scheme)
+	}
+
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = DefaultJevTimeout
+	}
+	if timeout < 0 {
+		return nil, errors.New("jev timeout must be positive")
+	}
+
+	dailyCap := cfg.DailyCap
+	if dailyCap == 0 {
+		dailyCap = DefaultJevDailyCap
+	}
+	if dailyCap < 0 {
+		return nil, errors.New("jev daily call cap must be positive")
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	var cloned http.Client
+	if cfg.HTTPClient != nil {
+		cloned = *cfg.HTTPClient
+	}
+	cloned.Timeout = timeout
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return ErrRedirectsDisabled
+	}
+
+	return &JevJudge{
+		apiKey:     apiKey,
+		model:      model,
+		baseURL:    baseURL,
+		timeout:    timeout,
+		dailyCap:   dailyCap,
+		httpClient: &cloned,
+		now:        nowFn,
+	}, nil
+}
+
+// Model returns the pinned model ID configured on this JevJudge.
+func (j *JevJudge) Model() string {
+	return j.model
+}
+
+// DailyUsage reports the current UTC day's call count and configured daily cap.
+func (j *JevJudge) DailyUsage() (used int, cap int, utcDay string) {
+	j.budgetMu.Lock()
+	defer j.budgetMu.Unlock()
+
+	today := j.now().UTC().Format("2006-01-02")
+	if j.budgetDay != today {
+		return 0, j.dailyCap, today
+	}
+	return j.budgetUsed, j.dailyCap, j.budgetDay
+}
+
+func (j *JevJudge) reserveBudget() error {
+	j.budgetMu.Lock()
+	defer j.budgetMu.Unlock()
+
+	today := j.now().UTC().Format("2006-01-02")
+	if j.budgetDay != today {
+		j.budgetDay = today
+		j.budgetUsed = 0
+	}
+	if j.budgetUsed >= j.dailyCap {
+		return ErrDailyBudgetExceeded
+	}
+	j.budgetUsed++
+	return nil
+}
+
+// Judge evaluates an ambiguous attempt via TypeSafe AI's SystemOne API.
+func (j *JevJudge) Judge(ctx context.Context, input Input, sanitizedText string) (JudgeDecision, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return JudgeDecision{}, err
+	}
+	if err := j.reserveBudget(); err != nil {
+		return JudgeDecision{}, err
+	}
+
+	reqBody := buildJevRequest(j.model, input, sanitizedText)
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return JudgeDecision{}, errors.New("marshal jev request payload failed")
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, j.timeout)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, j.baseURL, bytes.NewReader(payload))
+	if err != nil {
+		return JudgeDecision{}, errors.New("build jev http request failed")
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+j.apiKey)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := j.httpClient.Do(httpReq)
+	if err != nil {
+		return JudgeDecision{}, j.sanitizeTransportError(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Drain a small prefix to enable connection reuse without retaining or leaking body text.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return JudgeDecision{}, fmt.Errorf("jev api returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJevResponseBytes+1))
+	if err != nil {
+		return JudgeDecision{}, errors.New("read jev response body failed")
+	}
+	if len(body) > maxJevResponseBytes {
+		return JudgeDecision{}, fmt.Errorf("jev response exceeded %d bytes", maxJevResponseBytes)
+	}
+
+	var parsed jevResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return JudgeDecision{}, errors.New("decode jev response json failed")
+	}
+
+	return j.parseDecision(parsed)
+}
+
+func (j *JevJudge) parseDecision(resp jevResponse) (JudgeDecision, error) {
+	if resp.Answers.Verdict == nil {
+		return JudgeDecision{}, errors.New("jev response missing verdict answer")
+	}
+
+	choice := Verdict(strings.ToLower(strings.TrimSpace(resp.Answers.Verdict.Choice)))
+	if !choice.Valid() {
+		return JudgeDecision{}, errors.New("jev response returned unsupported verdict choice")
+	}
+
+	var confPtr *float64
+	if resp.Answers.Verdict.Confidence != nil && isValidProbability(*resp.Answers.Verdict.Confidence) {
+		c := *resp.Answers.Verdict.Confidence
+		confPtr = &c
+	} else if len(resp.Answers.Verdict.Probabilities) > 0 {
+		if p, ok := lookupProbability(resp.Answers.Verdict.Probabilities, string(choice)); ok {
+			confPtr = &p
+		}
+	}
+
+	var blockedPtr *bool
+	if resp.Answers.IsBlockedOrChallenge != nil && resp.Answers.IsBlockedOrChallenge.Noul.Valid {
+		v := resp.Answers.IsBlockedOrChallenge.Noul.Value
+		blockedPtr = &v
+	}
+
+	return JudgeDecision{
+		Verdict:              choice,
+		Confidence:           confPtr,
+		IsBlockedOrChallenge: blockedPtr,
+		Model:                j.model,
+		Reason:               "jev_classified_" + string(choice),
+	}, nil
+}
+
+func (j *JevJudge) sanitizeTransportError(err error) error {
+	if errors.Is(err, ErrRedirectsDisabled) {
+		return ErrRedirectsDisabled
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("jev request timed out: %w", context.DeadlineExceeded)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return fmt.Errorf("jev request timed out: %w", context.DeadlineExceeded)
+	}
+	msg := err.Error()
+	if j.apiKey != "" {
+		msg = strings.ReplaceAll(msg, j.apiKey, "[redacted]")
+	}
+	return fmt.Errorf("jev request failed: %s", msg)
+}
+
+func isValidProbability(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1
+}
+
+func lookupProbability(probs map[string]float64, key string) (float64, bool) {
+	for k, v := range probs {
+		if strings.EqualFold(strings.TrimSpace(k), key) && isValidProbability(v) {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// --- Jev SystemOne JSON request/response wire types ---
+
+type jevRequest struct {
+	Model     string                 `json:"model"`
+	State     jevState               `json:"state"`
+	Questions map[string]jevQuestion `json:"questions"`
+}
+
+type jevState struct {
+	TargetURL         string            `json:"target_url"`
+	FinalURL          string            `json:"final_url,omitempty"`
+	HTTPStatus        int               `json:"http_status"`
+	Title             string            `json:"title,omitempty"`
+	ContentType       string            `json:"content_type,omitempty"`
+	BodyBytes         int64             `json:"body_bytes"`
+	HeadersSubset     map[string]string `json:"headers_subset,omitempty"`
+	VisibleTextSample string            `json:"visible_text_sample,omitempty"`
+}
+
+type jevQuestion struct {
+	Type     string      `json:"type"`
+	Question string      `json:"question"`
+	Choices  []jevChoice `json:"choices,omitempty"`
+}
+
+type jevChoice struct {
+	Value       string `json:"value"`
+	Description string `json:"description"`
+}
+
+type jevResponse struct {
+	Model   string     `json:"model"`
+	Answers jevAnswers `json:"answers"`
+}
+
+type jevAnswers struct {
+	Verdict              *jevChoiceAnswer `json:"verdict"`
+	IsBlockedOrChallenge *jevNoulAnswer   `json:"is_blocked_or_challenge"`
+}
+
+type jevChoiceAnswer struct {
+	Choice        string             `json:"choice"`
+	Confidence    *float64           `json:"confidence"`
+	Probabilities map[string]float64 `json:"probabilities"`
+}
+
+type jevNoulAnswer struct {
+	Noul       noulValue `json:"noul"`
+	Confidence *float64  `json:"confidence"`
+}
+
+// noulValue decodes TypeSafe AI's tri-state noul answer from JSON bool, string, or null.
+type noulValue struct {
+	Valid bool
+	Value bool
+}
+
+func (n *noulValue) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		n.Valid = false
+		n.Value = false
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		n.Valid = true
+		n.Value = b
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true", "yes":
+			n.Valid = true
+			n.Value = true
+		case "false", "no":
+			n.Valid = true
+			n.Value = false
+		default:
+			n.Valid = false
+			n.Value = false
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid noul value")
+}
+
+func buildJevRequest(model string, input Input, sanitizedText string) jevRequest {
+	safeText := SanitizeVisibleText(sanitizedText, DefaultVisibleTextMaxRunes)
+	if safeText == "" && input.VisibleTextSample != "" {
+		safeText = SanitizeVisibleText(input.VisibleTextSample, DefaultVisibleTextMaxRunes)
+	}
+
+	return jevRequest{
+		Model: model,
+		State: jevState{
+			TargetURL:         sanitizeStateURL(input.TargetURL),
+			FinalURL:          sanitizeStateURL(input.FinalURL),
+			HTTPStatus:        input.HTTPStatus,
+			Title:             SanitizeVisibleText(input.Title, maxStateTitleRunes),
+			ContentType:       SanitizeVisibleText(input.ContentType, 120),
+			BodyBytes:         input.BodyBytes,
+			HeadersSubset:     filterSafeHeaders(input.HeadersSubset),
+			VisibleTextSample: safeText,
+		},
+		Questions: map[string]jevQuestion{
+			"verdict": {
+				Type:     "choice",
+				Question: "Classify the scrape attempt outcome from the page metadata and visible text sample.",
+				Choices: []jevChoice{
+					{
+						Value:       string(VerdictPass),
+						Description: "Target page returned genuine expected content without an anti-bot block, CAPTCHA, or interstitial challenge.",
+					},
+					{
+						Value:       string(VerdictBlocked),
+						Description: "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot interstitial, access denial, or rate-limit wall.",
+					},
+					{
+						Value:       string(VerdictError),
+						Description: "Attempt failed due to transport failure, broken origin, 404/410 missing resource, or non-anti-bot server error.",
+					},
+				},
+			},
+			"is_blocked_or_challenge": {
+				Type:     "noul",
+				Question: "Is this response an anti-bot block, WAF denial, CAPTCHA, or interstitial challenge page?",
+			},
+		},
+	}
+}
+
+// safeJudgeHeaderAllowlist restricts headers forwarded to the external Tier 2 judge
+// so credentials, cookies, or authorization headers are never sent off-box.
+var safeJudgeHeaderAllowlist = map[string]bool{
+	"server":            true,
+	"content-type":      true,
+	"cf-mitigated":      true,
+	"cf-ray":            true,
+	"x-datadome":        true,
+	"x-amzn-waf-action": true,
+	"x-kpsdk-ct":        true,
+	"x-kpsdk-cd":        true,
+	"x-kpsdk-v":         true,
+	"x-px-blocked":      true,
+	"x-px-captcha":      true,
+	"x-iinfo":           true,
+	"retry-after":       true,
+	"location":          true,
+	"cache-control":     true,
+	"www-authenticate":  true,
+}
+
+func filterSafeHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for k, v := range in {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !safeJudgeHeaderAllowlist[lk] {
+			continue
+		}
+		var cleanVal string
+		if lk == "location" {
+			cleanVal = sanitizeStateURL(v)
+		} else {
+			cleanVal = SanitizeVisibleText(v, maxHeaderValueRunes)
+		}
+		if cleanVal != "" {
+			out[lk] = cleanVal
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeStateURL(raw string) string {
+	cleaned := SanitizeVisibleText(raw, maxStateURLRunes)
+	if cleaned == "" {
+		return ""
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		return cleaned
+	}
+	if u.User != nil {
+		u.User = nil
+	}
+	return SanitizeVisibleText(u.String(), maxStateURLRunes)
+}
