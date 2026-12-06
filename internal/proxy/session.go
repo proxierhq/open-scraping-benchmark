@@ -24,11 +24,12 @@ const (
 
 	sessionPlaceholder = "{session}"
 	sampleSessionID    = "0123456789abcdef0123456789abcdef"
+	altSampleSessionID = "fedcba9876543210fedcba9876543210"
 )
 
 var (
 	// ErrInvalidTemplate indicates that PROXY_URL_TEMPLATE is missing, malformed,
-	// or lacks the required -session-{session} placeholder.
+	// or lacks the required -session-{session} placeholder in the proxy username.
 	ErrInvalidTemplate = errors.New("proxy: invalid proxy URL template")
 
 	// ErrInvalidSessionID indicates that a caller-provided session identifier
@@ -45,15 +46,16 @@ type SessionBuilder struct {
 }
 
 // NewSessionBuilder validates a PROXY_URL_TEMPLATE and returns a SessionBuilder.
-// All validation errors redact credentials via config.ScrubProxyURL so proxy
-// secrets are never leaked in errors or logs.
+// The -session-{session} marker must appear strictly in the proxy username, and
+// only empty or "/" paths are permitted. All validation errors and
+// ScrubbedTemplate redact credentials and omit any raw path text.
 func NewSessionBuilder(rawTemplate string) (*SessionBuilder, error) {
 	trimmed := strings.TrimSpace(rawTemplate)
 	if trimmed == "" {
 		return nil, fmt.Errorf("%w: template is empty", ErrInvalidTemplate)
 	}
 
-	scrubbed := config.ScrubProxyURL(trimmed)
+	scrubbed := scrubProxyWithoutPath(trimmed)
 
 	if strings.IndexFunc(trimmed, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r)
@@ -70,7 +72,7 @@ func NewSessionBuilder(rawTemplate string) (*SessionBuilder, error) {
 	}
 
 	if !strings.Contains(trimmed, config.SessionTemplateMarker) {
-		return nil, fmt.Errorf("%w: template (%s) must contain %q", ErrInvalidTemplate, scrubbed, config.SessionTemplateMarker)
+		return nil, fmt.Errorf("%w: template (%s) must contain %q in username", ErrInvalidTemplate, scrubbed, config.SessionTemplateMarker)
 	}
 
 	if strings.Count(trimmed, sessionPlaceholder) != 1 {
@@ -103,11 +105,35 @@ func NewSessionBuilder(rawTemplate string) (*SessionBuilder, error) {
 		return nil, fmt.Errorf("%w: template (%s) has empty port", ErrInvalidTemplate, scrubbed)
 	}
 
-	// Ensure substituting the session token does not alter scheme or host.
-	altSample := strings.Replace(trimmed, sessionPlaceholder, "fedcba9876543210fedcba9876543210", 1)
+	if (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return nil, fmt.Errorf("%w: template (%s) must not include a non-root path", ErrInvalidTemplate, scrubbed)
+	}
+
+	if u.User == nil {
+		return nil, fmt.Errorf("%w: template (%s) must include username with %q", ErrInvalidTemplate, scrubbed, config.SessionTemplateMarker)
+	}
+
+	expectedSampleMarker := "-session-" + sampleSessionID
+	if !strings.Contains(u.User.Username(), expectedSampleMarker) {
+		return nil, fmt.Errorf("%w: template (%s) must place %q inside the proxy username", ErrInvalidTemplate, scrubbed, config.SessionTemplateMarker)
+	}
+
+	// Ensure substituting the session token modifies only the username and never
+	// the password, scheme, host, or path.
+	altSample := strings.Replace(trimmed, sessionPlaceholder, altSampleSessionID, 1)
 	altU, altErr := url.Parse(altSample)
-	if altErr != nil || altU.Scheme != u.Scheme || altU.Host != u.Host {
-		return nil, fmt.Errorf("%w: template (%s) must place %q outside scheme and host", ErrInvalidTemplate, scrubbed, sessionPlaceholder)
+	if altErr != nil || altU.User == nil ||
+		altU.Scheme != u.Scheme ||
+		altU.Host != u.Host ||
+		altU.Path != u.Path {
+		return nil, fmt.Errorf("%w: template (%s) must place %q strictly inside the proxy username", ErrInvalidTemplate, scrubbed, config.SessionTemplateMarker)
+	}
+
+	samplePass, sampleHasPass := u.User.Password()
+	altPass, altHasPass := altU.User.Password()
+	expectedAltMarker := "-session-" + altSampleSessionID
+	if sampleHasPass != altHasPass || samplePass != altPass || !strings.Contains(altU.User.Username(), expectedAltMarker) {
+		return nil, fmt.Errorf("%w: template (%s) must place %q strictly inside the proxy username", ErrInvalidTemplate, scrubbed, config.SessionTemplateMarker)
 	}
 
 	return &SessionBuilder{
@@ -117,7 +143,25 @@ func NewSessionBuilder(rawTemplate string) (*SessionBuilder, error) {
 	}, nil
 }
 
-// ScrubbedTemplate returns the credential-redacted template safe for logs.
+// scrubProxyWithoutPath scrubs credentials via config.ScrubProxyURL and strips
+// any path suffix so raw path text is never leaked in errors or logs.
+func scrubProxyWithoutPath(raw string) string {
+	scrubbed := config.ScrubProxyURL(raw)
+	if scrubbed == "" || scrubbed == "[redacted-invalid-proxy-url]" {
+		return scrubbed
+	}
+	schemeIdx := strings.Index(scrubbed, "://")
+	if schemeIdx == -1 {
+		return "[redacted-invalid-proxy-url]"
+	}
+	afterScheme := scrubbed[schemeIdx+3:]
+	if slashIdx := strings.IndexByte(afterScheme, '/'); slashIdx != -1 {
+		return scrubbed[:schemeIdx+3+slashIdx]
+	}
+	return scrubbed
+}
+
+// ScrubbedTemplate returns the credential-redacted, path-free template safe for logs.
 func (b *SessionBuilder) ScrubbedTemplate() string {
 	if b == nil {
 		return ""

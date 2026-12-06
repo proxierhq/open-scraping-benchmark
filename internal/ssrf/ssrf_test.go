@@ -2,12 +2,16 @@ package ssrf
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -21,6 +25,39 @@ func (f fakeResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr
 		return nil, f.err
 	}
 	return f.records[host], nil
+}
+
+// sequenceResolver returns a different IP list on each successive lookup per host
+// to simulate DNS rebinding attacks.
+type sequenceResolver struct {
+	mu      sync.Mutex
+	answers map[string][][]net.IPAddr
+	calls   map[string]int
+}
+
+func (r *sequenceResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.calls == nil {
+		r.calls = make(map[string]int)
+	}
+	idx := r.calls[host]
+	r.calls[host] = idx + 1
+
+	seq := r.answers[host]
+	if len(seq) == 0 {
+		return nil, nil
+	}
+	if idx >= len(seq) {
+		return seq[len(seq)-1], nil
+	}
+	return seq[idx], nil
+}
+
+func (r *sequenceResolver) callCount(host string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[host]
 }
 
 type exactBlocklist map[string]bool
@@ -47,7 +84,7 @@ func mustIPAddr(t *testing.T, s string) net.IPAddr {
 	}
 }
 
-func TestNormalizeTargetValid(t *testing.T) {
+func TestNormalizeTargetValidAndStripsUserinfo(t *testing.T) {
 	cases := []struct {
 		name  string
 		input string
@@ -114,6 +151,46 @@ func TestNormalizeTargetValid(t *testing.T) {
 			},
 		},
 		{
+			name:  "embedded userinfo with password stripped",
+			input: "https://secretUser:secretPass@example.com/shoes#top",
+			want: NormalizedTarget{
+				URL:    "https://example.com/shoes",
+				Scheme: "https",
+				Host:   "example.com",
+				Port:   "443",
+			},
+		},
+		{
+			name:  "embedded username only stripped",
+			input: "https://secretUser@example.com/path",
+			want: NormalizedTarget{
+				URL:    "https://example.com/path",
+				Scheme: "https",
+				Host:   "example.com",
+				Port:   "443",
+			},
+		},
+		{
+			name:  "bare user:pass@domain defaults to https and strips userinfo",
+			input: "secretUser:secretPass@example.com/items",
+			want: NormalizedTarget{
+				URL:    "https://example.com/items",
+				Scheme: "https",
+				Host:   "example.com",
+				Port:   "443",
+			},
+		},
+		{
+			name:  "bare user@domain defaults to https and strips userinfo",
+			input: "secretUser@example.com",
+			want: NormalizedTarget{
+				URL:    "https://example.com",
+				Scheme: "https",
+				Host:   "example.com",
+				Port:   "443",
+			},
+		},
+		{
 			name:  "unicode IDNA domain punycode normalized",
 			input: "https://München.de/über",
 			want: NormalizedTarget{
@@ -144,11 +221,40 @@ func TestNormalizeTargetValid(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("NormalizeTarget(%q) = %+v, want %+v", tc.input, got, tc.want)
 			}
+			if strings.Contains(got.URL, "secretUser") || strings.Contains(got.URL, "secretPass") || strings.Contains(got.URL, "@") {
+				t.Fatalf("normalized URL retained userinfo: %q", got.URL)
+			}
 		})
 	}
 }
 
-func TestNormalizeTargetRejectsInvalidInputs(t *testing.T) {
+func TestNormalizeTargetParseErrorsAreInputFree(t *testing.T) {
+	const (
+		secretUser = "leakCheckUser99"
+		secretPass = "leakCheckPass88"
+	)
+	malformedInputs := []string{
+		"https://" + secretUser + ":" + secretPass + "@example.com:notaport/path",
+		"https://" + secretUser + ":" + secretPass + "@example.com/%zz",
+		"https://" + secretUser + ":" + secretPass + "@[::1/",
+		"https://" + secretUser + ":" + secretPass + "@127.0.0.1/",
+		"https://" + secretUser + ":" + secretPass + "@example.com:8080/",
+		"ftp://" + secretUser + ":" + secretPass + "@example.com/",
+	}
+
+	for _, raw := range malformedInputs {
+		_, err := NormalizeTarget(raw)
+		if err == nil {
+			t.Fatalf("NormalizeTarget(%q) expected error", raw)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secretUser) || strings.Contains(msg, secretPass) {
+			t.Fatalf("error echoed credentials from input %q: %q", raw, msg)
+		}
+	}
+}
+
+func TestNormalizeTargetRejectsInvalidAndLegacyIPv4Inputs(t *testing.T) {
 	cases := []struct {
 		name    string
 		input   string
@@ -169,10 +275,6 @@ func TestNormalizeTargetRejectsInvalidInputs(t *testing.T) {
 		{"javascript scheme", "javascript:alert(1)", ErrUnsupportedScheme},
 		{"mailto scheme", "mailto:ops@example.com", ErrUnsupportedScheme},
 		{"malformed http without slashes", "http:example.com", ErrUnsupportedScheme},
-		{"userinfo with password", "https://user:pass@example.com/", ErrUserinfoNotAllowed},
-		{"userinfo without password", "https://user@example.com/", ErrUserinfoNotAllowed},
-		{"bare userinfo with password", "user:pass@example.com", ErrUserinfoNotAllowed},
-		{"bare userinfo without password", "user@example.com", ErrUserinfoNotAllowed},
 		{"https non-443 port 8080", "https://example.com:8080/", ErrDisallowedPort},
 		{"https port 80 rejected", "https://example.com:80/", ErrDisallowedPort},
 		{"http port 443 rejected", "http://example.com:443/", ErrDisallowedPort},
@@ -185,10 +287,27 @@ func TestNormalizeTargetRejectsInvalidInputs(t *testing.T) {
 		{"bare literal ipv6", "[2606:2800:220:1:248:1893:25c8:1946]", ErrIPAddressNotAllowed},
 		{"ipv4 mapped ipv6 literal", "https://[::ffff:127.0.0.1]/", ErrIPAddressNotAllowed},
 		{"fullwidth unicode ipv4", "https://１２７。０。０。１/", ErrIPAddressNotAllowed},
-		{"integer ip literal", "https://2130706433/", ErrIPAddressNotAllowed},
-		{"hex ip literal", "https://0x7f000001/", ErrIPAddressNotAllowed},
-		{"octal ip literal", "https://0177.0.0.1/", ErrIPAddressNotAllowed},
-		{"shorthand ipv4 literal", "https://127.1/", ErrIPAddressNotAllowed},
+
+		// Browser/WHATWG-recognized legacy IPv4 numeric hosts:
+		{"legacy hex dotted 0x7f.1", "https://0x7f.1/", ErrIPAddressNotAllowed},
+		{"legacy uppercase hex dotted 0X7F.0.0.1", "https://0X7F.0.0.1/", ErrIPAddressNotAllowed},
+		{"legacy hex bare 0x label", "https://127.0.0.0x/", ErrIPAddressNotAllowed},
+		{"legacy octal 0177.0.0.1", "https://0177.0.0.1/", ErrIPAddressNotAllowed},
+		{"legacy octal shorthand 0177.1", "https://0177.1/", ErrIPAddressNotAllowed},
+		{"legacy octal integer 017700000001", "https://017700000001/", ErrIPAddressNotAllowed},
+		{"legacy shorthand 127.1", "https://127.1/", ErrIPAddressNotAllowed},
+		{"legacy shorthand 127.0.1", "https://127.0.1/", ErrIPAddressNotAllowed},
+		{"legacy hex integer 0x7f000001", "https://0x7f000001/", ErrIPAddressNotAllowed},
+		{"legacy decimal integer 2130706433", "https://2130706433/", ErrIPAddressNotAllowed},
+		{"legacy trailing dot ipv4 127.0.0.1.", "https://127.0.0.1./", ErrIPAddressNotAllowed},
+		{"legacy trailing dot octal 0177.0.0.1.", "https://0177.0.0.1./", ErrIPAddressNotAllowed},
+		{"legacy trailing dot hex 0x7f.1.", "https://0x7f.1./", ErrIPAddressNotAllowed},
+		{"legacy trailing dot shorthand 127.1.", "https://127.1./", ErrIPAddressNotAllowed},
+		{"legacy leading zero decimal 08.0.0.1", "https://08.0.0.1/", ErrIPAddressNotAllowed},
+		{"legacy bare hex with port 443", "0x7f000001:443", ErrIPAddressNotAllowed},
+		{"whatwg ends in number tld", "https://example.123/", ErrIPAddressNotAllowed},
+		{"whatwg ends in hex tld", "https://example.0x7f/", ErrIPAddressNotAllowed},
+
 		{"double trailing dots", "https://example.com../", ErrInvalidURL},
 		{"leading dot", "https://.example.com/", ErrInvalidURL},
 		{"empty label", "https://a..example.com/", ErrInvalidURL},
@@ -287,7 +406,6 @@ func TestBlocklistExactAndSubdomainMatching(t *testing.T) {
 	})
 
 	t.Run("exact-only BlocklistMatcher still blocks subdomains via PolicyChecker", func(t *testing.T) {
-		// Simulates a DB-backed matcher doing exact `WHERE domain = $1`.
 		bl := exactBlocklist{"example.com": true}
 		checker := NewPolicyChecker(bl)
 
@@ -310,7 +428,7 @@ func TestBlocklistExactAndSubdomainMatching(t *testing.T) {
 	})
 }
 
-func TestValidateAddrRejectsEveryPrivateAndReservedRange(t *testing.T) {
+func TestValidateAddrStrictIANAPublicUnicast(t *testing.T) {
 	disallowed := []struct {
 		name string
 		ip   string
@@ -341,7 +459,6 @@ func TestValidateAddrRejectsEveryPrivateAndReservedRange(t *testing.T) {
 		{"documentation test-net-1", "192.0.2.1"},
 		{"documentation test-net-2", "198.51.100.1"},
 		{"documentation test-net-3", "203.0.113.1"},
-		{"documentation ipv6 2001:db8", "2001:db8::1"},
 		{"nat64 well-known 64:ff9b::/96", "64:ff9b::127.0.0.1"},
 		{"nat64 local-use 64:ff9b:1::/48", "64:ff9b:1::10.0.0.1"},
 		{"ipv4-mapped loopback ::ffff:127.0.0.1", "::ffff:127.0.0.1"},
@@ -350,9 +467,21 @@ func TestValidateAddrRejectsEveryPrivateAndReservedRange(t *testing.T) {
 		{"ipv4-mapped cgnat ::ffff:100.64.0.1", "::ffff:100.64.0.1"},
 		{"ipv4-compatible deprecated ::127.0.0.1", "::127.0.0.1"},
 		{"ipv4-translated ::ffff:0:127.0.0.1", "::ffff:0:127.0.0.1"},
-		{"teredo 2001::/32", "2001:0:4136:e378:8000:63bf:3fff:fdd2"},
-		{"6to4 2002::/16", "2002:7f00:0001::1"},
 		{"discard 100::/64", "100::1"},
+
+		// Strict IANA IPv6 2000::/3 & Special-Purpose Registry exclusions:
+		{"ipv6 outside 2000::/3 unallocated 4000::1", "4000::1"},
+		{"ipv6 outside 2000::/3 unallocated 8000::1", "8000::1"},
+		{"ipv6 outside 2000::/3 srv6 5f00::/16", "5f00::1"},
+		{"ipv6 ietf protocol assignments 2001::/23", "2001:1::1"},
+		{"ipv6 teredo 2001::/32", "2001:0:4136:e378:8000:63bf:3fff:fdd2"},
+		{"ipv6 bmwg benchmark 2001:2::/48", "2001:2::1"},
+		{"ipv6 orchid 2001:10::/28", "2001:10::1"},
+		{"ipv6 orchidv2 2001:20::/28", "2001:20::1"},
+		{"ipv6 drone remote id 2001:30::/28", "2001:30::1"},
+		{"ipv6 documentation 2001:db8::/32", "2001:db8::1"},
+		{"ipv6 6to4 2002::/16", "2002:7f00:0001::1"},
+		{"ipv6 documentation 3fff::/20", "3fff::1"},
 	}
 
 	for _, tc := range disallowed {
@@ -371,6 +500,8 @@ func TestValidateAddrRejectsEveryPrivateAndReservedRange(t *testing.T) {
 		"93.184.216.34",
 		"1.1.1.1",
 		"8.8.8.8",
+		"2001:4860:4860::8888",
+		"2606:4700:4700::1111",
 		"2606:2800:220:1:248:1893:25c8:1946",
 		"2a00:1450:4001:800::200e",
 		"::ffff:93.184.216.34", // unmaps to public unicast 93.184.216.34
@@ -451,7 +582,7 @@ func TestValidatorPostDNSGuard(t *testing.T) {
 	})
 }
 
-func TestValidatorRedirectRevalidation(t *testing.T) {
+func TestValidatorRedirectRevalidationAndResolve(t *testing.T) {
 	ctx := context.Background()
 
 	resolver := fakeResolver{
@@ -469,6 +600,54 @@ func TestValidatorRedirectRevalidation(t *testing.T) {
 		MaxRedirects: 5,
 	})
 
+	t.Run("ValidateRedirectHop rejects non-positive hop counts", func(t *testing.T) {
+		for _, hop := range []int{0, -1, -10} {
+			if _, _, err := v.ValidateRedirectHop(ctx, "https://hop2.example.com/next", hop); !errors.Is(err, ErrInvalidURL) {
+				t.Fatalf("ValidateRedirectHop(hop=%d) error = %v, want ErrInvalidURL", hop, err)
+			}
+		}
+	})
+
+	t.Run("ValidateRedirectHop requires absolute http(s) URL", func(t *testing.T) {
+		nonAbsolute := []string{
+			"/relative/path",
+			"../parent",
+			"//hop2.example.com/scheme-relative",
+			"hop2.example.com/bare-domain",
+		}
+		for _, raw := range nonAbsolute {
+			if _, _, err := v.ValidateRedirectHop(ctx, raw, 1); !errors.Is(err, ErrInvalidURL) {
+				t.Errorf("ValidateRedirectHop(%q) error = %v, want ErrInvalidURL", raw, err)
+			}
+		}
+		if _, _, err := v.ValidateRedirectHop(ctx, "javascript:alert(1)", 1); !errors.Is(err, ErrUnsupportedScheme) {
+			t.Errorf("ValidateRedirectHop(javascript:) error = %v, want ErrUnsupportedScheme", err)
+		}
+		if _, _, err := v.ValidateRedirectHop(ctx, "file:///etc/passwd", 1); !errors.Is(err, ErrUnsupportedScheme) {
+			t.Errorf("ValidateRedirectHop(file://) error = %v, want ErrUnsupportedScheme", err)
+		}
+	})
+
+	t.Run("ResolveAndValidateRedirect resolves relative references safely", func(t *testing.T) {
+		target, addrs, err := v.ResolveAndValidateRedirect(ctx, "https://public.example.com/a/b", "../next?x=1#frag", 1)
+		if err != nil {
+			t.Fatalf("ResolveAndValidateRedirect relative failed: %v", err)
+		}
+		if target.URL != "https://public.example.com/next?x=1" || len(addrs) != 1 {
+			t.Fatalf("unexpected resolved target=%+v addrs=%v", target, addrs)
+		}
+
+		// Scheme-relative redirect to evil host is resolved and blocked.
+		if _, _, err := v.ResolveAndValidateRedirect(ctx, "https://public.example.com/", "//evil.example.com/admin", 1); !errors.Is(err, ErrDisallowedIP) {
+			t.Fatalf("ResolveAndValidateRedirect scheme-relative evil error = %v, want ErrDisallowedIP", err)
+		}
+
+		// Rejects non-positive hop count.
+		if _, _, err := v.ResolveAndValidateRedirect(ctx, "https://public.example.com/", "/next", 0); !errors.Is(err, ErrInvalidURL) {
+			t.Fatalf("ResolveAndValidateRedirect hop=0 error = %v, want ErrInvalidURL", err)
+		}
+	})
+
 	checkRedirect := v.CheckRedirect(ctx)
 
 	newReq := func(raw string) *http.Request {
@@ -479,10 +658,17 @@ func TestValidatorRedirectRevalidation(t *testing.T) {
 		return &http.Request{URL: u}
 	}
 
-	t.Run("allows valid public redirect within hop limit", func(t *testing.T) {
+	t.Run("allows valid public redirect within hop limit and strips userinfo", func(t *testing.T) {
 		via := make([]*http.Request, 5)
-		if err := checkRedirect(newReq("https://hop2.example.com/next"), via); err != nil {
+		req := newReq("https://user:pass@hop2.example.com/next#frag")
+		if err := checkRedirect(req, via); err != nil {
 			t.Fatalf("expected hop 5 to succeed, got: %v", err)
+		}
+		if req.URL.User != nil || req.URL.Fragment != "" || req.URL.String() != "https://hop2.example.com/next" {
+			t.Fatalf("redirect request URL not sanitized: %q", req.URL.String())
+		}
+		if addrs, ok := pinnedAddrsFromContext(req.Context(), "hop2.example.com"); !ok || len(addrs) != 1 || addrs[0].String() != "1.1.1.1" {
+			t.Fatalf("expected pinned IP 1.1.1.1 on redirect request context, got (%v, %v)", addrs, ok)
 		}
 	})
 
@@ -529,7 +715,6 @@ func TestValidatorRedirectRevalidation(t *testing.T) {
 	})
 
 	t.Run("blocks redirect in real http.Client via loopback httptest server", func(t *testing.T) {
-		// Local test server strictly bound to 127.0.0.1 via httptest.NewServer.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://evil.example.com/secret", http.StatusFound)
 		}))
@@ -547,6 +732,168 @@ func TestValidatorRedirectRevalidation(t *testing.T) {
 		}
 		if !errors.Is(err, ErrDisallowedIP) {
 			t.Fatalf("expected ErrDisallowedIP from http.Client redirect, got: %v", err)
+		}
+	})
+}
+
+func TestSafeHTTPClientPinsDNSAcrossRedirectsAndPreservesTLSServerName(t *testing.T) {
+	ctx := context.Background()
+
+	// Spin up two local loopback servers (strictly 127.0.0.1 via httptest.NewServer).
+	// Our mock DialContext intercepts the pinned public IP (93.184.216.34 / 1.1.1.1)
+	// and routes the socket to the corresponding local test server while recording
+	// the exact dialed IP:port.
+	hop1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://rebind.example.com/final", http.StatusFound)
+	}))
+	defer hop1Srv.Close()
+
+	hop2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("pinned-ok"))
+	}))
+	defer hop2Srv.Close()
+
+	// Simulate DNS rebinding:
+	// - start.example.com returns 93.184.216.34 on lookup 1, then 127.0.0.1 on lookup 2
+	// - rebind.example.com returns 1.1.1.1 on lookup 1, then 127.0.0.1 on lookup 2
+	resolver := &sequenceResolver{
+		answers: map[string][][]net.IPAddr{
+			"start.example.com": {
+				{mustIPAddr(t, "93.184.216.34")},
+				{mustIPAddr(t, "127.0.0.1")},
+			},
+			"rebind.example.com": {
+				{mustIPAddr(t, "1.1.1.1")},
+				{mustIPAddr(t, "127.0.0.1")},
+			},
+		},
+	}
+
+	var (
+		mu          sync.Mutex
+		dialedAddrs []string
+	)
+	localDialer := &net.Dialer{}
+	v := NewValidator(ValidatorOptions{
+		Resolver: resolver,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialedAddrs = append(dialedAddrs, addr)
+			mu.Unlock()
+			switch addr {
+			case "93.184.216.34:80":
+				return localDialer.DialContext(ctx, network, hop1Srv.Listener.Addr().String())
+			case "1.1.1.1:80":
+				return localDialer.DialContext(ctx, network, hop2Srv.Listener.Addr().String())
+			default:
+				return nil, errors.New("unexpected dial addr: " + addr)
+			}
+		},
+	})
+
+	client := v.SafeHTTPClient(ctx, nil)
+	resp, err := client.Get("http://user:pass@start.example.com/begin#frag")
+	if err != nil {
+		t.Fatalf("SafeHTTPClient.Get failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(body) != "pinned-ok" {
+		t.Fatalf("body = %q, want pinned-ok", string(body))
+	}
+
+	// Verify DNS was resolved strictly once per hop (no TOCTOU re-resolution).
+	if got := resolver.callCount("start.example.com"); got != 1 {
+		t.Fatalf("start.example.com DNS lookup count = %d, want 1", got)
+	}
+	if got := resolver.callCount("rebind.example.com"); got != 1 {
+		t.Fatalf("rebind.example.com DNS lookup count = %d, want 1", got)
+	}
+
+	// Verify DialContext dialed the pinned public IP addresses directly.
+	mu.Lock()
+	gotDialed := append([]string(nil), dialedAddrs...)
+	mu.Unlock()
+	if len(gotDialed) != 2 || gotDialed[0] != "93.184.216.34:80" || gotDialed[1] != "1.1.1.1:80" {
+		t.Fatalf("dialed addresses = %v, want [93.184.216.34:80 1.1.1.1:80]", gotDialed)
+	}
+
+	// Verify TLS ServerName is preserved as the original hostname when dialing a pinned IP.
+	t.Run("preserves TLS ServerName for original hostname", func(t *testing.T) {
+		var (
+			tlsMu      sync.Mutex
+			serverName string
+			dialedTLS  string
+		)
+
+		// Loopback TLS server inspecting ClientHello.ServerName.
+		tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		tlsSrv.TLS = &tls.Config{
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				tlsMu.Lock()
+				serverName = hello.ServerName
+				tlsMu.Unlock()
+				return nil, nil
+			},
+		}
+		tlsSrv.StartTLS()
+		defer tlsSrv.Close()
+
+		tlsValidator := NewValidator(ValidatorOptions{
+			Resolver: fakeResolver{
+				records: map[string][]net.IPAddr{
+					"tls.example.com":     {mustIPAddr(t, "93.184.216.34")},
+					"mismatch.other.test": {mustIPAddr(t, "93.184.216.34")},
+				},
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				tlsMu.Lock()
+				dialedTLS = addr
+				tlsMu.Unlock()
+				return localDialer.DialContext(ctx, network, tlsSrv.Listener.Addr().String())
+			},
+		})
+
+		// httptest.NewTLSServer's cert is issued for example.com / *.example.com
+		// (and NOT 93.184.216.34), so a 200 OK proves TLS verified the original
+		// hostname tls.example.com even though DialContext dialed 93.184.216.34:443.
+		baseTr := tlsSrv.Client().Transport.(*http.Transport).Clone()
+		tlsClient := tlsValidator.SafeHTTPClient(ctx, &http.Client{Transport: baseTr})
+		resp, err := tlsClient.Get("https://tls.example.com/")
+		if err != nil {
+			t.Fatalf("expected TLS verification for tls.example.com to succeed, got: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		tlsMu.Lock()
+		gotSNI := serverName
+		gotAddr := dialedTLS
+		tlsMu.Unlock()
+
+		if gotAddr != "93.184.216.34:443" {
+			t.Fatalf("dialed TLS addr = %q, want 93.184.216.34:443", gotAddr)
+		}
+		if gotSNI != "tls.example.com" {
+			t.Fatalf("TLS ClientHello ServerName = %q, want tls.example.com", gotSNI)
+		}
+
+		// A hostname not covered by the server certificate must still fail TLS verification.
+		badResp, badErr := tlsClient.Get("https://mismatch.other.test/")
+		if badResp != nil {
+			_ = badResp.Body.Close()
+		}
+		if badErr == nil {
+			t.Fatal("expected TLS certificate verification error for mismatch.other.test")
 		}
 	})
 }

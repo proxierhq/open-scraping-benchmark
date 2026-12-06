@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,7 +25,8 @@ const (
 	// BlobIDHexLength is the exact length of a valid opaque screenshot ID.
 	BlobIDHexLength = BlobIDBytes * 2
 
-	webpExt = ".webp"
+	tempSuffixBytes = 8
+	webpExt         = ".webp"
 )
 
 var (
@@ -34,7 +36,7 @@ var (
 	// ErrInvalidID indicates an ID failed strict ^[a-f0-9]{32}$ validation.
 	ErrInvalidID = errors.New("blobstore: invalid blob ID")
 
-	// ErrInvalidWebP indicates payload bytes lack valid RIFF....WEBP magic bytes.
+	// ErrInvalidWebP indicates payload bytes lack valid RIFF....WEBP header or matching RIFF size.
 	ErrInvalidWebP = errors.New("blobstore: invalid WebP image data")
 
 	// ErrTooLarge indicates payload bytes exceed the configured maximum size cap.
@@ -66,15 +68,17 @@ func WithMaxBytes(maxBytes int) StoreOption {
 }
 
 // LocalNVMeStore persists WebP screenshots on a local filesystem directory
-// using non-discoverable 32-char lowercase hex IDs and atomic rename writes.
+// anchored via os.Root, using non-discoverable 32-char lowercase hex IDs and
+// atomic rename writes.
 type LocalNVMeStore struct {
 	baseDir    string
+	root       *os.Root
 	maxBytes   int
 	randReader io.Reader
 }
 
-// NewLocalNVMeStore initializes a LocalNVMeStore rooted at baseDir, creating
-// baseDir if it does not already exist.
+// NewLocalNVMeStore initializes a LocalNVMeStore anchored to baseDir via
+// os.OpenRoot, creating baseDir if it does not already exist.
 func NewLocalNVMeStore(baseDir string, opts ...StoreOption) (*LocalNVMeStore, error) {
 	trimmed := strings.TrimSpace(baseDir)
 	if trimmed == "" {
@@ -90,16 +94,14 @@ func NewLocalNVMeStore(baseDir string, opts ...StoreOption) (*LocalNVMeStore, er
 		return nil, fmt.Errorf("blobstore: create base directory: %w", err)
 	}
 
-	info, err := os.Stat(absDir)
+	root, err := os.OpenRoot(absDir)
 	if err != nil {
-		return nil, fmt.Errorf("blobstore: stat base directory: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("blobstore: %q is not a directory", absDir)
+		return nil, fmt.Errorf("blobstore: open root directory: %w", err)
 	}
 
 	s := &LocalNVMeStore{
 		baseDir:    absDir,
+		root:       root,
 		maxBytes:   DefaultMaxBlobBytes,
 		randReader: rand.Reader,
 	}
@@ -109,6 +111,14 @@ func NewLocalNVMeStore(baseDir string, opts ...StoreOption) (*LocalNVMeStore, er
 		}
 	}
 	return s, nil
+}
+
+// Close releases the underlying os.Root directory handle.
+func (s *LocalNVMeStore) Close() error {
+	if s == nil || s.root == nil {
+		return nil
+	}
+	return s.root.Close()
 }
 
 // IsValidID reports whether id strictly matches ^[a-f0-9]{32}$.
@@ -127,31 +137,33 @@ func IsValidID(id string) bool {
 	return true
 }
 
-// IsValidWebP reports whether data begins with valid RIFF....WEBP magic bytes.
+// IsValidWebP reports whether data begins with valid RIFF....WEBP magic bytes
+// and its little-endian RIFF chunk size matches the total payload length
+// (riffSize >= 4 and uint64(riffSize)+8 == uint64(len(data))).
 func IsValidWebP(data []byte) bool {
-	return len(data) >= 12 &&
-		bytes.Equal(data[0:4], riffMagic) &&
-		bytes.Equal(data[8:12], webpMagic)
+	if len(data) < 12 {
+		return false
+	}
+	if !bytes.Equal(data[0:4], riffMagic) || !bytes.Equal(data[8:12], webpMagic) {
+		return false
+	}
+	riffSize := binary.LittleEndian.Uint32(data[4:8])
+	if riffSize < 4 {
+		return false
+	}
+	return uint64(riffSize)+8 == uint64(len(data))
 }
 
-func (s *LocalNVMeStore) blobPath(id string) (string, error) {
+func blobFilename(id string) (string, error) {
 	if !IsValidID(id) {
 		return "", ErrInvalidID
 	}
-
-	filename := id + webpExt
-	fullPath := filepath.Clean(filepath.Join(s.baseDir, filename))
-
-	rel, err := filepath.Rel(s.baseDir, fullPath)
-	if err != nil || rel != filename || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return "", ErrInvalidID
-	}
-
-	return fullPath, nil
+	return id + webpExt, nil
 }
 
-// PutWebP validates WebP magic bytes and size cap, generates a cryptographically
-// random 32-char lowercase hex ID, and atomically writes the blob with 0600 perms.
+// PutWebP validates WebP magic bytes, RIFF size, and size cap, generates a
+// cryptographically random 32-char lowercase hex ID, and atomically writes the
+// blob inside the anchored root directory with 0600 permissions.
 func (s *LocalNVMeStore) PutWebP(ctx context.Context, data []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -168,26 +180,27 @@ func (s *LocalNVMeStore) PutWebP(ctx context.Context, data []byte) (string, erro
 		reader = rand.Reader
 	}
 
-	var rawID [BlobIDBytes]byte
-	if _, err := io.ReadFull(reader, rawID[:]); err != nil {
+	var rawRand [BlobIDBytes + tempSuffixBytes]byte
+	if _, err := io.ReadFull(reader, rawRand[:]); err != nil {
 		return "", fmt.Errorf("blobstore: generate blob ID: %w", err)
 	}
-	id := hex.EncodeToString(rawID[:])
+	id := hex.EncodeToString(rawRand[:BlobIDBytes])
+	tmpSuffix := hex.EncodeToString(rawRand[BlobIDBytes:])
 
-	targetPath, err := s.blobPath(id)
+	filename, err := blobFilename(id)
 	if err != nil {
 		return "", err
 	}
+	tmpName := ".tmp-" + id + "-" + tmpSuffix
 
-	tmpFile, err := os.CreateTemp(s.baseDir, ".tmp-"+id+"-*")
+	tmpFile, err := s.root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("blobstore: create temp file: %w", err)
 	}
-	tmpPath := tmpFile.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = s.root.Remove(tmpName)
 		}
 	}()
 
@@ -206,7 +219,7 @@ func (s *LocalNVMeStore) PutWebP(ctx context.Context, data []byte) (string, erro
 	if err := tmpFile.Close(); err != nil {
 		return "", fmt.Errorf("blobstore: close temp file: %w", err)
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
+	if err := s.root.Rename(tmpName, filename); err != nil {
 		return "", fmt.Errorf("blobstore: atomic rename: %w", err)
 	}
 
@@ -214,53 +227,76 @@ func (s *LocalNVMeStore) PutWebP(ctx context.Context, data []byte) (string, erro
 	return id, nil
 }
 
-// GetWebP reads and returns the stored WebP screenshot bytes for id.
+// GetWebP opens the blob anchored to os.Root, rejects symlinks (both external
+// via os.Root confinement and internal via Lstat + os.SameFile verification),
+// verifies regular file type and size cap on the opened file descriptor, and
+// reads bounded bytes from that same file descriptor to prevent TOCTOU races.
 func (s *LocalNVMeStore) GetWebP(ctx context.Context, id string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	targetPath, err := s.blobPath(id)
+	filename, err := blobFilename(id)
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := os.Lstat(targetPath)
+	linfo, err := s.root.Lstat(filename)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "escapes from parent") {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("blobstore: stat blob: %w", err)
+		return nil, fmt.Errorf("blobstore: lstat blob: %w", err)
 	}
-	if !info.Mode().IsRegular() {
+	if !linfo.Mode().IsRegular() {
+		return nil, ErrNotFound
+	}
+
+	f, err := s.root.Open(filename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "escapes from parent") {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("blobstore: open blob: %w", err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("blobstore: stat open blob: %w", err)
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		return nil, ErrNotFound
 	}
 	if info.Size() > int64(s.maxBytes) {
 		return nil, fmt.Errorf("%w: stored blob size %d exceeds limit %d", ErrTooLarge, info.Size(), s.maxBytes)
 	}
 
-	data, err := os.ReadFile(targetPath)
+	data, err := io.ReadAll(io.LimitReader(f, int64(s.maxBytes)+1))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrNotFound
-		}
 		return nil, fmt.Errorf("blobstore: read blob: %w", err)
+	}
+	if len(data) > s.maxBytes {
+		return nil, fmt.Errorf("%w: stored blob exceeds limit of %d bytes", ErrTooLarge, s.maxBytes)
 	}
 	return data, nil
 }
 
-// Delete removes the stored screenshot blob for id, returning ErrNotFound if absent.
+// Delete removes the stored screenshot blob for id inside the anchored root
+// directory, returning ErrNotFound if absent.
 func (s *LocalNVMeStore) Delete(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	targetPath, err := s.blobPath(id)
+	filename, err := blobFilename(id)
 	if err != nil {
 		return err
 	}
 
-	if err := os.Remove(targetPath); err != nil {
+	if err := s.root.Remove(filename); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrNotFound
 		}

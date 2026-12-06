@@ -26,6 +26,11 @@ func TestNewSessionBuilderValidTemplates(t *testing.T) {
 			wantScrubbed: "http://***:***@proxy.example.com:8000",
 		},
 		{
+			name:         "http user pass with root slash",
+			template:     "http://user-session-{session}:s3cr3tPass@proxy.example.com:8000/",
+			wantScrubbed: "http://***:***@proxy.example.com:8000",
+		},
+		{
 			name:         "https user only",
 			template:     "https://acct-session-{session}@proxy.example.com:8443",
 			wantScrubbed: "https://***@proxy.example.com:8443",
@@ -55,9 +60,12 @@ func TestNewSessionBuilderValidTemplates(t *testing.T) {
 	}
 }
 
-func TestNewSessionBuilderRejectsMalformedWithoutLeakingCredentials(t *testing.T) {
-	const secretUser = "superSecretUser99"
-	const secretPass = "ultraSecretPass42"
+func TestNewSessionBuilderRejectsMalformedWithoutLeakingCredentialsOrPaths(t *testing.T) {
+	const (
+		secretUser = "superSecretUser99"
+		secretPass = "ultraSecretPass42"
+		secretPath = "privatePathToken88"
+	)
 
 	cases := []struct {
 		name     string
@@ -74,6 +82,18 @@ func TestNewSessionBuilderRejectsMalformedWithoutLeakingCredentials(t *testing.T
 		{
 			name:     "missing session marker",
 			template: "http://" + secretUser + ":" + secretPass + "@proxy.example.com:8000",
+		},
+		{
+			name:     "password-only session marker rejected",
+			template: "http://" + secretUser + ":" + secretPass + "-session-{session}@proxy.example.com:8000",
+		},
+		{
+			name:     "path-only session marker rejected",
+			template: "http://" + secretUser + ":" + secretPass + "@proxy.example.com:8000/" + secretPath + "-session-{session}",
+		},
+		{
+			name:     "non-root path with valid username marker rejected",
+			template: "http://" + secretUser + "-session-{session}:" + secretPass + "@proxy.example.com:8000/" + secretPath,
 		},
 		{
 			name:     "duplicate session placeholder",
@@ -131,8 +151,8 @@ func TestNewSessionBuilderRejectsMalformedWithoutLeakingCredentials(t *testing.T
 				t.Fatalf("expected ErrInvalidTemplate, got: %v", err)
 			}
 			msg := err.Error()
-			if strings.Contains(msg, secretUser) || strings.Contains(msg, secretPass) {
-				t.Fatalf("error leaked credentials: %q", msg)
+			if strings.Contains(msg, secretUser) || strings.Contains(msg, secretPass) || strings.Contains(msg, secretPath) {
+				t.Fatalf("error leaked credentials or raw path: %q", msg)
 			}
 		})
 	}

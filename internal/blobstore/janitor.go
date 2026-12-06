@@ -9,9 +9,30 @@ import (
 )
 
 const (
-	// DefaultJanitorBatchSize is the maximum number of expired rows fetched per query.
+	// DefaultJanitorBatchSize is the maximum number of expired rows fetched per cursor page.
 	DefaultJanitorBatchSize = 100
+
+	// DefaultDailyScreenshotTTL is the retention duration for daily benchmark run screenshots (7 days).
+	DefaultDailyScreenshotTTL = 7 * 24 * time.Hour
+
+	// DefaultLiveScreenshotTTL is the retention duration for Live Test screenshots (24 hours).
+	DefaultLiveScreenshotTTL = 24 * time.Hour
 )
+
+// ScreenshotTTL returns the default screenshot retention duration for runType:
+// 168h (7 days) for "daily" runs and 24h for "live" tests (or any other run type).
+func ScreenshotTTL(runType string) time.Duration {
+	if runType == "daily" {
+		return DefaultDailyScreenshotTTL
+	}
+	return DefaultLiveScreenshotTTL
+}
+
+// ScreenshotExpiresAt computes the expiration timestamp for a screenshot captured
+// at capturedAt for runType ("daily" -> +168h, "live" -> +24h).
+func ScreenshotExpiresAt(capturedAt time.Time, runType string) time.Time {
+	return capturedAt.Add(ScreenshotTTL(runType))
+}
 
 // ExpiredScreenshot identifies an unpinned attempt whose screenshot TTL has elapsed.
 type ExpiredScreenshot struct {
@@ -21,17 +42,29 @@ type ExpiredScreenshot struct {
 
 // ExpiredScreenshotStore abstracts the database operations required by the
 // screenshot retention janitor so internal/blobstore stays decoupled from DB code.
+//
+// Implementations must:
+//   - ListExpiredUnpinned: return rows ordered by attempt_id ASC where
+//     attempt_id > afterAttemptID, screenshot_id IS NOT NULL,
+//     screenshot_pinned = FALSE, screenshot_expires_at <= now, and no open
+//     flagged_verdicts record exists for that attempt.
+//   - ClaimExpiredUnpinned: atomically clear screenshot_id (and expiry) ONLY IF
+//     the attempt still matches (attemptID, screenshotID), remains unpinned, has
+//     no open flagged_verdicts row, and is still expired as of now. Returning
+//     (false, nil) indicates a concurrent pin, open flag, replacement screenshot,
+//     or TTL extension and instructs the janitor NOT to delete the blob.
 type ExpiredScreenshotStore interface {
-	ListExpiredUnpinned(ctx context.Context, now time.Time, limit int) ([]ExpiredScreenshot, error)
-	ClearScreenshotID(ctx context.Context, attemptID int64) error
+	ListExpiredUnpinned(ctx context.Context, now time.Time, afterAttemptID int64, limit int) ([]ExpiredScreenshot, error)
+	ClaimExpiredUnpinned(ctx context.Context, attemptID int64, screenshotID string, now time.Time) (bool, error)
 }
 
 // SweepResult reports counts for a single janitor sweep pass.
 type SweepResult struct {
 	Scanned int
+	Cleared int
 	Deleted int
 	Missing int
-	Cleared int
+	Skipped int
 	Failed  int
 }
 
@@ -63,8 +96,9 @@ func WithClock(nowFn func() time.Time) JanitorOption {
 	}
 }
 
-// Janitor periodically deletes expired unpinned screenshot blobs and clears
-// their attempt references, leaving pinned screenshots untouched.
+// Janitor periodically claims expired unpinned screenshots atomically and
+// deletes their blobs, leaving pinned, open-flagged, and replaced screenshots
+// untouched.
 type Janitor struct {
 	blobs     BlobStore
 	records   ExpiredScreenshotStore
@@ -96,14 +130,16 @@ func NewJanitor(blobs BlobStore, records ExpiredScreenshotStore, opts ...Janitor
 	return j, nil
 }
 
-// SweepOnce deletes expired unpinned screenshots as of now and clears their
-// screenshot_id references. Missing blobs (ErrNotFound) are treated as already
-// cleaned so their DB reference is still cleared.
+// SweepOnce scans expired unpinned screenshots using cursor pagination
+// (afterAttemptID) so persistent failures in a leading batch never starve
+// later expired rows. Each row is atomically claimed via ClaimExpiredUnpinned
+// conditioned on (attemptID, screenshotID, now) BEFORE deleting the blob so
+// concurrent pins, open flags, or replacement screenshots are never clobbered.
 func (j *Janitor) SweepOnce(ctx context.Context, now time.Time) (SweepResult, error) {
 	var (
-		res  SweepResult
-		errs []error
-		seen = make(map[int64]struct{})
+		res            SweepResult
+		errs           []error
+		afterAttemptID int64
 	)
 
 	for {
@@ -111,7 +147,7 @@ func (j *Janitor) SweepOnce(ctx context.Context, now time.Time) (SweepResult, er
 			return res, err
 		}
 
-		items, err := j.records.ListExpiredUnpinned(ctx, now, j.batchSize)
+		items, err := j.records.ListExpiredUnpinned(ctx, now, afterAttemptID, j.batchSize)
 		if err != nil {
 			return res, fmt.Errorf("blobstore: list expired unpinned screenshots: %w", err)
 		}
@@ -119,16 +155,29 @@ func (j *Janitor) SweepOnce(ctx context.Context, now time.Time) (SweepResult, er
 			break
 		}
 
-		progressed := false
+		lastID := afterAttemptID
+		advanced := false
 		for _, item := range items {
 			if err := ctx.Err(); err != nil {
 				return res, err
 			}
-			if _, dup := seen[item.AttemptID]; dup {
+			if item.AttemptID > lastID {
+				lastID = item.AttemptID
+				advanced = true
+			}
+			res.Scanned++
+
+			claimed, claimErr := j.records.ClaimExpiredUnpinned(ctx, item.AttemptID, item.ScreenshotID, now)
+			if claimErr != nil {
+				res.Failed++
+				errs = append(errs, fmt.Errorf("attempt %d claim expired screenshot: %w", item.AttemptID, claimErr))
 				continue
 			}
-			seen[item.AttemptID] = struct{}{}
-			res.Scanned++
+			if !claimed {
+				res.Skipped++
+				continue
+			}
+			res.Cleared++
 
 			if item.ScreenshotID != "" {
 				delErr := j.blobs.Delete(ctx, item.ScreenshotID)
@@ -140,23 +189,14 @@ func (j *Janitor) SweepOnce(ctx context.Context, now time.Time) (SweepResult, er
 				default:
 					res.Failed++
 					errs = append(errs, fmt.Errorf("attempt %d delete blob %q: %w", item.AttemptID, item.ScreenshotID, delErr))
-					continue
 				}
 			}
-
-			if clearErr := j.records.ClearScreenshotID(ctx, item.AttemptID); clearErr != nil {
-				res.Failed++
-				errs = append(errs, fmt.Errorf("attempt %d clear screenshot_id: %w", item.AttemptID, clearErr))
-				continue
-			}
-
-			res.Cleared++
-			progressed = true
 		}
 
-		if len(items) < j.batchSize || !progressed {
+		if len(items) < j.batchSize || !advanced {
 			break
 		}
+		afterAttemptID = lastID
 	}
 
 	return res, errors.Join(errs...)

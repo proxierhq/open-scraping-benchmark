@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/net/idna"
@@ -18,6 +18,10 @@ import (
 const (
 	// DefaultMaxRedirects caps redirect chains re-validated by Validator.
 	DefaultMaxRedirects = 5
+
+	defaultDialTimeout   = 10 * time.Second
+	defaultDialKeepAlive = 30 * time.Second
+	defaultHTTPTimeout   = 30 * time.Second
 
 	maxHostnameLength = 253
 	maxLabelLength    = 63
@@ -30,13 +34,10 @@ var (
 	// ErrUnsupportedScheme indicates a scheme other than http or https.
 	ErrUnsupportedScheme = errors.New("ssrf: unsupported URL scheme")
 
-	// ErrUserinfoNotAllowed indicates embedded credentials (user:pass@host).
-	ErrUserinfoNotAllowed = errors.New("ssrf: embedded userinfo is not allowed")
-
 	// ErrDisallowedPort indicates an explicit port other than 80 (http) or 443 (https).
 	ErrDisallowedPort = errors.New("ssrf: disallowed target port")
 
-	// ErrIPAddressNotAllowed indicates a raw IP address literal was provided as host.
+	// ErrIPAddressNotAllowed indicates a raw or legacy numeric IP address literal was provided as host.
 	ErrIPAddressNotAllowed = errors.New("ssrf: literal IP address hosts are not allowed")
 
 	// ErrRestrictedDomain indicates a restricted TLD or single-label hostname.
@@ -66,25 +67,25 @@ var restrictedTLDs = map[string]struct{}{
 }
 
 var knownSchemes = map[string]struct{}{
-	"http":       {},
-	"https":      {},
-	"ftp":        {},
-	"ftps":       {},
-	"file":       {},
-	"gopher":     {},
-	"data":       {},
-	"javascript": {},
-	"mailto":     {},
-	"ws":         {},
-	"wss":        {},
-	"ssh":        {},
-	"telnet":     {},
-	"dict":       {},
-	"ldap":       {},
-	"ldaps":      {},
-	"blob":       {},
-	"about":      {},
-	"chrome":     {},
+	"http":        {},
+	"https":       {},
+	"ftp":         {},
+	"ftps":        {},
+	"file":        {},
+	"gopher":      {},
+	"data":        {},
+	"javascript":  {},
+	"mailto":      {},
+	"ws":          {},
+	"wss":         {},
+	"ssh":         {},
+	"telnet":      {},
+	"dict":        {},
+	"ldap":        {},
+	"ldaps":       {},
+	"blob":        {},
+	"about":       {},
+	"chrome":      {},
 	"view-source": {},
 }
 
@@ -106,19 +107,21 @@ type Resolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
+// DialContextFunc matches net.Dialer.DialContext for injectable transport dialing.
+type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
 // NormalizeTarget parses and canonicalizes a bare domain or HTTP(S) URL.
-// Bare domains default to https://. Fragments are stripped, hostnames are
-// lowercased and IDNA/punycode-normalized, and non-HTTP(S) schemes, userinfo,
-// control characters/whitespace, literal IP hosts, and ports other than
-// 80 (http) / 443 (https) are rejected.
+// Bare domains default to https://. Fragments and embedded userinfo credentials
+// are stripped, hostnames are lowercased and IDNA/punycode-normalized, and
+// non-HTTP(S) schemes, whitespace/control chars, backslashes, literal/legacy
+// numeric IP hosts, and ports other than 80 (http) / 443 (https) are rejected.
+// All returned errors are input-free so credentials or raw URLs are never echoed.
 func NormalizeTarget(rawInput string) (NormalizedTarget, error) {
 	if rawInput == "" {
 		return NormalizedTarget{}, fmt.Errorf("%w: target is empty", ErrInvalidURL)
 	}
 
-	if strings.IndexFunc(rawInput, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) != -1 {
+	if hasSpaceOrControl(rawInput) {
 		return NormalizedTarget{}, fmt.Errorf("%w: target contains whitespace or control characters", ErrInvalidURL)
 	}
 
@@ -143,21 +146,21 @@ func NormalizeTarget(rawInput string) (NormalizedTarget, error) {
 
 	u, err := url.Parse(candidate)
 	if err != nil {
-		return NormalizedTarget{}, fmt.Errorf("%w: %v", ErrInvalidURL, err)
+		// Never wrap url.Parse err directly: *url.Error embeds raw input / credentials.
+		return NormalizedTarget{}, fmt.Errorf("%w: malformed URL", ErrInvalidURL)
 	}
 
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return NormalizedTarget{}, fmt.Errorf("%w: %q", ErrUnsupportedScheme, u.Scheme)
+		return NormalizedTarget{}, fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
 	}
 
 	if u.Opaque != "" {
 		return NormalizedTarget{}, fmt.Errorf("%w: opaque URLs are not allowed", ErrInvalidURL)
 	}
 
-	if u.User != nil {
-		return NormalizedTarget{}, ErrUserinfoNotAllowed
-	}
+	// Strip embedded credentials so normalized targets and redirects never carry userinfo.
+	u.User = nil
 
 	if u.Host == "" {
 		return NormalizedTarget{}, fmt.Errorf("%w: missing host", ErrInvalidURL)
@@ -194,19 +197,31 @@ func NormalizeTarget(rawInput string) (NormalizedTarget, error) {
 	}, nil
 }
 
+func hasSpaceOrControl(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) != -1
+}
+
+func hasAbsoluteHTTPSScheme(raw string) (scheme string, hasScheme bool) {
+	delimIdx := strings.IndexAny(raw, "/?#")
+	schemeDelim := strings.Index(raw, "://")
+	if schemeDelim == -1 || (delimIdx != -1 && schemeDelim >= delimIdx) {
+		return "", false
+	}
+	return strings.ToLower(raw[:schemeDelim]), true
+}
+
 func attachDefaultScheme(rawInput string) (string, error) {
-	// Check for explicit scheme:// before the first path/query/fragment delimiter.
-	delimIdx := strings.IndexAny(rawInput, "/?#")
-	schemeDelim := strings.Index(rawInput, "://")
-	if schemeDelim != -1 && (delimIdx == -1 || schemeDelim < delimIdx) {
-		scheme := strings.ToLower(rawInput[:schemeDelim])
+	if scheme, ok := hasAbsoluteHTTPSScheme(rawInput); ok {
 		if scheme != "http" && scheme != "https" {
-			return "", fmt.Errorf("%w: %q", ErrUnsupportedScheme, rawInput[:schemeDelim])
+			return "", fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
 		}
 		return rawInput, nil
 	}
 
 	// Inspect the authority-like prefix before the first '/', '?', or '#'.
+	delimIdx := strings.IndexAny(rawInput, "/?#")
 	head := rawInput
 	if delimIdx != -1 {
 		head = rawInput[:delimIdx]
@@ -225,12 +240,12 @@ func attachDefaultScheme(rawInput string) (string, error) {
 		// Known schemes without "://" (e.g., data:, javascript:, mailto:, file:, http:foo)
 		// are always unsupported or malformed schemes.
 		if _, isScheme := knownSchemes[strings.ToLower(left)]; isScheme {
-			return "", fmt.Errorf("%w: %q", ErrUnsupportedScheme, left)
+			return "", fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
 		}
 
-		// Reject embedded userinfo like user:pass@example.com explicitly.
+		// Bare user:pass@host inputs default to https:// so userinfo is parsed and stripped.
 		if strings.ContainsRune(right, '@') {
-			return "", ErrUserinfoNotAllowed
+			return "https://" + rawInput, nil
 		}
 
 		// Bare host:port (e.g., example.com:443 or example.com:8080) defaults to https://
@@ -239,9 +254,8 @@ func attachDefaultScheme(rawInput string) (string, error) {
 			return "https://" + rawInput, nil
 		}
 
-		// Otherwise treat prefix before ':' as an unsupported or malformed scheme
-		// (e.g., data:..., javascript:..., file:/etc/passwd, mailto:..., http:example.com).
-		return "", fmt.Errorf("%w: %q", ErrUnsupportedScheme, left)
+		// Otherwise treat prefix before ':' as an unsupported or malformed scheme.
+		return "", fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
 	}
 
 	return "https://" + rawInput, nil
@@ -259,7 +273,9 @@ func isBareHostPort(left, right string) bool {
 			return false
 		}
 	}
-	return strings.ContainsRune(left, '.') || strings.EqualFold(left, "localhost")
+	return strings.ContainsRune(left, '.') ||
+		strings.EqualFold(left, "localhost") ||
+		isNumericOrHexLabel(strings.ToLower(left))
 }
 
 func validatePort(scheme, rawPort string) (string, error) {
@@ -268,37 +284,36 @@ func validatePort(scheme, rawPort string) (string, error) {
 		if rawPort == "" || rawPort == "80" {
 			return "80", nil
 		}
-		return "", fmt.Errorf("%w: port %q is not allowed for http (only 80)", ErrDisallowedPort, rawPort)
+		return "", fmt.Errorf("%w: only port 80 is allowed for http", ErrDisallowedPort)
 	case "https":
 		if rawPort == "" || rawPort == "443" {
 			return "443", nil
 		}
-		return "", fmt.Errorf("%w: port %q is not allowed for https (only 443)", ErrDisallowedPort, rawPort)
+		return "", fmt.Errorf("%w: only port 443 is allowed for https", ErrDisallowedPort)
 	default:
-		return "", fmt.Errorf("%w: %q", ErrUnsupportedScheme, scheme)
+		return "", fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
 	}
 }
 
 // NormalizeHostname lowercases, IDNA/punycode-normalizes, and validates a
-// hostname. Literal IP addresses (including IPv4, IPv6, fullwidth Unicode IPs,
-// and octal/hex/integer IPv4 encodings) are rejected.
+// hostname. Literal IP addresses (IPv4, IPv6, fullwidth Unicode IPs, and
+// WHATWG/browser-recognized legacy numeric/octal/hex/shorthand IPv4 forms)
+// are rejected.
 func NormalizeHostname(rawHost string) (string, error) {
 	if rawHost == "" {
 		return "", fmt.Errorf("%w: empty hostname", ErrInvalidURL)
 	}
 
-	if strings.IndexFunc(rawHost, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) != -1 {
+	if hasSpaceOrControl(rawHost) {
 		return "", fmt.Errorf("%w: hostname contains whitespace or control characters", ErrInvalidURL)
 	}
 
 	// Reject raw IPv6/IPv4 literals before IDNA conversion.
 	if strings.ContainsRune(rawHost, ':') {
-		return "", fmt.Errorf("%w: %q", ErrIPAddressNotAllowed, rawHost)
+		return "", fmt.Errorf("%w: IPv6 literal is not allowed", ErrIPAddressNotAllowed)
 	}
 	if _, err := netip.ParseAddr(rawHost); err == nil {
-		return "", fmt.Errorf("%w: %q", ErrIPAddressNotAllowed, rawHost)
+		return "", fmt.Errorf("%w: IPv4 literal is not allowed", ErrIPAddressNotAllowed)
 	}
 
 	// Reject multiple trailing dots (e.g., example.com..), strip at most one FQDN dot.
@@ -310,12 +325,12 @@ func NormalizeHostname(rawHost string) (string, error) {
 		}
 	}
 	if host == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
-		return "", fmt.Errorf("%w: invalid hostname %q", ErrInvalidURL, rawHost)
+		return "", fmt.Errorf("%w: invalid hostname", ErrInvalidURL)
 	}
 
 	asciiHost, err := idna.Lookup.ToASCII(host)
 	if err != nil {
-		return "", fmt.Errorf("%w: IDNA normalization failed: %v", ErrInvalidURL, err)
+		return "", fmt.Errorf("%w: IDNA normalization failed", ErrInvalidURL)
 	}
 
 	asciiHost = strings.ToLower(asciiHost)
@@ -331,35 +346,73 @@ func NormalizeHostname(rawHost string) (string, error) {
 
 	// Catch IP literals revealed by Unicode/fullwidth mapping (e.g., １２７。０。０。１).
 	if _, err := netip.ParseAddr(asciiHost); err == nil {
-		return "", fmt.Errorf("%w: %q", ErrIPAddressNotAllowed, asciiHost)
+		return "", fmt.Errorf("%w: IP literal is not allowed", ErrIPAddressNotAllowed)
 	}
 
 	labels := strings.Split(asciiHost, ".")
-	if isNumericIPLiteral(labels) {
-		return "", fmt.Errorf("%w: %q", ErrIPAddressNotAllowed, asciiHost)
+	if isLegacyIPv4OrNumericTLD(labels) {
+		return "", fmt.Errorf("%w: numeric or legacy IPv4 host is not allowed", ErrIPAddressNotAllowed)
 	}
 
 	for _, label := range labels {
 		if !isValidDNSLabel(label) {
-			return "", fmt.Errorf("%w: invalid hostname label %q", ErrInvalidURL, label)
+			return "", fmt.Errorf("%w: invalid hostname label", ErrInvalidURL)
 		}
 	}
 
 	return asciiHost, nil
 }
 
-// isNumericIPLiteral detects alternate IPv4 literal forms such as integer
-// (2130706433), hex (0x7f000001 / 0x7f.0.0.1), octal (0177.0.0.1), or
-// shorthand (127.1) where every label parses as an unsigned integer literal.
-func isNumericIPLiteral(labels []string) bool {
-	if len(labels) == 0 || len(labels) > 4 {
+// isLegacyIPv4OrNumericTLD rejects WHATWG/browser-recognized legacy IPv4 forms
+// (decimal/octal/hex/shorthand such as 0x7f.1, 0177.0.0.1, 127.1, 127.0.1,
+// 0x7f000001, 2130706433, 127.0.0.0x, 08.0.0.1) as well as any host whose
+// final label ends in a number per the WHATWG URL Standard §3.5.
+func isLegacyIPv4OrNumericTLD(labels []string) bool {
+	if len(labels) == 0 {
 		return false
 	}
-	for _, label := range labels {
-		if label == "" {
-			return false
+
+	// WHATWG "ends in a number" checker: no valid public TLD is purely numeric
+	// or a 0x-prefixed hexadecimal token (including bare "0x").
+	if isNumericOrHexLabel(labels[len(labels)-1]) {
+		return true
+	}
+
+	if len(labels) <= 4 {
+		allNumeric := true
+		for _, label := range labels {
+			if !isNumericOrHexLabel(label) {
+				allNumeric = false
+				break
+			}
 		}
-		if _, err := strconv.ParseUint(label, 0, 64); err != nil {
+		if allNumeric {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isNumericOrHexLabel reports whether label (already lowercased) is all ASCII
+// digits ([0-9]+) or a hexadecimal token (0x[0-9a-f]*, including bare "0x").
+func isNumericOrHexLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") {
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			isDigit := c >= '0' && c <= '9'
+			isHex := c >= 'a' && c <= 'f'
+			if !isDigit && !isHex {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
 			return false
 		}
 	}
@@ -494,18 +547,21 @@ type ValidatorOptions struct {
 	Resolver     Resolver
 	Blocklist    BlocklistMatcher
 	MaxRedirects int
+	DialContext  DialContextFunc
 }
 
 // Validator performs full URL normalization, domain policy enforcement,
-// post-DNS IP guarding, and HTTP redirect hop re-validation.
+// post-DNS IP guarding, DNS-rebinding-safe connection pinning, and HTTP
+// redirect hop re-validation.
 type Validator struct {
 	policy       *PolicyChecker
 	resolver     Resolver
 	maxRedirects int
+	dialContext  DialContextFunc
 }
 
-// NewValidator constructs a Validator with safe defaults (net.DefaultResolver
-// and DefaultMaxRedirects = 5).
+// NewValidator constructs a Validator with safe defaults (net.DefaultResolver,
+// DefaultMaxRedirects = 5, and a standard net.Dialer).
 func NewValidator(opts ValidatorOptions) *Validator {
 	res := opts.Resolver
 	if res == nil {
@@ -515,10 +571,19 @@ func NewValidator(opts ValidatorOptions) *Validator {
 	if maxRedirects <= 0 {
 		maxRedirects = DefaultMaxRedirects
 	}
+	dialFn := opts.DialContext
+	if dialFn == nil {
+		d := &net.Dialer{
+			Timeout:   defaultDialTimeout,
+			KeepAlive: defaultDialKeepAlive,
+		}
+		dialFn = d.DialContext
+	}
 	return &Validator{
 		policy:       NewPolicyChecker(opts.Blocklist),
 		resolver:     res,
 		maxRedirects: maxRedirects,
+		dialContext:  dialFn,
 	}
 }
 
@@ -583,19 +648,114 @@ func (v *Validator) ValidateURL(ctx context.Context, rawURL string) (NormalizedT
 	return target, addrs, nil
 }
 
-// ValidateRedirectHop enforces the redirect limit and re-runs full target
-// normalization, policy checks, and post-DNS IP validation for a redirect hop.
+// ValidateRedirectHop enforces a positive redirect hop count within MaxRedirects,
+// requires an absolute HTTP(S) target URL, and re-runs full target normalization,
+// policy checks, and post-DNS IP validation.
 // redirectCount is the 1-based redirect hop count (e.g., len(via) in http.Client.CheckRedirect).
 func (v *Validator) ValidateRedirectHop(ctx context.Context, targetURL string, redirectCount int) (NormalizedTarget, []netip.Addr, error) {
+	if redirectCount <= 0 {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: redirect hop count must be positive", ErrInvalidURL)
+	}
 	if redirectCount > v.maxRedirects {
 		return NormalizedTarget{}, nil, fmt.Errorf("%w: exceeded limit of %d", ErrTooManyRedirects, v.maxRedirects)
 	}
+	if targetURL == "" || hasSpaceOrControl(targetURL) {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: redirect target must be a valid absolute http(s) URL", ErrInvalidURL)
+	}
+
+	scheme, hasScheme := hasAbsoluteHTTPSScheme(targetURL)
+	if !hasScheme {
+		// Distinguish non-HTTP(S) opaque schemes (e.g. javascript:, data:, file:/etc/passwd)
+		// from relative references or bare domains.
+		delimIdx := strings.IndexAny(targetURL, "/?#")
+		head := targetURL
+		if delimIdx != -1 {
+			head = targetURL[:delimIdx]
+		}
+		if colonIdx := strings.IndexByte(head, ':'); colonIdx != -1 {
+			if _, isScheme := knownSchemes[strings.ToLower(head[:colonIdx])]; isScheme {
+				return NormalizedTarget{}, nil, fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
+			}
+		}
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: redirect target must be an absolute http(s) URL", ErrInvalidURL)
+	}
+	if scheme != "http" && scheme != "https" {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
+	}
+
 	return v.ValidateURL(ctx, targetURL)
 }
 
+// ResolveAndValidateRedirect resolves a (possibly relative) Location header
+// reference against an absolute HTTP(S) baseURL and validates the resulting
+// redirect hop through ValidateRedirectHop.
+func (v *Validator) ResolveAndValidateRedirect(ctx context.Context, baseURL string, location string, redirectCount int) (NormalizedTarget, []netip.Addr, error) {
+	if redirectCount <= 0 {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: redirect hop count must be positive", ErrInvalidURL)
+	}
+	if redirectCount > v.maxRedirects {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: exceeded limit of %d", ErrTooManyRedirects, v.maxRedirects)
+	}
+	if baseURL == "" || hasSpaceOrControl(baseURL) {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: invalid base URL", ErrInvalidURL)
+	}
+	scheme, hasScheme := hasAbsoluteHTTPSScheme(baseURL)
+	if !hasScheme || (scheme != "http" && scheme != "https") {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: base URL must be an absolute http(s) URL", ErrInvalidURL)
+	}
+	if location == "" || hasSpaceOrControl(location) {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: invalid redirect location", ErrInvalidURL)
+	}
+
+	normBase, err := NormalizeTarget(baseURL)
+	if err != nil {
+		return NormalizedTarget{}, nil, err
+	}
+	parsedBase, err := url.Parse(normBase.URL)
+	if err != nil {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: malformed base URL", ErrInvalidURL)
+	}
+	parsedLoc, err := url.Parse(location)
+	if err != nil {
+		return NormalizedTarget{}, nil, fmt.Errorf("%w: malformed redirect location", ErrInvalidURL)
+	}
+
+	resolved := parsedBase.ResolveReference(parsedLoc)
+	return v.ValidateRedirectHop(ctx, resolved.String(), redirectCount)
+}
+
+type pinnedAddrsKey struct{}
+
+type pinnedResolution struct {
+	host  string
+	addrs []netip.Addr
+}
+
+func withPinnedAddrs(ctx context.Context, host string, addrs []netip.Addr) context.Context {
+	copied := make([]netip.Addr, len(addrs))
+	copy(copied, addrs)
+	return context.WithValue(ctx, pinnedAddrsKey{}, pinnedResolution{
+		host:  host,
+		addrs: copied,
+	})
+}
+
+func pinnedAddrsFromContext(ctx context.Context, host string) ([]netip.Addr, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	pinned, ok := ctx.Value(pinnedAddrsKey{}).(pinnedResolution)
+	if !ok || pinned.host != host || len(pinned.addrs) == 0 {
+		return nil, false
+	}
+	return pinned.addrs, true
+}
+
 // CheckRedirect returns an http.Client.CheckRedirect callback that enforces
-// MaxRedirects and re-validates every redirect hop through normalization,
-// domain policy, blocklist, and post-DNS IP checks.
+// MaxRedirects, strips embedded userinfo/fragments, re-validates every redirect
+// hop through normalization, domain policy, blocklist, and post-DNS IP checks,
+// and pins the validated IPs on the request context so DialContext dials them
+// directly without a second DNS lookup.
 func (v *Validator) CheckRedirect(ctx context.Context) func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		checkCtx := ctx
@@ -605,10 +765,156 @@ func (v *Validator) CheckRedirect(ctx context.Context) func(req *http.Request, v
 		if err := checkCtx.Err(); err != nil {
 			return err
 		}
-		if req.URL == nil {
+		if req == nil || req.URL == nil {
 			return fmt.Errorf("%w: redirect target URL is nil", ErrInvalidURL)
 		}
-		_, _, err := v.ValidateRedirectHop(checkCtx, req.URL.String(), len(via))
-		return err
+		target, addrs, err := v.ValidateRedirectHop(checkCtx, req.URL.String(), len(via))
+		if err != nil {
+			return err
+		}
+
+		// Strip any userinfo/fragment from the outgoing redirect request and pin
+		// the validated IPs on the request context to prevent TOCTOU DNS rebinding.
+		normalizedURL, err := url.Parse(target.URL)
+		if err != nil {
+			return fmt.Errorf("%w: malformed normalized redirect URL", ErrInvalidURL)
+		}
+		req.URL = normalizedURL
+		req.Host = target.Host
+		*req = *req.WithContext(withPinnedAddrs(req.Context(), target.Host, addrs))
+		return nil
+	}
+}
+
+// DialContext enforces SSRF policy and dials only validated public unicast IPs
+// directly, preventing DNS rebinding while preserving the original hostname for
+// TLS ServerName and certificate verification in http.Transport.
+func (v *Validator) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid dial address", ErrInvalidURL)
+	}
+	if port != "80" && port != "443" {
+		return nil, fmt.Errorf("%w: only ports 80 and 443 may be dialed", ErrDisallowedPort)
+	}
+
+	normalizedHost, err := NormalizeHostname(host)
+	if err != nil {
+		return nil, err
+	}
+
+	addrs, pinned := pinnedAddrsFromContext(ctx, normalizedHost)
+	if pinned {
+		for _, ip := range addrs {
+			if err := ValidateAddr(ip); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		addrs, err = v.ValidateHost(ctx, normalizedHost)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var lastErr error
+	for _, ip := range addrs {
+		conn, dialErr := v.dialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("%w: no reachable validated IP addresses", ErrDNSResolutionFailed)
+}
+
+// SafeTransport returns a cloned http.Transport configured with DialContext
+// connection pinning and Proxy disabled so ambient proxy environment variables
+// cannot bypass SSRF validation. TLS ServerName verification continues to use
+// the original request hostname automatically.
+func (v *Validator) SafeTransport(base *http.Transport) *http.Transport {
+	var tr *http.Transport
+	if base != nil {
+		tr = base.Clone()
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		tr = def.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = nil
+	tr.DialContext = v.DialContext
+	return tr
+}
+
+type safeRoundTripper struct {
+	validator *Validator
+	base      *http.Transport
+}
+
+func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: request URL is nil", ErrInvalidURL)
+	}
+
+	scheme, hasScheme := hasAbsoluteHTTPSScheme(req.URL.String())
+	if !hasScheme || (scheme != "http" && scheme != "https") {
+		return nil, fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
+	}
+
+	target, err := NormalizeTarget(req.URL.String())
+	if err != nil {
+		return nil, err
+	}
+
+	ctx := req.Context()
+	if _, pinned := pinnedAddrsFromContext(ctx, target.Host); !pinned {
+		addrs, err := rt.validator.ValidateHost(ctx, target.Host)
+		if err != nil {
+			return nil, err
+		}
+		ctx = withPinnedAddrs(ctx, target.Host, addrs)
+	}
+
+	normalizedURL, err := url.Parse(target.URL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed normalized URL", ErrInvalidURL)
+	}
+
+	cloned := req.Clone(ctx)
+	cloned.URL = normalizedURL
+	cloned.Host = target.Host
+	return rt.base.RoundTrip(cloned)
+}
+
+// SafeHTTPClient returns an *http.Client that normalizes URLs (stripping
+// userinfo/fragments), resolves DNS once per hop, pins the validated public IP
+// into DialContext (preserving the original hostname for TLS ServerName), and
+// re-validates + pins every redirect hop via CheckRedirect.
+func (v *Validator) SafeHTTPClient(ctx context.Context, base *http.Client) *http.Client {
+	var baseTransport *http.Transport
+	timeout := defaultHTTPTimeout
+	if base != nil {
+		if base.Timeout > 0 {
+			timeout = base.Timeout
+		}
+		if tr, ok := base.Transport.(*http.Transport); ok {
+			baseTransport = tr
+		}
+	}
+
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &safeRoundTripper{
+			validator: v,
+			base:      v.SafeTransport(baseTransport),
+		},
+		CheckRedirect: v.CheckRedirect(ctx),
 	}
 }
