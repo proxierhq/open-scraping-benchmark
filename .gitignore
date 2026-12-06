@@ -14,5 +14,7 @@ AGENTS.md
 *.exe
 *.out
 coverage.txt
+__pycache__/
+*.pyc
 .DS_Store
 *.swp

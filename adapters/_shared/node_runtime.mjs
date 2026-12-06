@@ -1,0 +1,856 @@
+/**
+ * Shared HTTP server runtime for containerized Node.js scraping adapters.
+ *
+ * Implements the uniform adapter contract:
+ *   - GET  /healthz -> 200 {"status": "ok", "adapter": "<slug>"}
+ *   - POST /scrape  -> 200 ScrapeResponse JSON
+ *
+ * Guarantees:
+ *   - Concurrency = 1 active scrape attempt per container (strict async mutex)
+ *   - Periodic Linux cgroup memory sampling (~25ms) pinned to a single scope
+ *   - Zero proxy credential echoing in errors, responses, or logs
+ *   - HTML metadata/visible text extraction and allowlisted response headers
+ *   - Optional PNG/JPEG -> WebP (quality=75) screenshot encoding via sharp
+ */
+
+import fs from "node:fs";
+import http from "node:http";
+
+export const DEFAULT_BIND_ADDR = "127.0.0.1:8090";
+export const DEFAULT_TIMEOUT_MS = 30000;
+export const DEFAULT_SAMPLE_INTERVAL_MS = 25;
+export const MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024;
+export const DEFAULT_VISIBLE_TEXT_CHARS = 4000;
+export const MAX_TITLE_CHARS = 500;
+export const MAX_HEADER_VALUE_CHARS = 512;
+export const TARGET_VIEWPORT_WIDTH = 1280;
+export const TARGET_VIEWPORT_HEIGHT = 720;
+export const DEFAULT_MEMORY_SCOPE = "container_cgroup";
+export const STACK_MEMORY_SCOPE = "stack_cgroup";
+export const PROCESS_FALLBACK_SCOPE = "process_fallback";
+
+export const DEFAULT_CGROUP_PATHS = Object.freeze([
+  "/sys/fs/cgroup/memory.current",
+  "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+]);
+
+export const ALLOWED_HEADERS = new Set([
+  "content-type",
+  "server",
+  "cf-ray",
+  "cf-mitigated",
+  "x-datadome",
+  "x-kpsdk-ct",
+  "x-amzn-waf-action",
+  "x-frame-options",
+  "location",
+]);
+
+const URL_CREDENTIALS_RE = /((?:https?|socks[45]h?):\/\/)([^/\s@]+)@/gi;
+
+const NAMED_ENTITIES = Object.freeze({
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "-",
+  mdash: "-",
+});
+
+let cachedSharpModule;
+
+export function parseBindAddr(raw) {
+  const addr = String(raw || "").trim() || DEFAULT_BIND_ADDR;
+  if (addr.startsWith("[")) {
+    const endIdx = addr.indexOf("]");
+    if (endIdx === -1 || addr[endIdx + 1] !== ":") {
+      throw new Error(`invalid bind address: ${addr}`);
+    }
+    const host = addr.slice(1, endIdx);
+    const port = Number.parseInt(addr.slice(endIdx + 2), 10);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`invalid bind port: ${addr}`);
+    }
+    return { host, port };
+  }
+  const sep = addr.lastIndexOf(":");
+  if (sep === -1) {
+    throw new Error(`invalid bind address: ${addr}`);
+  }
+  const host = addr.slice(0, sep) || "0.0.0.0";
+  const port = Number.parseInt(addr.slice(sep + 1), 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`invalid bind port: ${addr}`);
+  }
+  return { host, port };
+}
+
+export function parseProxyUrl(proxyUrl) {
+  const cleaned = String(proxyUrl || "").trim();
+  if (!cleaned) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return null;
+  }
+  if (!parsed.protocol || !parsed.hostname) {
+    return null;
+  }
+  const host = parsed.hostname.includes(":") && !parsed.hostname.startsWith("[")
+    ? `[${parsed.hostname}]`
+    : parsed.hostname;
+  const portSuffix = parsed.port ? `:${parsed.port}` : "";
+  const result = {
+    server: `${parsed.protocol}//${host}${portSuffix}`,
+  };
+  if (parsed.username) {
+    result.username = safeDecodeURIComponent(parsed.username);
+  }
+  if (parsed.password) {
+    result.password = safeDecodeURIComponent(parsed.password);
+  }
+  return result;
+}
+
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function scrubProxyCredentials(text, proxyUrl = "") {
+  if (!text) {
+    return "";
+  }
+  let scrubbed = String(text).replace(URL_CREDENTIALS_RE, "$1<redacted>@");
+  const cleanedProxy = String(proxyUrl || "").trim();
+  if (cleanedProxy) {
+    const safeProxy = cleanedProxy.replace(URL_CREDENTIALS_RE, "$1<redacted>@");
+    scrubbed = scrubbed.split(cleanedProxy).join(safeProxy);
+    const candidates = new Set();
+    try {
+      const parsed = new URL(cleanedProxy);
+      if (parsed.username) {
+        candidates.add(parsed.username);
+        candidates.add(safeDecodeURIComponent(parsed.username));
+      }
+      if (parsed.password) {
+        candidates.add(parsed.password);
+        candidates.add(safeDecodeURIComponent(parsed.password));
+      }
+      if (parsed.username || parsed.password) {
+        const pair = parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username;
+        candidates.add(pair);
+        candidates.add(safeDecodeURIComponent(pair));
+      }
+    } catch {
+      // Ignore malformed proxy_url; regex pass already stripped standard credentials.
+    }
+    const sorted = [...candidates].filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const secret of sorted) {
+      scrubbed = scrubbed.split(secret).join("<redacted>");
+    }
+  }
+  return scrubbed;
+}
+
+export function filterHeadersSubset(headers, proxyUrl = "") {
+  if (!headers) {
+    return {};
+  }
+  const entries = headers instanceof Headers
+    ? [...headers.entries()]
+    : headers instanceof Map
+      ? [...headers.entries()]
+      : Array.isArray(headers)
+        ? headers
+        : Object.entries(headers);
+
+  const subset = {};
+  for (const [rawKey, rawVal] of entries) {
+    if (rawKey == null || rawVal == null) {
+      continue;
+    }
+    const key = String(rawKey).trim().toLowerCase();
+    if (!ALLOWED_HEADERS.has(key)) {
+      continue;
+    }
+    const valRaw = Array.isArray(rawVal) ? rawVal.join(", ") : String(rawVal);
+    const collapsed = valRaw.replace(/\s+/g, " ").trim();
+    if (!collapsed) {
+      continue;
+    }
+    const safeVal = scrubProxyCredentials(collapsed, proxyUrl).slice(0, MAX_HEADER_VALUE_CHARS);
+    if (subset[key] && subset[key] !== safeVal) {
+      subset[key] = `${subset[key]}, ${safeVal}`.slice(0, MAX_HEADER_VALUE_CHARS);
+    } else {
+      subset[key] = safeVal;
+    }
+  }
+  return subset;
+}
+
+function decodeHtmlEntities(input) {
+  return input.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, entity) => {
+    const lower = entity.toLowerCase();
+    if (lower.startsWith("#x")) {
+      const code = Number.parseInt(lower.slice(2), 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    if (lower.startsWith("#")) {
+      const code = Number.parseInt(lower.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    return NAMED_ENTITIES[lower] ?? match;
+  });
+}
+
+export function extractHtmlMetadata(htmlText, maxTextChars = DEFAULT_VISIBLE_TEXT_CHARS) {
+  if (!htmlText) {
+    return { title: "", visibleTextSample: "" };
+  }
+  const src = String(htmlText);
+  const withoutComments = src.replace(/<!--[\s\S]*?-->/g, " ");
+
+  const titleMatch = withoutComments.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch
+    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, " "))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_TITLE_CHARS)
+    : "";
+
+  const stripped = withoutComments
+    .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
+
+  const limit = Math.max(1, Number(maxTextChars) || DEFAULT_VISIBLE_TEXT_CHARS);
+  const visibleTextSample = decodeHtmlEntities(stripped)
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, limit);
+
+  return { title, visibleTextSample };
+}
+
+export function isWebpBuffer(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  );
+}
+
+export function parseWebpDimensions(raw) {
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || []);
+  if (!isWebpBuffer(buf) || buf.length < 30) {
+    return null;
+  }
+  const chunkId = buf.subarray(12, 16).toString("ascii");
+  if (chunkId === "VP8X") {
+    const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+    const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunkId === "VP8L") {
+    if (buf[20] !== 0x2f) {
+      return null;
+    }
+    const bits = buf.readUInt32LE(21);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >>> 14) & 0x3fff) + 1;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunkId === "VP8 ") {
+    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) {
+      return null;
+    }
+    const width = buf.readUInt16LE(26) & 0x3fff;
+    const height = buf.readUInt16LE(28) & 0x3fff;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  return null;
+}
+
+async function loadSharp() {
+  if (cachedSharpModule !== undefined) {
+    return cachedSharpModule;
+  }
+  try {
+    const mod = await import("sharp");
+    cachedSharpModule = mod.default || mod;
+  } catch {
+    cachedSharpModule = null;
+  }
+  return cachedSharpModule;
+}
+
+export async function encodeScreenshotWebpB64(
+  rawBytes,
+  {
+    quality = 75,
+    targetWidth = TARGET_VIEWPORT_WIDTH,
+    targetHeight = TARGET_VIEWPORT_HEIGHT,
+    sharpLoader = loadSharp,
+  } = {},
+) {
+  if (!rawBytes || rawBytes.length === 0) {
+    return "";
+  }
+  const buf = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
+
+  // Fast path when input is already an exact target-sized WebP buffer.
+  if (isWebpBuffer(buf)) {
+    const dims = parseWebpDimensions(buf);
+    if (dims && dims.width === targetWidth && dims.height === targetHeight) {
+      return buf.toString("base64");
+    }
+  }
+
+  const sharpFn = await sharpLoader();
+  if (!sharpFn) {
+    return "";
+  }
+
+  // Keep per-image conversion failures isolated so corrupt input never poisons sharp.
+  try {
+    let pipeline = sharpFn(buf);
+    const meta = await pipeline.metadata();
+    if (meta?.width !== targetWidth || meta?.height !== targetHeight) {
+      pipeline = pipeline.resize(targetWidth, targetHeight, {
+        fit: "cover",
+        position: "centre",
+      });
+    }
+    const webpBuf = await pipeline.webp({ quality }).toBuffer();
+    const outDims = parseWebpDimensions(webpBuf);
+    if (!outDims || outDims.width !== targetWidth || outDims.height !== targetHeight) {
+      return "";
+    }
+    return webpBuf.toString("base64");
+  } catch {
+    return "";
+  }
+}
+
+export function classifyErrorKind(err) {
+  const name = String(err?.name || "").toLowerCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  const combined = `${name} ${msg}`;
+  if (combined.includes("timeout") || combined.includes("timed out") || name === "aborterror") {
+    return "timeout";
+  }
+  if (combined.includes("proxy") || combined.includes("407") || combined.includes("tunnel")) {
+    return "proxy_error";
+  }
+  if (
+    combined.includes("econn") ||
+    combined.includes("enotfound") ||
+    combined.includes("dns") ||
+    combined.includes("err_name_not_resolved") ||
+    combined.includes("err_connection") ||
+    combined.includes("tls") ||
+    combined.includes("ssl") ||
+    combined.includes("socket") ||
+    combined.includes("network")
+  ) {
+    return "network_error";
+  }
+  if (
+    combined.includes("browser") ||
+    combined.includes("target closed") ||
+    combined.includes("crash") ||
+    combined.includes("chromium") ||
+    combined.includes("firefox") ||
+    combined.includes("cdp")
+  ) {
+    return "browser_error";
+  }
+  return "scrape_error";
+}
+
+function readCgroupBytes(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw || raw === "max") {
+      return null;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readProcessMemoryBytes() {
+  const rss = process.memoryUsage().rss;
+  return rss > 0 ? rss : 1024 * 1024;
+}
+
+export class MemorySampler {
+  constructor({
+    cgroupPaths = DEFAULT_CGROUP_PATHS,
+    extraCgroupPaths = [],
+    intervalMs = DEFAULT_SAMPLE_INTERVAL_MS,
+    cgroupScope = DEFAULT_MEMORY_SCOPE,
+  } = {}) {
+    this._cgroupPaths = [...cgroupPaths];
+    this._extraCgroupPaths = [...extraCgroupPaths];
+    this._intervalMs = Math.max(5, Number(intervalMs) || DEFAULT_SAMPLE_INTERVAL_MS);
+    this._cgroupScope = cgroupScope || DEFAULT_MEMORY_SCOPE;
+    this.scope = PROCESS_FALLBACK_SCOPE;
+    this._pinnedPaths = [];
+    this.peakBytes = 0;
+    this._timer = null;
+  }
+
+  _pinScope() {
+    let primaryPath = null;
+    let primaryBytes = 0;
+    for (const p of this._cgroupPaths) {
+      const val = readCgroupBytes(p);
+      if (val !== null) {
+        primaryPath = p;
+        primaryBytes = val;
+        break;
+      }
+    }
+    if (primaryPath === null) {
+      this._primaryPath = null;
+      this._primaryPeakBytes = 0;
+      this._pinnedPaths = [];
+      this.scope = PROCESS_FALLBACK_SCOPE;
+      this.peakBytes = readProcessMemoryBytes();
+      return;
+    }
+
+    this._primaryPath = primaryPath;
+    this._primaryPeakBytes = primaryBytes;
+
+    if (this._cgroupScope === STACK_MEMORY_SCOPE) {
+      // Only report stack_cgroup when EVERY configured sidecar cgroup path is readable.
+      if (this._extraCgroupPaths.length > 0) {
+        let total = primaryBytes;
+        let allReadable = true;
+        for (const extra of this._extraCgroupPaths) {
+          const val = readCgroupBytes(extra);
+          if (val === null) {
+            allReadable = false;
+            break;
+          }
+          total += val;
+        }
+        if (allReadable) {
+          this._pinnedPaths = [primaryPath, ...this._extraCgroupPaths];
+          this.scope = STACK_MEMORY_SCOPE;
+          this.peakBytes = total;
+          return;
+        }
+      }
+      // Downgrade cleanly to container_cgroup rather than misreporting stack_cgroup.
+      this._pinnedPaths = [primaryPath];
+      this.scope = DEFAULT_MEMORY_SCOPE;
+      this.peakBytes = primaryBytes;
+      return;
+    }
+
+    this._pinnedPaths = [primaryPath];
+    this.scope = this._cgroupScope;
+    this.peakBytes = primaryBytes;
+  }
+
+  _sampleOnce() {
+    if (this._pinnedPaths.length > 0) {
+      // Always track the adapter container's own cgroup peak separately so that
+      // if a sidecar cgroup disappears mid-attempt we downgrade cleanly to
+      // container_cgroup without losing the adapter's true peak.
+      const primaryVal = this._primaryPath ? readCgroupBytes(this._primaryPath) : null;
+      if (primaryVal !== null && primaryVal > this._primaryPeakBytes) {
+        this._primaryPeakBytes = primaryVal;
+      }
+
+      if (this.scope === STACK_MEMORY_SCOPE) {
+        if (primaryVal === null) {
+          return;
+        }
+        let total = primaryVal;
+        for (const extra of this._extraCgroupPaths) {
+          const val = readCgroupBytes(extra);
+          if (val === null) {
+            // Sidecar cgroup became unreadable mid-attempt: downgrade to container_cgroup.
+            this.scope = DEFAULT_MEMORY_SCOPE;
+            this._pinnedPaths = [this._primaryPath];
+            this.peakBytes = this._primaryPeakBytes;
+            return;
+          }
+          total += val;
+        }
+        if (total > this.peakBytes) {
+          this.peakBytes = total;
+        }
+        return;
+      }
+
+      if (primaryVal !== null && primaryVal > this.peakBytes) {
+        this.peakBytes = primaryVal;
+      }
+      return;
+    }
+    const rss = readProcessMemoryBytes();
+    if (rss > this.peakBytes) {
+      this.peakBytes = rss;
+    }
+  }
+
+  start() {
+    this._pinScope();
+    this._timer = setInterval(() => this._sampleOnce(), this._intervalMs);
+    if (typeof this._timer.unref === "function") {
+      this._timer.unref();
+    }
+  }
+
+  stop() {
+    if (this._timer !== null) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    this._sampleOnce();
+    const peakMemoryMb = Math.round((this.peakBytes / (1024 * 1024)) * 100) / 100;
+    return { peakMemoryMb, memoryScope: this.scope };
+  }
+}
+
+class AsyncMutex {
+  constructor() {
+    this._queue = Promise.resolve();
+  }
+
+  runExclusive(fn) {
+    const next = this._queue.then(fn, fn);
+    this._queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+function validateTargetUrl(rawUrl) {
+  const cleaned = String(rawUrl || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error("valid http or https url is required");
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host) {
+    throw new Error("valid http or https url is required");
+  }
+  return cleaned;
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    req.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        const err = new Error("request body too large");
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function writeJson(res, statusCode, payload) {
+  const body = `${JSON.stringify(payload)}\n`;
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function buildScrapeResponse({
+  req,
+  rawResult,
+  timingMs,
+  peakMemoryMb,
+  memoryScope,
+  supportsScreenshots,
+  sharpLoader,
+}) {
+  const r = rawResult && typeof rawResult === "object" ? rawResult : {};
+  const html = typeof r.html === "string" ? r.html : "";
+  let title = typeof r.title === "string" ? r.title : "";
+  let visibleText = typeof r.visible_text_sample === "string"
+    ? r.visible_text_sample
+    : typeof r.visibleTextSample === "string"
+      ? r.visibleTextSample
+      : "";
+
+  if (html && (!title || !visibleText)) {
+    const extracted = extractHtmlMetadata(html);
+    if (!title) title = extracted.title;
+    if (!visibleText) visibleText = extracted.visibleTextSample;
+  }
+
+  title = title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_CHARS);
+  visibleText = visibleText.replace(/\s+/g, " ").trim().slice(0, DEFAULT_VISIBLE_TEXT_CHARS);
+
+  let bodyBytes = Number(r.body_bytes ?? r.bodyBytes ?? 0) || 0;
+  if (bodyBytes <= 0 && html) {
+    bodyBytes = Buffer.byteLength(html, "utf8");
+  }
+
+  const headersSubset = filterHeadersSubset(
+    r.headers_subset ?? r.headersSubset,
+    req.proxy_url,
+  );
+  const contentType = String(
+    r.content_type ?? r.contentType ?? headersSubset["content-type"] ?? "",
+  ).trim();
+  if (contentType && !headersSubset["content-type"]) {
+    headersSubset["content-type"] = contentType.slice(0, MAX_HEADER_VALUE_CHARS);
+  }
+
+  const finalUrl = scrubProxyCredentials(
+    String(r.final_url ?? r.finalUrl ?? req.url).trim() || req.url,
+    req.proxy_url,
+  );
+  const errorMessage = scrubProxyCredentials(
+    String(r.error_message ?? r.errorMessage ?? ""),
+    req.proxy_url,
+  );
+
+  const payload = {
+    http_status: Number(r.http_status ?? r.httpStatus ?? 0) || 0,
+    final_url: finalUrl,
+    title,
+    content_type: contentType,
+    body_bytes: bodyBytes,
+    visible_text_sample: visibleText,
+    headers_subset: headersSubset,
+    timing_ms: Math.max(1, Math.round(timingMs)),
+    peak_memory_mb: peakMemoryMb,
+    memory_scope: memoryScope,
+    error_kind: String(r.error_kind ?? r.errorKind ?? ""),
+    error_message: errorMessage,
+  };
+
+  if (req.capture_screenshot && supportsScreenshots) {
+    let rawShot = r.screenshot_bytes ?? r.screenshotBytes ?? null;
+    const rawB64 = String(r.screenshot_webp_b64 ?? r.screenshotWebpB64 ?? "").trim();
+    if (!rawShot && rawB64) {
+      try {
+        const decoded = Buffer.from(rawB64, "base64");
+        if (decoded.length > 0) {
+          rawShot = decoded;
+        }
+      } catch {
+        rawShot = null;
+      }
+    }
+    const webpB64 = rawShot
+      ? await encodeScreenshotWebpB64(rawShot, sharpLoader ? { sharpLoader } : undefined)
+      : "";
+    if (webpB64) {
+      payload.screenshot_webp_b64 = webpB64;
+    }
+  }
+
+  return payload;
+}
+
+export function createAdapterServer({
+  adapterSlug,
+  scrapeFn,
+  supportsScreenshots = false,
+  cgroupPaths = DEFAULT_CGROUP_PATHS,
+  extraCgroupPaths = [],
+  sampleIntervalMs = DEFAULT_SAMPLE_INTERVAL_MS,
+  cgroupScope = DEFAULT_MEMORY_SCOPE,
+  sharpLoader,
+}) {
+  const mutex = new AsyncMutex();
+
+  const server = http.createServer(async (req, res) => {
+    const pathname = (req.url || "/").split("?")[0];
+
+    if (req.method === "GET" && pathname === "/healthz") {
+      writeJson(res, 200, { status: "ok", adapter: adapterSlug });
+      return;
+    }
+
+    if (req.method !== "POST" || pathname !== "/scrape") {
+      writeJson(res, 404, { error: "not found" });
+      return;
+    }
+
+    let rawBody;
+    try {
+      rawBody = await readBody(req, MAX_REQUEST_BODY_BYTES);
+    } catch (err) {
+      const code = err?.statusCode === 413 ? 413 : 400;
+      writeJson(res, code, { error: code === 413 ? "request body too large" : "failed to read request body" });
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawBody.toString("utf8"));
+    } catch {
+      writeJson(res, 400, { error: "invalid json request body" });
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      writeJson(res, 400, { error: "json object request body is required" });
+      return;
+    }
+
+    let targetUrl;
+    try {
+      targetUrl = validateTargetUrl(parsed.url);
+    } catch (err) {
+      writeJson(res, 400, { error: err.message });
+      return;
+    }
+
+    const parsedTimeout = Number.parseInt(String(parsed.timeout_ms ?? DEFAULT_TIMEOUT_MS), 10);
+    const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
+      ? parsedTimeout
+      : DEFAULT_TIMEOUT_MS;
+
+    const scrapeReq = {
+      url: targetUrl,
+      proxy_url: String(parsed.proxy_url || "").trim(),
+      timeout_ms: timeoutMs,
+      capture_screenshot: Boolean(parsed.capture_screenshot),
+    };
+
+    // Enforce strict concurrency = 1 active attempt per container.
+    const payload = await mutex.runExclusive(async () => {
+      const startNs = process.hrtime.bigint();
+      const sampler = new MemorySampler({
+        cgroupPaths,
+        extraCgroupPaths,
+        intervalMs: sampleIntervalMs,
+        cgroupScope,
+      });
+      sampler.start();
+
+      let rawResult = null;
+      let caughtErr = null;
+      try {
+        rawResult = await scrapeFn(scrapeReq);
+      } catch (err) {
+        caughtErr = err;
+      }
+
+      const { peakMemoryMb, memoryScope } = sampler.stop();
+      const timingMs = Math.max(1, Number((process.hrtime.bigint() - startNs) / 1_000_000n));
+
+      if (caughtErr !== null) {
+        const errKind = classifyErrorKind(caughtErr);
+        const errText = caughtErr instanceof Error
+          ? `${caughtErr.name}: ${caughtErr.message}`
+          : String(caughtErr);
+        return buildScrapeResponse({
+          req: scrapeReq,
+          rawResult: {
+            http_status: 0,
+            final_url: scrapeReq.url,
+            error_kind: errKind,
+            error_message: errText,
+          },
+          timingMs,
+          peakMemoryMb,
+          memoryScope,
+          supportsScreenshots,
+        });
+      }
+
+      return buildScrapeResponse({
+        req: scrapeReq,
+        rawResult,
+        timingMs,
+        peakMemoryMb,
+        memoryScope,
+        supportsScreenshots,
+        sharpLoader,
+      });
+    });
+
+    writeJson(res, 200, payload);
+  });
+
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 180_000;
+  return server;
+}
+
+export function serveAdapter({
+  adapterSlug,
+  scrapeFn,
+  supportsScreenshots = false,
+  cgroupScope = DEFAULT_MEMORY_SCOPE,
+  extraCgroupPaths = [],
+}) {
+  const { host, port } = parseBindAddr(process.env.ADAPTER_BIND_ADDR);
+  const server = createAdapterServer({
+    adapterSlug,
+    scrapeFn,
+    supportsScreenshots,
+    cgroupScope,
+    extraCgroupPaths,
+  });
+
+  const shutdown = (sig) => {
+    process.stderr.write(`[${adapterSlug}] received ${sig}; shutting down\n`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+
+  server.listen(port, host, () => {
+    process.stderr.write(`[${adapterSlug}] listening on ${host}:${port}\n`);
+  });
+
+  return server;
+}

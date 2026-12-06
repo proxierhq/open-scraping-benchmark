@@ -1,0 +1,505 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+import {
+  createAdapterServer,
+  encodeScreenshotWebpB64,
+  extractHtmlMetadata,
+  filterHeadersSubset,
+  parseProxyUrl,
+  parseWebpDimensions,
+  scrubProxyCredentials,
+} from "./node_runtime.mjs";
+import { createFirecrawlScrapeFn } from "../firecrawl/app.mjs";
+
+// Valid minimal 1280x720 lossless WebP image (86 bytes).
+const SAMPLE_1280X720_WEBP_B64 =
+  "UklGRk4AAABXRUJQVlA4TEEAAAAv/8SzAAdQkEIUpv8BBW3bMOUPvzuO6H+G//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//znP/+rAQA=";
+const SAMPLE_1280X720_WEBP_BUF = Buffer.from(SAMPLE_1280X720_WEBP_B64, "base64");
+
+// Valid minimal 1x1 WebP image (wrong dimensions; must be normalized or omitted).
+const SAMPLE_1X1_WEBP_BUF = Buffer.from(
+  "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA=",
+  "base64",
+);
+
+async function startTestServer(options) {
+  const server = createAdapterServer({
+    adapterSlug: "test-node",
+    sampleIntervalMs: 15,
+    ...options,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  return {
+    server,
+    baseUrl,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function postScrape(baseUrl, body) {
+  const resp = await fetch(`${baseUrl}/scrape`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: resp.status, body: await resp.json() };
+}
+
+test("healthz stays responsive and scrape enforces concurrency = 1", async () => {
+  let active = 0;
+  let maxActive = 0;
+  let resolveEntered;
+  const enteredFirst = new Promise((r) => {
+    resolveEntered = r;
+  });
+
+  const { baseUrl, close } = await startTestServer({
+    cgroupPaths: ["/nonexistent/cgroup"],
+    async scrapeFn(req) {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      resolveEntered();
+      await delay(120);
+      active -= 1;
+      return {
+        http_status: 200,
+        final_url: req.url,
+        html: "<html><head><title>Node OK</title></head><body><p>Hello</p></body></html>",
+      };
+    },
+  });
+
+  try {
+    const p1 = postScrape(baseUrl, { url: "https://example.com/1", timeout_ms: 5000 });
+    await enteredFirst;
+
+    const healthResp = await fetch(`${baseUrl}/healthz`);
+    assert.equal(healthResp.status, 200);
+    assert.deepEqual(await healthResp.json(), { status: "ok", adapter: "test-node" });
+
+    const p2 = postScrape(baseUrl, { url: "https://example.com/2", timeout_ms: 5000 });
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(maxActive, 1);
+    assert.equal(r1.body.title, "Node OK");
+    assert.equal(r2.body.title, "Node OK");
+  } finally {
+    await close();
+  }
+});
+
+test("periodic cgroup sampler sums stack_cgroup when all sidecars are readable and downgrades when any is missing", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proxier-node-cgroup-"));
+  const primaryFile = path.join(tmpDir, "memory.current");
+  const sidecarFile = path.join(tmpDir, "sidecar.current");
+  fs.writeFileSync(primaryFile, String(50 * 1024 * 1024));
+  fs.writeFileSync(sidecarFile, String(30 * 1024 * 1024));
+
+  // 1. All configured sidecar cgroups readable -> reports stack_cgroup with combined peak.
+  const fullStackSrv = await startTestServer({
+    cgroupPaths: [primaryFile],
+    extraCgroupPaths: [sidecarFile],
+    cgroupScope: "stack_cgroup",
+    sampleIntervalMs: 15,
+    async scrapeFn(req) {
+      await delay(30);
+      fs.writeFileSync(primaryFile, String(150 * 1024 * 1024));
+      fs.writeFileSync(sidecarFile, String(100 * 1024 * 1024));
+      await delay(80);
+      fs.writeFileSync(primaryFile, String(60 * 1024 * 1024));
+      fs.writeFileSync(sidecarFile, String(40 * 1024 * 1024));
+      await delay(30);
+      return { http_status: 200, final_url: req.url, html: "<p>Spiked</p>" };
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(fullStackSrv.baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "stack_cgroup");
+    assert.ok(body.peak_memory_mb >= 249 && body.peak_memory_mb <= 251, `got ${body.peak_memory_mb}`);
+  } finally {
+    await fullStackSrv.close();
+  }
+
+  // 2. Missing sidecar cgroup -> MUST downgrade cleanly to container_cgroup (never claim stack_cgroup).
+  fs.writeFileSync(primaryFile, String(45 * 1024 * 1024));
+  const missingSidecarSrv = await startTestServer({
+    cgroupPaths: [primaryFile],
+    extraCgroupPaths: [sidecarFile, path.join(tmpDir, "missing-sidecar.current")],
+    cgroupScope: "stack_cgroup",
+    sampleIntervalMs: 15,
+    async scrapeFn(req) {
+      await delay(25);
+      return { http_status: 200, final_url: req.url, html: "<p>Partial</p>" };
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(missingSidecarSrv.baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 45);
+  } finally {
+    await missingSidecarSrv.close();
+  }
+
+  // 3. No sidecar paths configured -> downgrades cleanly to container_cgroup.
+  const emptySidecarSrv = await startTestServer({
+    cgroupPaths: [primaryFile],
+    extraCgroupPaths: [],
+    cgroupScope: "stack_cgroup",
+    sampleIntervalMs: 15,
+    async scrapeFn(req) {
+      return { http_status: 200, final_url: req.url, html: "<p>Single</p>" };
+    },
+  });
+  try {
+    const { status, body } = await postScrape(emptySidecarSrv.baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 45);
+  } finally {
+    await emptySidecarSrv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("single-scope pinning never mixes process_fallback into cgroup peak", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proxier-node-pin-"));
+  const cgroupFile = path.join(tmpDir, "memory.current");
+  fs.writeFileSync(cgroupFile, String(1 * 1024 * 1024));
+
+  const { baseUrl, close } = await startTestServer({
+    cgroupPaths: [cgroupFile],
+    sampleIntervalMs: 10,
+    async scrapeFn(req) {
+      await delay(20);
+      fs.unlinkSync(cgroupFile);
+      await delay(50);
+      return { http_status: 200, final_url: req.url, html: "<p>Pinned</p>" };
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 1);
+  } finally {
+    await close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const fallbackSrv = await startTestServer({
+    cgroupPaths: ["/nonexistent/v2", "/nonexistent/v1"],
+    async scrapeFn(req) {
+      return { http_status: 200, final_url: req.url, html: "<p>Fallback</p>" };
+    },
+  });
+  try {
+    const { status, body } = await postScrape(fallbackSrv.baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "process_fallback");
+    assert.ok(body.peak_memory_mb > 0);
+  } finally {
+    await fallbackSrv.close();
+  }
+});
+
+test("HTML metadata extraction strips script/style and filters headers", () => {
+  const html = `
+    <!doctype html>
+    <html>
+      <head>
+        <title>  Node &amp; Benchmark   Title </title>
+        <style>body { display: none; }</style>
+        <script>console.log("ignore script text");</script>
+      </head>
+      <body>
+        <noscript>No JS text</noscript>
+        <h1>Main   Heading</h1>
+        <p>Visible &lt;text&gt; block.</p>
+        <svg><text>SVG Noise</text></svg>
+      </body>
+    </html>
+  `;
+  const { title, visibleTextSample } = extractHtmlMetadata(html);
+  assert.equal(title, "Node & Benchmark Title");
+  assert.ok(visibleTextSample.includes("Main Heading"));
+  assert.ok(visibleTextSample.includes("Visible <text> block."));
+  assert.ok(!visibleTextSample.includes("ignore script text"));
+  assert.ok(!visibleTextSample.includes("display: none"));
+  assert.ok(!visibleTextSample.includes("No JS text"));
+  assert.ok(!visibleTextSample.includes("SVG Noise"));
+
+  const capped = extractHtmlMetadata(`<p>${"x".repeat(6000)}</p>`).visibleTextSample;
+  assert.equal(capped.length, 4000);
+
+  const subset = filterHeadersSubset({
+    "Content-Type": "text/html; charset=utf-8",
+    Server: "nginx",
+    "CF-Mitigated": "challenge",
+    "Set-Cookie": "secret=123",
+    "X-Amzn-Waf-Action": "captcha",
+  });
+  assert.deepEqual(subset, {
+    "content-type": "text/html; charset=utf-8",
+    server: "nginx",
+    "cf-mitigated": "challenge",
+    "x-amzn-waf-action": "captcha",
+  });
+});
+
+test("proxy credentials are strictly redacted on scrape errors", async () => {
+  const proxyUrl = "http://user-session-555:myS3cretPass!@proxy.example.org:8080";
+  const { baseUrl, close } = await startTestServer({
+    cgroupPaths: ["/nonexistent"],
+    async scrapeFn(req) {
+      throw new Error(`proxy error on ${req.proxy_url} (user-session-555 / myS3cretPass!)`);
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(baseUrl, {
+      url: "https://example.com/",
+      proxy_url: proxyUrl,
+    });
+    assert.equal(status, 200);
+    assert.equal(body.http_status, 0);
+    assert.equal(body.error_kind, "proxy_error");
+    const serialized = JSON.stringify(body);
+    assert.ok(!serialized.includes("user-session-555"));
+    assert.ok(!serialized.includes("myS3cretPass!"));
+    assert.ok(body.error_message.includes("<redacted>"));
+  } finally {
+    await close();
+  }
+
+  assert.deepEqual(parseProxyUrl(proxyUrl), {
+    server: "http://proxy.example.org:8080",
+    username: "user-session-555",
+    password: "myS3cretPass!",
+  });
+  assert.ok(!scrubProxyCredentials("bad myS3cretPass!", proxyUrl).includes("myS3cretPass!"));
+});
+
+test("screenshot 1280x720 enforcement and corrupt input never poisons encoder", async () => {
+  assert.deepEqual(parseWebpDimensions(SAMPLE_1280X720_WEBP_BUF), { width: 1280, height: 720 });
+  assert.deepEqual(parseWebpDimensions(SAMPLE_1X1_WEBP_BUF), { width: 1, height: 1 });
+
+  // Fake sharp encoder that fails on corrupt input and resizes non-1280x720 images to 1280x720.
+  let resizeCalls = 0;
+  let sharpInvocations = 0;
+  const fakeSharp = (buf) => {
+    sharpInvocations += 1;
+    const isCorrupt = buf.toString("utf8") === "invalid-image-bytes";
+    const pipeline = {
+      async metadata() {
+        if (isCorrupt) throw new Error("corrupt image header");
+        return { width: 1600, height: 900 };
+      },
+      resize(w, h, opts) {
+        assert.equal(w, 1280);
+        assert.equal(h, 720);
+        assert.equal(opts.fit, "cover");
+        resizeCalls += 1;
+        return pipeline;
+      },
+      webp({ quality }) {
+        assert.equal(quality, 75);
+        return {
+          async toBuffer() {
+            return SAMPLE_1280X720_WEBP_BUF;
+          },
+        };
+      },
+    };
+    return pipeline;
+  };
+  const sharpLoader = async () => fakeSharp;
+
+  // Verify direct encoder call handles corrupt input, then succeeds on subsequent PNG buffer.
+  assert.equal(await encodeScreenshotWebpB64(Buffer.from("invalid-image-bytes"), { sharpLoader }), "");
+  const converted = await encodeScreenshotWebpB64(Buffer.from("fake-1600x900-png"), { sharpLoader });
+  assert.equal(converted, SAMPLE_1280X720_WEBP_B64);
+  assert.equal(resizeCalls, 1);
+
+  // Verify full HTTP server round-trip: corrupt image first, then valid resized image.
+  let callNum = 0;
+  const browserSrv = await startTestServer({
+    supportsScreenshots: true,
+    cgroupPaths: ["/nonexistent"],
+    sharpLoader,
+    async scrapeFn(req) {
+      callNum += 1;
+      const shot = callNum === 1
+        ? Buffer.from("invalid-image-bytes")
+        : Buffer.from("fake-1600x900-png");
+      return {
+        http_status: 200,
+        final_url: req.url,
+        html: "<p>Shot</p>",
+        screenshot_bytes: shot,
+      };
+    },
+  });
+
+  try {
+    const corrupt = await postScrape(browserSrv.baseUrl, {
+      url: "https://example.com/corrupt",
+      capture_screenshot: true,
+    });
+    assert.equal(corrupt.status, 200);
+    assert.equal(corrupt.body.http_status, 200);
+    assert.equal(corrupt.body.error_kind, "");
+    assert.equal("screenshot_webp_b64" in corrupt.body, false);
+
+    const off = await postScrape(browserSrv.baseUrl, {
+      url: "https://example.com/off",
+      capture_screenshot: false,
+    });
+    assert.equal("screenshot_webp_b64" in off.body, false);
+
+    const on = await postScrape(browserSrv.baseUrl, {
+      url: "https://example.com/ok",
+      capture_screenshot: true,
+    });
+    assert.equal(on.body.screenshot_webp_b64, SAMPLE_1280X720_WEBP_B64);
+    assert.ok(sharpInvocations >= 4);
+  } finally {
+    await browserSrv.close();
+  }
+
+  // HTTP-only adapter omits screenshot even if capture_screenshot=true.
+  const noShotSrv = await startTestServer({
+    supportsScreenshots: false,
+    cgroupPaths: ["/nonexistent"],
+    async scrapeFn(req) {
+      return {
+        http_status: 200,
+        final_url: req.url,
+        html: "<p>NoShot</p>",
+        screenshot_bytes: SAMPLE_1280X720_WEBP_BUF,
+      };
+    },
+  });
+  try {
+    const res = await postScrape(noShotSrv.baseUrl, {
+      url: "https://example.com/",
+      capture_screenshot: true,
+    });
+    assert.equal("screenshot_webp_b64" in res.body, false);
+  } finally {
+    await noShotSrv.close();
+  }
+});
+
+test("firecrawl adapter fails closed on unsupported per-request proxy_url and never fabricates HTTP 200", async () => {
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return {
+      status: 200,
+      ok: true,
+      async text() {
+        return JSON.stringify({
+          success: true,
+          data: {
+            html: "<html><head><title>Blocked</title></head><body>Access Denied</body></html>",
+            metadata: { sourceURL: "https://example.com/" },
+          },
+        });
+      },
+    };
+  };
+
+  const scrapeFailClosed = createFirecrawlScrapeFn({
+    apiUrl: "http://127.0.0.1:3002",
+    proxyEnforcedGatewayUrl: "",
+    fetchImpl: mockFetch,
+  });
+
+  // 1. Providing proxy_url without FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL MUST fail closed with zero fetch calls.
+  const proxyRes = await scrapeFailClosed({
+    url: "https://example.com/",
+    proxy_url: "http://user-session-1:secret@proxy.example.net:8000",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(fetchCalls, 0);
+  assert.equal(proxyRes.http_status, 0);
+  assert.equal(proxyRes.error_kind, "proxy_error");
+
+  // 2. Direct call (no proxy_url) calls Firecrawl and preserves missing statusCode as 0 (never fabricates 200).
+  const directRes = await scrapeFailClosed({
+    url: "https://example.com/",
+    proxy_url: "",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(fetchCalls, 1);
+  assert.equal(directRes.http_status, 0);
+  assert.equal(directRes.error_kind ?? "", "");
+
+  // 3. With explicit proxyEnforcedGatewayUrl, proxy requests route to the gateway URL (not apiUrl).
+  let calledUrl = "";
+  const scrapeViaGateway = createFirecrawlScrapeFn({
+    apiUrl: "http://127.0.0.1:3002",
+    proxyEnforcedGatewayUrl: "http://127.0.0.1:3999",
+    fetchImpl: async (url) => {
+      calledUrl = String(url);
+      return mockFetch();
+    },
+  });
+  await scrapeViaGateway({
+    url: "https://example.com/",
+    proxy_url: "http://user-session-2:secret@proxy.example.net:8000",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(calledUrl, "http://127.0.0.1:3999/v1/scrape");
+});
+
+test("stack_cgroup downgrades cleanly to container_cgroup with true adapter peak when sidecar disappears mid-attempt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proxier-stack-mid-"));
+  const primary = path.join(dir, "primary.current");
+  const sidecar = path.join(dir, "sidecar.current");
+  // Initial: adapter = 100 MiB, sidecar = 50 MiB -> 150 MiB stack_cgroup
+  fs.writeFileSync(primary, `${100 * 1024 * 1024}\n`, "utf8");
+  fs.writeFileSync(sidecar, `${50 * 1024 * 1024}\n`, "utf8");
+
+  const { baseUrl, close } = await startTestServer({
+    cgroupScope: "stack_cgroup",
+    cgroupPaths: [primary],
+    extraCgroupPaths: [sidecar],
+    sampleIntervalMs: 10,
+    async scrapeFn(req) {
+      await delay(25);
+      // Sidecar disappears and adapter climbs to 200 MiB mid-attempt.
+      fs.unlinkSync(sidecar);
+      fs.writeFileSync(primary, `${200 * 1024 * 1024}\n`, "utf8");
+      await delay(30);
+      return { http_status: 200, final_url: req.url, html: "<p>downgraded</p>" };
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 200);
+  } finally {
+    await close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

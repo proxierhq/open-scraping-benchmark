@@ -1,0 +1,446 @@
+name: proxier-adapters
+
+services:
+  # ---------------------------------------------------------------------------
+  # HTTP Adapters (2)
+  # ---------------------------------------------------------------------------
+  adapter-curl-cffi:
+    image: proxier-adapter-curl-cffi:latest
+    container_name: proxier-adapter-curl-cffi
+    build:
+      context: ./adapters
+      dockerfile: curl-cffi/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    cpus: "0.5"
+    mem_limit: 256m
+    pids_limit: 64
+    networks:
+      - proxier-adapters-net
+
+  adapter-scrapy:
+    image: proxier-adapter-scrapy:latest
+    container_name: proxier-adapter-scrapy
+    build:
+      context: ./adapters
+      dockerfile: scrapy/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    cpus: "0.5"
+    mem_limit: 256m
+    pids_limit: 64
+    networks:
+      - proxier-adapters-net
+
+  # ---------------------------------------------------------------------------
+  # Node.js Browser Adapters (3) + Self-Hosted Firecrawl Sidecars
+  # ---------------------------------------------------------------------------
+  adapter-playwright:
+    image: proxier-adapter-playwright:latest
+    container_name: proxier-adapter-playwright
+    build:
+      context: ./adapters
+      dockerfile: playwright/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-crawlee-js:
+    image: proxier-adapter-crawlee-js:latest
+    container_name: proxier-adapter-crawlee-js
+    build:
+      context: ./adapters
+      dockerfile: crawlee-js/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-firecrawl:
+    image: proxier-adapter-firecrawl:latest
+    container_name: proxier-adapter-firecrawl
+    build:
+      context: ./adapters
+      dockerfile: firecrawl/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+      FIRECRAWL_API_URL: "http://firecrawl-api:3002"
+      FIRECRAWL_CONFIGURED_PROXY_URL: "${FIRECRAWL_CONFIGURED_PROXY_URL:-}"
+      FIRECRAWL_PROXY_ROUTER_URL: "${FIRECRAWL_PROXY_ROUTER_URL:-}"
+      # Comma-separated cgroup memory.current paths under /host-cgroup for all
+      # Firecrawl sidecars. When unset or any path is unreadable, the runtime
+      # automatically downgrades memory_scope to container_cgroup.
+      SIDECAR_CGROUP_PATHS: "${FIRECRAWL_SIDECAR_CGROUP_PATHS:-}"
+    volumes:
+      - /sys/fs/cgroup:/host-cgroup:ro
+    depends_on:
+      - firecrawl-api
+    cpus: "0.5"
+    mem_limit: 256m
+    pids_limit: 64
+    networks:
+      - proxier-adapters-net
+
+  firecrawl-redis:
+    image: redis:7-alpine
+    container_name: proxier-firecrawl-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    cpus: "0.5"
+    mem_limit: 256m
+    pids_limit: 64
+    networks:
+      - proxier-adapters-net
+
+  firecrawl-rabbitmq:
+    image: rabbitmq:3-alpine
+    container_name: proxier-firecrawl-rabbitmq
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    cpus: "0.5"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
+  firecrawl-nuq-postgres:
+    image: proxier-firecrawl-nuq-postgres:v2.8.0
+    container_name: proxier-firecrawl-nuq-postgres
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/nuq-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${FIRECRAWL_POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${FIRECRAWL_POSTGRES_PASSWORD:-postgres}"
+      POSTGRES_DB: "${FIRECRAWL_POSTGRES_DB:-postgres}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    cpus: "0.5"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
+  firecrawl-playwright:
+    image: proxier-firecrawl-playwright:v2.8.0
+    container_name: proxier-firecrawl-playwright
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/playwright-service-ts
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-}"
+      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-}"
+      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-}"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  firecrawl-api:
+    image: proxier-firecrawl-api:v2.8.0
+    container_name: proxier-firecrawl-api
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/api
+    restart: unless-stopped
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      REDIS_URL: "redis://firecrawl-redis:6379"
+      REDIS_RATE_LIMIT_URL: "redis://firecrawl-redis:6379"
+      NUQ_RABBITMQ_URL: "amqp://firecrawl-rabbitmq:5672"
+      POSTGRES_HOST: "firecrawl-nuq-postgres"
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "${FIRECRAWL_POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${FIRECRAWL_POSTGRES_PASSWORD:-postgres}"
+      POSTGRES_DB: "${FIRECRAWL_POSTGRES_DB:-postgres}"
+      PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
+      USE_DB_AUTHENTICATION: "false"
+    depends_on:
+      firecrawl-redis:
+        condition: service_started
+      firecrawl-playwright:
+        condition: service_started
+      firecrawl-rabbitmq:
+        condition: service_healthy
+      firecrawl-nuq-postgres:
+        condition: service_healthy
+    cpus: "1.0"
+    mem_limit: 1024m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
+  # ---------------------------------------------------------------------------
+  # Python Browser Adapters (12)
+  # ---------------------------------------------------------------------------
+  adapter-patchright:
+    image: proxier-adapter-patchright:latest
+    container_name: proxier-adapter-patchright
+    build:
+      context: ./adapters
+      dockerfile: patchright/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-camoufox:
+    image: proxier-adapter-camoufox:latest
+    container_name: proxier-adapter-camoufox
+    build:
+      context: ./adapters
+      dockerfile: camoufox/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-scrapling:
+    image: proxier-adapter-scrapling:latest
+    container_name: proxier-adapter-scrapling
+    build:
+      context: ./adapters
+      dockerfile: scrapling/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-crawlee-python:
+    image: proxier-adapter-crawlee-python:latest
+    container_name: proxier-adapter-crawlee-python
+    build:
+      context: ./adapters
+      dockerfile: crawlee-python/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-botasaurus:
+    image: proxier-adapter-botasaurus:latest
+    container_name: proxier-adapter-botasaurus
+    build:
+      context: ./adapters
+      dockerfile: botasaurus/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-crawl4ai:
+    image: proxier-adapter-crawl4ai:latest
+    container_name: proxier-adapter-crawl4ai
+    build:
+      context: ./adapters
+      dockerfile: crawl4ai/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-shardbrowser:
+    image: proxier-adapter-shardbrowser:latest
+    container_name: proxier-adapter-shardbrowser
+    build:
+      context: ./adapters
+      dockerfile: shardbrowser/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-clearcote:
+    image: proxier-adapter-clearcote:latest
+    container_name: proxier-adapter-clearcote
+    build:
+      context: ./adapters
+      dockerfile: clearcote/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-invisible-playwright:
+    image: proxier-adapter-invisible-playwright:latest
+    container_name: proxier-adapter-invisible-playwright
+    build:
+      context: ./adapters
+      dockerfile: invisible-playwright/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-cloakbrowser:
+    image: proxier-adapter-cloakbrowser:latest
+    container_name: proxier-adapter-cloakbrowser
+    build:
+      context: ./adapters
+      dockerfile: cloakbrowser/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-seleniumbase:
+    image: proxier-adapter-seleniumbase:latest
+    container_name: proxier-adapter-seleniumbase
+    build:
+      context: ./adapters
+      dockerfile: seleniumbase/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-zendriver:
+    image: proxier-adapter-zendriver:latest
+    container_name: proxier-adapter-zendriver
+    build:
+      context: ./adapters
+      dockerfile: zendriver/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  # ---------------------------------------------------------------------------
+  # Native / CDP Browser Adapters (3)
+  # ---------------------------------------------------------------------------
+  adapter-chrome-cdp:
+    image: proxier-adapter-chrome-cdp:latest
+    container_name: proxier-adapter-chrome-cdp
+    build:
+      context: ./adapters
+      dockerfile: chrome-cdp/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    shm_size: 256m
+    cpus: "1.0"
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - proxier-adapters-net
+
+  adapter-lightpanda:
+    image: proxier-adapter-lightpanda:latest
+    container_name: proxier-adapter-lightpanda
+    build:
+      context: ./adapters
+      dockerfile: lightpanda/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
+  adapter-obscura:
+    image: proxier-adapter-obscura:latest
+    container_name: proxier-adapter-obscura
+    build:
+      context: ./adapters
+      dockerfile: obscura/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
+networks:
+  proxier-adapters-net:
+    name: proxier-adapters-net
+    driver: bridge
