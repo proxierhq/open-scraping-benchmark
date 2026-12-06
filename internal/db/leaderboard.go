@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,7 +39,7 @@ type DailyLeaderboard struct {
 	Rows           []DailyLeaderboardRow
 }
 
-// Store wraps pgxpool for benchmark queries.
+// Store wraps pgxpool for benchmark queries strictly inside the `bench` schema.
 type Store struct {
 	pool *pgxpool.Pool
 }
@@ -47,12 +49,16 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-// LatestDailyLeaderboard loads the latest completed daily run and its contender rollups.
+// LatestDailyLeaderboard loads the latest completed daily run and its contender rollups,
+// optionally filtered by target category and/or anti_bot tag.
 // If no completed daily run exists yet, it returns (nil, nil).
-func (s *Store) LatestDailyLeaderboard(ctx context.Context) (*DailyLeaderboard, error) {
+func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot string) (*DailyLeaderboard, error) {
 	if s == nil || s.pool == nil {
 		return nil, nil
 	}
+
+	category = strings.TrimSpace(category)
+	antiBot = strings.TrimSpace(antiBot)
 
 	var board DailyLeaderboard
 	err := s.pool.QueryRow(ctx, `
@@ -69,9 +75,87 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context) (*DailyLeaderboard, 
 		return nil, fmt.Errorf("query latest daily run: %w", err)
 	}
 
+	if category == "" && antiBot == "" {
+		rows, err := s.pool.Query(ctx, `
+			SELECT
+				r.contender_slug,
+				c.display_name,
+				c.kind,
+				c.language,
+				c.default_mode,
+				c.headed,
+				c.supports_screenshots,
+				c.memory_scope,
+				c.license,
+				c.repo_url,
+				c.version_pin,
+				c.notes,
+				r.total_attempts,
+				r.pass_count,
+				r.blocked_count,
+				r.error_count,
+				r.success_rate,
+				r.latency_p50_ms,
+				r.latency_p95_ms,
+				r.memory_p50_mb,
+				r.memory_p95_mb
+			FROM bench.run_contender_rollups r
+			JOIN bench.contenders c ON c.slug = r.contender_slug
+			WHERE r.run_id = $1::uuid
+			ORDER BY
+				r.success_rate DESC,
+				r.latency_p50_ms ASC,
+				r.memory_p50_mb ASC NULLS LAST,
+				r.contender_slug ASC
+		`, board.RunID)
+		if err != nil {
+			return nil, fmt.Errorf("query daily leaderboard rollups: %w", err)
+		}
+		defer rows.Close()
+
+		board.Rows = make([]DailyLeaderboardRow, 0)
+		for rows.Next() {
+			var row DailyLeaderboardRow
+			if err := rows.Scan(
+				&row.ContenderSlug,
+				&row.DisplayName,
+				&row.Kind,
+				&row.Language,
+				&row.DefaultMode,
+				&row.Headed,
+				&row.SupportsScreenshots,
+				&row.MemoryScope,
+				&row.License,
+				&row.RepoURL,
+				&row.VersionPin,
+				&row.Notes,
+				&row.TotalAttempts,
+				&row.PassCount,
+				&row.BlockedCount,
+				&row.ErrorCount,
+				&row.SuccessRate,
+				&row.LatencyP50MS,
+				&row.LatencyP95MS,
+				&row.MemoryP50MB,
+				&row.MemoryP95MB,
+			); err != nil {
+				return nil, fmt.Errorf("scan daily leaderboard row: %w", err)
+			}
+			board.Rows = append(board.Rows, row)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("iterate daily leaderboard rows: %w", err)
+		}
+		return &board, nil
+	}
+
+	// Filtered path: compute rollups dynamically from matching attempts (strictly omitting visible_text_sample).
 	rows, err := s.pool.Query(ctx, `
 		SELECT
-			r.contender_slug,
+			a.contender_slug,
+			a.verdict,
+			a.timing_ms,
+			a.peak_memory_mb,
 			c.display_name,
 			c.kind,
 			c.language,
@@ -82,63 +166,359 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context) (*DailyLeaderboard, 
 			c.license,
 			c.repo_url,
 			c.version_pin,
-			c.notes,
-			r.total_attempts,
-			r.pass_count,
-			r.blocked_count,
-			r.error_count,
-			r.success_rate,
-			r.latency_p50_ms,
-			r.latency_p95_ms,
-			r.memory_p50_mb,
-			r.memory_p95_mb
-		FROM bench.run_contender_rollups r
-		JOIN bench.contenders c ON c.slug = r.contender_slug
-		WHERE r.run_id = $1::uuid
-		ORDER BY
-			r.success_rate DESC,
-			r.latency_p50_ms ASC,
-			r.memory_p50_mb ASC NULLS LAST,
-			r.contender_slug ASC
-	`, board.RunID)
+			c.notes
+		FROM bench.attempts a
+		JOIN bench.targets t ON t.id = a.target_id
+		JOIN bench.contenders c ON c.slug = a.contender_slug
+		WHERE a.run_id = $1::uuid
+		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
+		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
+	`, board.RunID, category, antiBot)
 	if err != nil {
-		return nil, fmt.Errorf("query daily leaderboard rollups: %w", err)
+		return nil, fmt.Errorf("query filtered daily leaderboard attempts: %w", err)
 	}
 	defer rows.Close()
 
-	board.Rows = make([]DailyLeaderboardRow, 0)
+	samples := make([]metrics.AttemptSample, 0)
+	metaBySlug := make(map[string]DailyLeaderboardRow)
 	for rows.Next() {
-		var row DailyLeaderboardRow
+		var (
+			sample metrics.AttemptSample
+			meta   DailyLeaderboardRow
+		)
 		if err := rows.Scan(
-			&row.ContenderSlug,
-			&row.DisplayName,
-			&row.Kind,
-			&row.Language,
-			&row.DefaultMode,
-			&row.Headed,
-			&row.SupportsScreenshots,
-			&row.MemoryScope,
-			&row.License,
-			&row.RepoURL,
-			&row.VersionPin,
-			&row.Notes,
-			&row.TotalAttempts,
-			&row.PassCount,
-			&row.BlockedCount,
-			&row.ErrorCount,
-			&row.SuccessRate,
-			&row.LatencyP50MS,
-			&row.LatencyP95MS,
-			&row.MemoryP50MB,
-			&row.MemoryP95MB,
+			&sample.ContenderSlug,
+			&sample.Verdict,
+			&sample.TimingMS,
+			&sample.PeakMemoryMB,
+			&meta.DisplayName,
+			&meta.Kind,
+			&meta.Language,
+			&meta.DefaultMode,
+			&meta.Headed,
+			&meta.SupportsScreenshots,
+			&meta.MemoryScope,
+			&meta.License,
+			&meta.RepoURL,
+			&meta.VersionPin,
+			&meta.Notes,
 		); err != nil {
-			return nil, fmt.Errorf("scan daily leaderboard row: %w", err)
+			return nil, fmt.Errorf("scan filtered leaderboard attempt: %w", err)
 		}
-		board.Rows = append(board.Rows, row)
+		samples = append(samples, sample)
+		if _, exists := metaBySlug[sample.ContenderSlug]; !exists {
+			metaBySlug[sample.ContenderSlug] = meta
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate daily leaderboard rows: %w", err)
+		return nil, fmt.Errorf("iterate filtered leaderboard attempts: %w", err)
 	}
 
+	rollups := metrics.ComputeRollups(samples)
+	board.Rows = make([]DailyLeaderboardRow, 0, len(rollups))
+	for _, r := range rollups {
+		row := metaBySlug[r.ContenderSlug]
+		row.ContenderRollup = r
+		board.Rows = append(board.Rows, row)
+	}
 	return &board, nil
+}
+
+// DailyHistory returns completed daily benchmark rollups over the last `days` days,
+// optionally filtered by target category and/or anti_bot tag.
+func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot string) ([]DailyHistoryRun, error) {
+	if s == nil || s.pool == nil {
+		return []DailyHistoryRun{}, nil
+	}
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	category = strings.TrimSpace(category)
+	antiBot = strings.TrimSpace(antiBot)
+
+	cutoff := time.Now().UTC().AddDate(0, 0, -days)
+	runRows, err := s.pool.Query(ctx, `
+		SELECT id::text, COALESCE(completed_at, created_at)
+		FROM bench.runs
+		WHERE run_type = 'daily'
+		  AND status = 'completed'
+		  AND COALESCE(completed_at, created_at) >= $1
+		ORDER BY COALESCE(completed_at, created_at) ASC
+	`, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("query daily history runs: %w", err)
+	}
+	defer runRows.Close()
+
+	runs := make([]DailyHistoryRun, 0)
+	runIDs := make([]string, 0)
+	indexByRunID := make(map[string]int)
+	for runRows.Next() {
+		var (
+			runID       string
+			completedAt time.Time
+		)
+		if err := runRows.Scan(&runID, &completedAt); err != nil {
+			return nil, fmt.Errorf("scan daily history run: %w", err)
+		}
+		indexByRunID[runID] = len(runs)
+		runIDs = append(runIDs, runID)
+		runs = append(runs, DailyHistoryRun{
+			RunID:       runID,
+			Date:        completedAt.UTC().Format("2006-01-02"),
+			CompletedAt: completedAt.UTC(),
+			Contenders:  []metrics.ContenderRollup{},
+		})
+	}
+	if err := runRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate daily history runs: %w", err)
+	}
+	if len(runs) == 0 {
+		return runs, nil
+	}
+
+	if category == "" && antiBot == "" {
+		rollupRows, err := s.pool.Query(ctx, `
+			SELECT
+				run_id::text,
+				contender_slug,
+				total_attempts,
+				pass_count,
+				blocked_count,
+				error_count,
+				success_rate,
+				latency_p50_ms,
+				latency_p95_ms,
+				memory_p50_mb,
+				memory_p95_mb
+			FROM bench.run_contender_rollups
+			WHERE run_id = ANY($1::uuid[])
+		`, runIDs)
+		if err != nil {
+			return nil, fmt.Errorf("query daily history rollups: %w", err)
+		}
+		defer rollupRows.Close()
+
+		for rollupRows.Next() {
+			var (
+				runID string
+				r     metrics.ContenderRollup
+			)
+			if err := rollupRows.Scan(
+				&runID,
+				&r.ContenderSlug,
+				&r.TotalAttempts,
+				&r.PassCount,
+				&r.BlockedCount,
+				&r.ErrorCount,
+				&r.SuccessRate,
+				&r.LatencyP50MS,
+				&r.LatencyP95MS,
+				&r.MemoryP50MB,
+				&r.MemoryP95MB,
+			); err != nil {
+				return nil, fmt.Errorf("scan daily history rollup: %w", err)
+			}
+			if idx, ok := indexByRunID[runID]; ok {
+				runs[idx].Contenders = append(runs[idx].Contenders, r)
+			}
+		}
+		if err := rollupRows.Err(); err != nil {
+			return nil, fmt.Errorf("iterate daily history rollups: %w", err)
+		}
+		for i := range runs {
+			metrics.SortLeaderboard(runs[i].Contenders)
+		}
+		return runs, nil
+	}
+
+	attemptRows, err := s.pool.Query(ctx, `
+		SELECT
+			a.run_id::text,
+			a.contender_slug,
+			a.verdict,
+			a.timing_ms,
+			a.peak_memory_mb
+		FROM bench.attempts a
+		JOIN bench.targets t ON t.id = a.target_id
+		WHERE a.run_id = ANY($1::uuid[])
+		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
+		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
+	`, runIDs, category, antiBot)
+	if err != nil {
+		return nil, fmt.Errorf("query filtered daily history attempts: %w", err)
+	}
+	defer attemptRows.Close()
+
+	samplesByRun := make(map[string][]metrics.AttemptSample, len(runIDs))
+	for attemptRows.Next() {
+		var (
+			runID  string
+			sample metrics.AttemptSample
+		)
+		if err := attemptRows.Scan(
+			&runID,
+			&sample.ContenderSlug,
+			&sample.Verdict,
+			&sample.TimingMS,
+			&sample.PeakMemoryMB,
+		); err != nil {
+			return nil, fmt.Errorf("scan filtered daily history attempt: %w", err)
+		}
+		samplesByRun[runID] = append(samplesByRun[runID], sample)
+	}
+	if err := attemptRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate filtered daily history attempts: %w", err)
+	}
+
+	for i := range runs {
+		samples := samplesByRun[runs[i].RunID]
+		if len(samples) > 0 {
+			runs[i].Contenders = metrics.ComputeRollups(samples)
+		}
+	}
+	return runs, nil
+}
+
+// DomainMatrix returns the latest completed daily run attempts for a single target domain.
+// Strictly omits `visible_text_sample` and raw HTML.
+func (s *Store) DomainMatrix(ctx context.Context, domain string) (*DomainMatrixResult, error) {
+	if s == nil || s.pool == nil {
+		return nil, ErrNotFound
+	}
+	normDomain := normalizeDomainKey(domain)
+	if normDomain == "" {
+		return nil, ErrNotFound
+	}
+
+	var (
+		runID       string
+		completedAt *time.Time
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT id::text, completed_at
+		FROM bench.runs
+		WHERE run_type = 'daily' AND status = 'completed'
+		ORDER BY completed_at DESC NULLS LAST, created_at DESC
+		LIMIT 1
+	`).Scan(&runID, &completedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("query latest daily run for domain matrix: %w", err)
+	}
+
+	var target *Target
+	var t Target
+	err = s.pool.QueryRow(ctx, `
+		SELECT id, domain, url, category, anti_bot, enabled, created_at, updated_at
+		FROM bench.targets
+		WHERE LOWER(domain) = $1
+		LIMIT 1
+	`, normDomain).Scan(
+		&t.ID, &t.Domain, &t.URL, &t.Category, &t.AntiBot, &t.Enabled, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if err == nil {
+		target = &t
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("query target for domain %q: %w", normDomain, err)
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT
+			a.id,
+			a.run_id::text,
+			a.contender_slug,
+			c.display_name,
+			c.kind,
+			a.target_url,
+			a.verdict,
+			a.verdict_source,
+			COALESCE(a.verdict_reason, ''),
+			a.judge_model,
+			a.confidence,
+			a.http_status,
+			a.final_url,
+			a.title,
+			a.content_type,
+			a.body_bytes,
+			a.timing_ms,
+			a.peak_memory_mb,
+			a.memory_scope,
+			a.error_kind,
+			a.screenshot_id,
+			a.created_at
+		FROM bench.attempts a
+		JOIN bench.contenders c ON c.slug = a.contender_slug
+		JOIN bench.targets t ON t.id = a.target_id
+		WHERE a.run_id = $1::uuid
+		  AND LOWER(t.domain) = $2
+		ORDER BY a.contender_slug ASC, a.id ASC
+	`, runID, normDomain)
+	if err != nil {
+		return nil, fmt.Errorf("query domain matrix for %q: %w", normDomain, err)
+	}
+	defer rows.Close()
+
+	attempts := make([]PublicAttempt, 0)
+	for rows.Next() {
+		var item PublicAttempt
+		if err := rows.Scan(
+			&item.ID,
+			&item.RunID,
+			&item.ContenderSlug,
+			&item.ContenderName,
+			&item.ContenderKind,
+			&item.TargetURL,
+			&item.Verdict,
+			&item.VerdictSource,
+			&item.VerdictReason,
+			&item.JudgeModel,
+			&item.Confidence,
+			&item.HTTPStatus,
+			&item.FinalURL,
+			&item.Title,
+			&item.ContentType,
+			&item.BodyBytes,
+			&item.TimingMS,
+			&item.PeakMemoryMB,
+			&item.MemoryScope,
+			&item.ErrorKind,
+			&item.ScreenshotID,
+			&item.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan domain matrix attempt: %w", err)
+		}
+		item.ScreenshotURL = ScreenshotPath(item.ScreenshotID)
+		attempts = append(attempts, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate domain matrix attempts: %w", err)
+	}
+
+	if target == nil && len(attempts) == 0 {
+		return nil, ErrNotFound
+	}
+
+	slices.SortFunc(attempts, func(a, b PublicAttempt) int {
+		if a.ContenderSlug < b.ContenderSlug {
+			return -1
+		}
+		if a.ContenderSlug > b.ContenderSlug {
+			return 1
+		}
+		return 0
+	})
+
+	return &DomainMatrixResult{
+		Domain:      normDomain,
+		RunID:       runID,
+		CompletedAt: completedAt,
+		Target:      target,
+		Attempts:    attempts,
+	}, nil
 }

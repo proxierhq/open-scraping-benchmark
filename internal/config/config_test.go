@@ -150,6 +150,42 @@ func TestLiveModeProxyValidation(t *testing.T) {
 			t.Errorf("RunnerMode = %q, want live", cfg.RunnerMode)
 		}
 	})
+
+	t.Run("rejects session placeholder in password and scrubs credentials", func(t *testing.T) {
+		_, err := LoadFromLookup(lookupMap(map[string]string{
+			"RUNNER_MODE":        "live",
+			"PROXY_URL_TEMPLATE": "http://secretuser:pass-session-{session}@proxy.example.com:8000",
+		}))
+		if err == nil {
+			t.Fatal("expected error when -session-{session} is in password instead of username")
+		}
+		if strings.Contains(err.Error(), "secretuser") || strings.Contains(err.Error(), "pass-session-") {
+			t.Errorf("error leaked proxy credentials: %q", err.Error())
+		}
+	})
+
+	t.Run("rejects non-root path and omits path text in error", func(t *testing.T) {
+		_, err := LoadFromLookup(lookupMap(map[string]string{
+			"RUNNER_MODE":        "live",
+			"PROXY_URL_TEMPLATE": "http://user-session-{session}:secretpass@proxy.example.com:8000/internal-secret-path",
+		}))
+		if err == nil {
+			t.Fatal("expected error for non-root proxy path")
+		}
+		if strings.Contains(err.Error(), "secretpass") || strings.Contains(err.Error(), "internal-secret-path") {
+			t.Errorf("error leaked credentials or path: %q", err.Error())
+		}
+	})
+
+	t.Run("rejects multiple session placeholders", func(t *testing.T) {
+		_, err := LoadFromLookup(lookupMap(map[string]string{
+			"RUNNER_MODE":        "live",
+			"PROXY_URL_TEMPLATE": "http://user-session-{session}-{session}:pass@proxy.example.com:8000",
+		}))
+		if err == nil || !strings.Contains(err.Error(), "exactly one") {
+			t.Fatalf("expected exactly one placeholder error, got: %v", err)
+		}
+	})
 }
 
 func TestScrubProxyURL(t *testing.T) {

@@ -15,8 +15,11 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listSQLFiles(migrations.FS) error: %v", err)
 	}
-	if len(files) < 2 || files[0] != "0001_init_bench.sql" || files[1] != "0002_attempt_verdict_evidence.sql" {
-		t.Fatalf("embedded SQL files = %v, want 0001_init_bench.sql followed by 0002_attempt_verdict_evidence.sql", files)
+	if len(files) < 3 ||
+		files[0] != "0001_init_bench.sql" ||
+		files[1] != "0002_attempt_verdict_evidence.sql" ||
+		files[2] != "0003_queue_and_pending_deletions.sql" {
+		t.Fatalf("embedded SQL files = %v, want 0001, 0002, 0003 in order", files)
 	}
 
 	raw, err := fs.ReadFile(migrations.FS, "0001_init_bench.sql")
@@ -58,6 +61,24 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 	for _, tok := range required0002Tokens {
 		if !strings.Contains(sql0002, tok) {
 			t.Errorf("0002_attempt_verdict_evidence.sql missing expected token %q", tok)
+		}
+	}
+
+	raw0003, err := fs.ReadFile(migrations.FS, "0003_queue_and_pending_deletions.sql")
+	if err != nil {
+		t.Fatalf("read 0003_queue_and_pending_deletions.sql: %v", err)
+	}
+	sql0003 := string(raw0003)
+
+	required0003Tokens := []string{
+		"bench.jobs",
+		"idx_bench_jobs_claimable",
+		"bench.pending_screenshot_deletions",
+		"REFERENCES bench.runs (id) ON DELETE CASCADE",
+	}
+	for _, tok := range required0003Tokens {
+		if !strings.Contains(sql0003, tok) {
+			t.Errorf("0003_queue_and_pending_deletions.sql missing expected token %q", tok)
 		}
 	}
 
