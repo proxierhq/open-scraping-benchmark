@@ -149,3 +149,46 @@ func TestMockAdapterConcurrencyOne(t *testing.T) {
 		t.Fatalf("expected serialized concurrency=1 execution >= %v, got %v", 2*delay, elapsed)
 	}
 }
+
+func TestMockAdapterCapturesMidAttemptCgroupPeak(t *testing.T) {
+	cgroupFile := filepath.Join(t.TempDir(), "memory.current")
+	// Start at 128 MiB
+	if err := os.WriteFile(cgroupFile, []byte("134217728\n"), 0o600); err != nil {
+		t.Fatalf("write initial cgroup file: %v", err)
+	}
+
+	mock := NewMockServer(MockOptions{
+		MinDelay:          90 * time.Millisecond,
+		MaxDelay:          90 * time.Millisecond,
+		SampleInterval:    5 * time.Millisecond,
+		CgroupMemoryPaths: []string{cgroupFile},
+	})
+	ts := httptest.NewServer(mock.Handler())
+	defer ts.Close()
+
+	doneSpike := make(chan struct{})
+	go func() {
+		defer close(doneSpike)
+		time.Sleep(25 * time.Millisecond)
+		// Transient spike to 512 MiB mid-attempt
+		_ = os.WriteFile(cgroupFile, []byte("536870912\n"), 0o600)
+		time.Sleep(30 * time.Millisecond)
+		// Drop back to 128 MiB before attempt completes
+		_ = os.WriteFile(cgroupFile, []byte("134217728\n"), 0o600)
+	}()
+
+	resp, err := adapter.NewClient(ts.Client()).Scrape(context.Background(), ts.URL, adapter.ScrapeRequest{
+		URL:       "https://example.com/memory-spike",
+		TimeoutMS: 5000,
+	})
+	<-doneSpike
+	if err != nil {
+		t.Fatalf("Scrape() failed: %v", err)
+	}
+	if resp.MemoryScope != adapter.DefaultMemoryScope {
+		t.Errorf("MemoryScope = %q, want %q", resp.MemoryScope, adapter.DefaultMemoryScope)
+	}
+	if resp.PeakMemoryMB == nil || *resp.PeakMemoryMB != 512.0 {
+		t.Fatalf("PeakMemoryMB = %v, want 512.0 (mid-attempt transient peak)", resp.PeakMemoryMB)
+	}
+}

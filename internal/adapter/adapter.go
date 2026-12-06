@@ -51,15 +51,22 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient constructs an adapter HTTP client. If httpClient is nil, a default
-// client with sensible timeouts is used.
+// NewClient constructs an adapter HTTP client that always rejects HTTP redirects
+// so POST /scrape payloads (including proxy credentials) are never replayed to
+// another host. If httpClient is nil, a default client with a 60s timeout is used.
 func NewClient(httpClient *http.Client) *Client {
+	var cloned http.Client
 	if httpClient == nil {
-		httpClient = &http.Client{
+		cloned = http.Client{
 			Timeout: 60 * time.Second,
 		}
+	} else {
+		cloned = *httpClient
 	}
-	return &Client{httpClient: httpClient}
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errors.New("adapter redirects are not allowed")
+	}
+	return &Client{httpClient: &cloned}
 }
 
 // Health verifies an adapter's GET /healthz endpoint responds with 200 OK.
@@ -119,11 +126,7 @@ func (c *Client) Scrape(ctx context.Context, baseURL string, scrapeReq ScrapeReq
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 256 {
-			snippet = snippet[:256]
-		}
-		return nil, fmt.Errorf("adapter scrape returned HTTP %d: %s", resp.StatusCode, snippet)
+		return nil, fmt.Errorf("adapter scrape returned HTTP %d", resp.StatusCode)
 	}
 
 	var parsed ScrapeResponse

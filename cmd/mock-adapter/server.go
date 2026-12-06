@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	defaultMockMinDelay = 80 * time.Millisecond
-	defaultMockMaxDelay = 240 * time.Millisecond
+	defaultMockMinDelay   = 80 * time.Millisecond
+	defaultMockMaxDelay   = 240 * time.Millisecond
+	defaultSampleInterval = 15 * time.Millisecond
 
 	// Minimal valid 1x1 WebP image (44 bytes: RIFF + WEBP + VP8 keyframe).
 	sampleWebPB64 = "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA="
@@ -35,15 +36,17 @@ var defaultCgroupPaths = []string{
 type MockOptions struct {
 	MinDelay          time.Duration
 	MaxDelay          time.Duration
+	SampleInterval    time.Duration
 	CgroupMemoryPaths []string
 }
 
 // MockServer implements the adapter HTTP contract with concurrency = 1.
 type MockServer struct {
-	mu          sync.Mutex
-	minDelay    time.Duration
-	maxDelay    time.Duration
-	cgroupPaths []string
+	mu             sync.Mutex
+	minDelay       time.Duration
+	maxDelay       time.Duration
+	sampleInterval time.Duration
+	cgroupPaths    []string
 }
 
 // NewMockServer constructs a MockServer with sensible defaults.
@@ -61,15 +64,21 @@ func NewMockServer(opts MockOptions) *MockServer {
 		maxDelay = defaultMockMaxDelay
 	}
 
+	sampleInterval := opts.SampleInterval
+	if sampleInterval <= 0 {
+		sampleInterval = defaultSampleInterval
+	}
+
 	paths := opts.CgroupMemoryPaths
 	if len(paths) == 0 {
 		paths = defaultCgroupPaths
 	}
 
 	return &MockServer{
-		minDelay:    minDelay,
-		maxDelay:    maxDelay,
-		cgroupPaths: paths,
+		minDelay:       minDelay,
+		maxDelay:       maxDelay,
+		sampleInterval: sampleInterval,
+		cgroupPaths:    paths,
 	}
 }
 
@@ -110,7 +119,8 @@ func (s *MockServer) handleScrape(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	start := time.Now()
-	peakBytes, scope := s.sampleMemoryBytes()
+	sampler := s.newMemorySampler()
+	peakBytes := sampler.sample()
 
 	delay := s.deterministicDelay(parsedURL.String())
 	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
@@ -127,18 +137,28 @@ func (s *MockServer) handleScrape(w http.ResponseWriter, r *http.Request) {
 
 	timer := time.NewTimer(effectiveWait)
 	defer timer.Stop()
+	ticker := time.NewTicker(s.sampleInterval)
+	defer ticker.Stop()
 
-	select {
-	case <-r.Context().Done():
-		writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "request canceled"})
-		return
-	case <-timer.C:
+waitLoop:
+	for {
+		select {
+		case <-r.Context().Done():
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "request canceled"})
+			return
+		case <-ticker.C:
+			if cur := sampler.sample(); cur > peakBytes {
+				peakBytes = cur
+			}
+		case <-timer.C:
+			break waitLoop
+		}
 	}
 
-	if afterBytes, afterScope := s.sampleMemoryBytes(); afterBytes > peakBytes {
-		peakBytes = afterBytes
-		scope = afterScope
+	if cur := sampler.sample(); cur > peakBytes {
+		peakBytes = cur
 	}
+	scope := sampler.scope
 
 	timingMS := int(time.Since(start).Milliseconds())
 	if timingMS < 1 {
@@ -204,21 +224,32 @@ func deterministicBodyBytes(targetURL string) int64 {
 	return 16384 + int64(h.Sum64()%65536)
 }
 
-// sampleMemoryBytes reads Linux cgroup memory usage first, falling back safely
-// to Go runtime memory stats when cgroup files are unavailable.
-func (s *MockServer) sampleMemoryBytes() (uint64, string) {
+// memorySampler pins a single measurement scope for the lifetime of an attempt
+// so transient peaks are computed strictly within one consistent scope.
+type memorySampler struct {
+	scope      string
+	cgroupPath string
+}
+
+func (s *MockServer) newMemorySampler() memorySampler {
 	for _, p := range s.cgroupPaths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
+		if _, ok := readCgroupBytes(p); ok {
+			return memorySampler{
+				scope:      adapter.DefaultMemoryScope,
+				cgroupPath: p,
+			}
 		}
-		trimmed := strings.TrimSpace(string(data))
-		if trimmed == "" || trimmed == "max" {
-			continue
+	}
+	return memorySampler{scope: "process_fallback"}
+}
+
+func (m memorySampler) sample() uint64 {
+	if m.cgroupPath != "" {
+		if parsed, ok := readCgroupBytes(m.cgroupPath); ok {
+			return parsed
 		}
-		if parsed, err := strconv.ParseUint(trimmed, 10, 64); err == nil && parsed > 0 {
-			return parsed, adapter.DefaultMemoryScope
-		}
+		// Never mix process_fallback readings into a container_cgroup peak.
+		return 0
 	}
 
 	var ms runtime.MemStats
@@ -230,7 +261,23 @@ func (s *MockServer) sampleMemoryBytes() (uint64, string) {
 	if bytes == 0 {
 		bytes = 1024 * 1024
 	}
-	return bytes, "process_fallback"
+	return bytes
+}
+
+func readCgroupBytes(path string) (uint64, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "max" {
+		return 0, false
+	}
+	parsed, err := strconv.ParseUint(trimmed, 10, 64)
+	if err != nil || parsed == 0 {
+		return 0, false
+	}
+	return parsed, true
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

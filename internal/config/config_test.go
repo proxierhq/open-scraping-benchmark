@@ -183,6 +183,31 @@ func TestScrubProxyURL(t *testing.T) {
 			in:   "socks5://tokenonly@proxy.example.com:1080",
 			want: "socks5://***@proxy.example.com:1080",
 		},
+		{
+			name: "missing scheme fails closed",
+			in:   "alice:topsecret@proxy.example.com:8080",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "unescaped fragment delimiter in password fails closed",
+			in:   "http://alice:top#secret@proxy.example.com:8080",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "unescaped query delimiter in password fails closed",
+			in:   "http://alice:top?secret@proxy.example.com:8080",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "unescaped whitespace fails closed",
+			in:   "http://alice:top secret@proxy.example.com:8080",
+			want: "[redacted-invalid-proxy-url]",
+		},
+		{
+			name: "bare opaque credential string fails closed",
+			in:   "raw-secret-token",
+			want: "[redacted-invalid-proxy-url]",
+		},
 	}
 
 	for _, tc := range tests {

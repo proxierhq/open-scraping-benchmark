@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"io/fs"
 	"strings"
 	"testing"
@@ -58,5 +59,15 @@ func TestListSQLFilesSorting(t *testing.T) {
 	}
 	if len(files) != 2 || files[0] != "0001_first.sql" || files[1] != "0002_second.sql" {
 		t.Fatalf("files = %v, want [0001_first.sql 0002_second.sql]", files)
+	}
+}
+
+func TestNewPoolMalformedURLRedactsCredentials(t *testing.T) {
+	_, err := NewPool(context.Background(), "postgres://dbuser:supersecretpass@bad host:notaport/proxier")
+	if err == nil {
+		t.Fatal("expected parse error for malformed DATABASE_URL")
+	}
+	if strings.Contains(err.Error(), "supersecretpass") || strings.Contains(err.Error(), "dbuser") {
+		t.Fatalf("NewPool error leaked credentials: %q", err.Error())
 	}
 }

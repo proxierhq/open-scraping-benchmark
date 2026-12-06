@@ -240,7 +240,11 @@ func (c Config) Validate() error {
 
 // ScrubProxyURL masks credentials (username and password) in a proxy URL or
 // proxy URL template so secrets are never written to logs, errors, or responses.
+// If the proxy URL or authority cannot be parsed safely, it fails closed with a
+// fixed redaction placeholder so malformed inputs can never leak credentials.
 func ScrubProxyURL(raw string) string {
+	const redactedInvalid = "[redacted-invalid-proxy-url]"
+
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -252,6 +256,9 @@ func ScrubProxyURL(raw string) string {
 	u, err := url.Parse(normalized)
 	if err == nil && u.Scheme != "" && u.Host != "" {
 		if u.User == nil {
+			if strings.Contains(trimmed, "@") {
+				return redactedInvalid
+			}
 			return trimmed
 		}
 		_, hasPass := u.User.Password()
@@ -265,10 +272,14 @@ func ScrubProxyURL(raw string) string {
 		return u.Scheme + "://" + redactedAuth + "@" + rest
 	}
 
-	// Safe fallback for malformed URLs that still contain credentials before '@'.
-	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx != -1 {
+	// Controlled fallback only for well-formed scheme://userinfo@host inputs whose
+	// userinfo contained an unescaped '@' (e.g., password containing '@').
+	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx > 0 {
 		prefix := trimmed[:schemeIdx+3]
 		afterScheme := trimmed[schemeIdx+3:]
+		if strings.ContainsAny(afterScheme, " \t\r\n") {
+			return redactedInvalid
+		}
 		pathStart := strings.IndexAny(afterScheme, "/?#")
 		authority := afterScheme
 		suffix := ""
@@ -276,15 +287,22 @@ func ScrubProxyURL(raw string) string {
 			authority = afterScheme[:pathStart]
 			suffix = afterScheme[pathStart:]
 		}
+		// If '#' or '?' appeared before '@', unescaped delimiters in credentials
+		// split the authority — fail closed instead of echoing suffix.
+		if strings.Contains(suffix, "@") {
+			return redactedInvalid
+		}
 		if atIdx := strings.LastIndex(authority, "@"); atIdx != -1 {
 			userinfo := authority[:atIdx]
 			host := authority[atIdx+1:]
-			if strings.Contains(userinfo, ":") {
-				return prefix + "***:***@" + host + suffix
+			if host != "" && !strings.Contains(host, "@") {
+				if strings.Contains(userinfo, ":") {
+					return prefix + "***:***@" + host + suffix
+				}
+				return prefix + "***@" + host + suffix
 			}
-			return prefix + "***@" + host + suffix
 		}
 	}
 
-	return trimmed
+	return redactedInvalid
 }
