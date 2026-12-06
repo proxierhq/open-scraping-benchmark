@@ -503,15 +503,45 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantReason:   "empty_structured_text_ambiguous",
 		},
 		{
-			name: "low visible-text-to-body ratio on large HTML shell is marked ambiguous",
+			name: "valid small 200 application/json empty object passes on unknown live domain too",
+			input: Input{
+				TargetURL:           "https://api.unknown.example.com/v1/empty",
+				FinalURL:            "https://api.unknown.example.com/v1/empty",
+				HTTPStatus:          200,
+				ContentType:         "application/json",
+				BodyBytes:           2,
+				VisibleTextSample:   "{}",
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_structured_content",
+		},
+		{
+			name: "explicit verification title blocks even with 500+ runes of boilerplate text",
+			input: Input{
+				TargetURL:         "https://shop.example.com/",
+				FinalURL:          "https://shop.example.com/",
+				HTTPStatus:        200,
+				Title:             "Please verify you are a human",
+				ContentType:       "text/html",
+				BodyBytes:         24000,
+				VisibleTextSample: strings.Repeat("Footer privacy terms accessibility policy information for visitors. ", 10),
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_human_verification",
+		},
+		{
+			name: "low visible-text-to-body ratio on 100KB HTML shell with 400 runes is marked ambiguous",
 			input: Input{
 				TargetURL:         "https://shell.example.com/",
 				FinalURL:          "https://shell.example.com/",
 				HTTPStatus:        200,
 				Title:             "Shop",
 				ContentType:       "text/html",
-				BodyBytes:         80000,
-				VisibleTextSample: strings.Repeat("Navigation menu loading item. ", 8), // ~240 chars / 80000 bytes = 0.003 < 0.005
+				BodyBytes:         100000,
+				VisibleTextSample: strings.Repeat("a", 400), // 400 / 100000 = 0.004 < 0.005
 			},
 			wantOutcome:  Tier1Ambiguous,
 			wantFallback: VerdictPass,

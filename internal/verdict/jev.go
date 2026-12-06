@@ -72,8 +72,9 @@ type JevJudge struct {
 	httpClient *http.Client
 	now        func() time.Time
 
-	budgetMu    sync.Mutex
-	budgetByDay map[string]int
+	budgetMu     sync.Mutex
+	budgetByDay  map[string]int
+	prunedBefore string
 }
 
 // NewJevJudge validates JevConfig and returns a ready JevJudge.
@@ -178,18 +179,24 @@ func (j *JevJudge) reserveBudget() error {
 
 	nowUTC := j.now().UTC()
 	today := nowUTC.Format("2006-01-02")
+	if j.prunedBefore != "" && today < j.prunedBefore {
+		return ErrDailyBudgetExceeded
+	}
 	used := j.budgetByDay[today]
 	if used >= j.dailyCap {
 		return ErrDailyBudgetExceeded
 	}
 	j.budgetByDay[today] = used + 1
 
-	// Prune very old day keys (>14 days old) while retaining recent dates so a
-	// clock rollback across UTC midnight never replenishes an already-used budget.
+	// Prune very old day keys (>14 days old) while advancing prunedBefore so a
+	// backward clock jump into a pruned day can never replenish an exhausted budget.
 	if len(j.budgetByDay) > 14 {
 		cutoff := nowUTC.AddDate(0, 0, -14).Format("2006-01-02")
+		if cutoff > j.prunedBefore {
+			j.prunedBefore = cutoff
+		}
 		for day := range j.budgetByDay {
-			if day < cutoff {
+			if day < j.prunedBefore {
 				delete(j.budgetByDay, day)
 			}
 		}
@@ -429,8 +436,8 @@ func buildJevRequest(model string, input Input, sanitizedText string) jevRequest
 	return jevRequest{
 		Model: model,
 		State: jevState{
-			TargetURL:         sanitizeStateURL(input.TargetURL),
-			FinalURL:          sanitizeStateURL(input.FinalURL),
+			TargetURL:         sanitizeStateURL(input.TargetURL, false),
+			FinalURL:          sanitizeStateURL(input.FinalURL, false),
 			HTTPStatus:        input.HTTPStatus,
 			Title:             SanitizeVisibleText(input.Title, maxStateTitleRunes),
 			ContentType:       SanitizeVisibleText(input.ContentType, 120),
@@ -495,7 +502,7 @@ func filterSafeHeaders(in map[string]string) map[string]string {
 		}
 		var cleanVal string
 		if lk == "location" {
-			cleanVal = sanitizeStateURL(in[k])
+			cleanVal = sanitizeStateURL(in[k], true)
 		} else {
 			cleanVal = SanitizeVisibleText(in[k], maxHeaderValueRunes)
 		}
@@ -514,26 +521,28 @@ func filterSafeHeaders(in map[string]string) map[string]string {
 	return out
 }
 
-// sanitizeStateURL strips userinfo, query parameters, and fragments before
-// forwarding URLs off-box to Jev, and omits unparseable or non-HTTP(S) URLs.
-func sanitizeStateURL(raw string) string {
-	cleaned := SanitizeVisibleText(raw, maxStateURLRunes)
-	if cleaned == "" {
+// sanitizeStateURL parses the full untruncated input first, strips userinfo,
+// query parameters, and fragments, validates HTTP(S) scheme/host (requiring an
+// absolute URL unless allowRelative is true for Location headers), and only then
+// applies the length limit so long credentials can never be truncated into a host.
+func sanitizeStateURL(raw string, allowRelative bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return ""
 	}
-	u, err := url.Parse(cleaned)
+	if strings.IndexFunc(trimmed, func(r rune) bool { return r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) }) != -1 {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "" && scheme != "http" && scheme != "https" {
-		return ""
-	}
-	if scheme != "" && u.Host == "" {
-		return ""
-	}
-	// Omit relative paths only if they look like unparseable opaque strings with credentials.
-	if scheme == "" && u.Host == "" && !strings.HasPrefix(u.Path, "/") {
+	if scheme == "" {
+		if !allowRelative || u.Host != "" || !strings.HasPrefix(u.Path, "/") {
+			return ""
+		}
+	} else if (scheme != "http" && scheme != "https") || u.Host == "" {
 		return ""
 	}
 	u.User = nil

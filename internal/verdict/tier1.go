@@ -228,7 +228,7 @@ func ClassifyTier1(input Input) Tier1Result {
 				SanitizedVisibleText: sanitized,
 			}
 		}
-		if input.IsLiveUnknownDomain && uncappedRunes < 80 && input.BodyBytes > 0 && input.BodyBytes < 256 {
+		if !looksStructured && input.IsLiveUnknownDomain && uncappedRunes < 80 && input.BodyBytes > 0 && input.BodyBytes < 256 {
 			return Tier1Result{
 				Outcome:              Tier1Ambiguous,
 				FallbackVerdict:      VerdictPass,
@@ -265,7 +265,7 @@ func ClassifyTier1(input Input) Tier1Result {
 	// wrappers with minimal rendered text) escalates to Tier 2 as ambiguous.
 	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes {
 		ratio := float64(uncappedRunes) / float64(input.BodyBytes)
-		if ratio < minHTMLVisibleTextRatio && uncappedRunes < 400 {
+		if ratio < minHTMLVisibleTextRatio {
 			return Tier1Result{
 				Outcome:              Tier1Ambiguous,
 				FallbackVerdict:      VerdictPass,
@@ -445,23 +445,34 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	if isChallengeSized && strings.Contains(combined, "geetest") {
 		return "captcha_geetest", true
 	}
-	if isChallengeSized && containsAny(combined,
+	if containsAny(lowerTitle,
 		"verify you are human",
 		"please verify you are a human",
 		"confirm you are human",
 		"are you a robot",
 		"robot or human",
-	) {
+	) || (isChallengeSized && containsAny(lowerText,
+		"verify you are human",
+		"please verify you are a human",
+		"confirm you are human",
+		"are you a robot",
+		"robot or human",
+	)) {
 		return "bot_wall_human_verification", true
 	}
-	if isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue") {
+	if strings.Contains(lowerTitle, "enable javascript and cookies to continue") ||
+		(isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue")) {
 		return "bot_wall_js_cookie_challenge", true
 	}
-	if isChallengeSized && containsAny(combined,
+	if containsAny(lowerTitle,
 		"pardon our interruption",
 		"unusual traffic from your computer network",
 		"detected unusual traffic",
-	) {
+	) || (isChallengeSized && containsAny(lowerText,
+		"pardon our interruption",
+		"unusual traffic from your computer network",
+		"detected unusual traffic",
+	)) {
 		return "bot_wall_interstitial", true
 	}
 

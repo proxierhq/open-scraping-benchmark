@@ -462,20 +462,107 @@ func TestJevJudgeTransportErrorOmitsRawUpstreamText(t *testing.T) {
 }
 
 func TestSanitizeStateURLRedactionFixtures(t *testing.T) {
+	longUser := strings.Repeat("secretcred", 70) // 700 chars > 500-rune cap before '@'
 	tests := []struct {
-		in   string
-		want string
+		name          string
+		in            string
+		allowRelative bool
+		want          string
 	}{
-		{"https://user:pass@example.com/items?sig=secret#frag", "https://example.com/items"},
-		{"http://example.com/login?token=abc", "http://example.com/login"},
-		{"https://bad host\x00://invalid:port", ""},
-		{"javascript:alert(1)", ""},
-		{"not-a-valid-url-with-secret-token", ""},
-		{"/relative/path?code=secret#hash", "/relative/path"},
+		{"strips userinfo query fragment", "https://user:pass@example.com/items?sig=secret#frag", false, "https://example.com/items"},
+		{"strips query only", "http://example.com/login?token=abc", false, "http://example.com/login"},
+		{"long username over 500 runes never leaks as host", "https://" + longUser + ":pass@example.com/page?tok=1", false, "https://example.com/page"},
+		{"rejects scheme-less URL for target/final", "/relative/path?code=secret#hash", false, ""},
+		{"allows relative Location header with query stripped", "/relative/path?code=secret#hash", true, "/relative/path"},
+		{"rejects invalid URL with control char", "https://bad host\x00://invalid:port", false, ""},
+		{"rejects javascript scheme", "javascript:alert(1)", false, ""},
+		{"rejects opaque string", "not-a-valid-url-with-secret-token", true, ""},
 	}
 	for _, tc := range tests {
-		if got := sanitizeStateURL(tc.in); got != tc.want {
-			t.Errorf("sanitizeStateURL(%q) = %q, want %q", tc.in, got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeStateURL(tc.in, tc.allowRelative); got != tc.want {
+				t.Errorf("sanitizeStateURL(%q, %v) = %q, want %q", tc.in, tc.allowRelative, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilterSafeHeadersDeterministicAcrossCaseDuplicates(t *testing.T) {
+	raw := map[string]string{
+		"CF-Mitigated": "challenge",
+		"cf-mitigated": "",
+		"Server":       "cloudflare",
+		"server":       "nginx",
+		"Location":     "https://user:pass@example.com/auth?token=secret#frag",
+		"location":     "/login?code=secret",
+		"Cookie":       "sid=supersecret",
+	}
+	first := filterSafeHeaders(raw)
+	if first["server"] != "cloudflare, nginx" {
+		t.Fatalf("server = %q, want %q", first["server"], "cloudflare, nginx")
+	}
+	if first["cf-mitigated"] != "challenge" {
+		t.Fatalf("cf-mitigated = %q, want challenge", first["cf-mitigated"])
+	}
+	if _, leaked := first["cookie"]; leaked {
+		t.Fatalf("cookie header leaked into safe headers")
+	}
+	for range 50 {
+		got := filterSafeHeaders(raw)
+		if got["server"] != first["server"] || got["cf-mitigated"] != first["cf-mitigated"] || got["location"] != first["location"] {
+			t.Fatalf("non-deterministic filterSafeHeaders: got %+v, want %+v", got, first)
 		}
+	}
+}
+
+func TestJevJudgePruningNeverRestoresExhaustedPastDay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"verdict":{"choice":"pass","confidence":0.9}}}`))
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	currentTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:   "ts_key",
+		Model:    "jev-1.14",
+		BaseURL:  srv.URL,
+		DailyCap: 1,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return currentTime
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	input := Input{TargetURL: "https://example.com", HTTPStatus: 200}
+
+	// Exhaust Jan 1..14, then trigger pruning on Jan 16.
+	for day := 1; day <= 14; day++ {
+		clockMu.Lock()
+		currentTime = time.Date(2026, 1, day, 12, 0, 0, 0, time.UTC)
+		clockMu.Unlock()
+		if _, err := judge.Judge(context.Background(), input, "Short"); err != nil {
+			t.Fatalf("day %d call failed: %v", day, err)
+		}
+	}
+	clockMu.Lock()
+	currentTime = time.Date(2026, 1, 16, 12, 0, 0, 0, time.UTC)
+	clockMu.Unlock()
+	if _, err := judge.Judge(context.Background(), input, "Short"); err != nil {
+		t.Fatalf("day 16 call failed: %v", err)
+	}
+
+	// Clock rollback back to pruned Jan 1 must still be rejected.
+	clockMu.Lock()
+	currentTime = time.Date(2026, 1, 1, 13, 0, 0, 0, time.UTC)
+	clockMu.Unlock()
+	if _, err := judge.Judge(context.Background(), input, "Short"); !errors.Is(err, ErrDailyBudgetExceeded) {
+		t.Fatalf("rollback to pruned Jan 1 error = %v, want ErrDailyBudgetExceeded", err)
 	}
 }
