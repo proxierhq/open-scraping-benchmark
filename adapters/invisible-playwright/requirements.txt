@@ -1,0 +1,2 @@
+invisible-playwright==0.3.5
+Pillow>=11.0,<13.0
