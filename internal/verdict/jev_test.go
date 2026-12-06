@@ -51,6 +51,10 @@ func TestNewJevJudgeValidation(t *testing.T) {
 			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: -time.Second},
 		},
 		{
+			name: "rejects timeout exceeding 3s max",
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: 4 * time.Second},
+		},
+		{
 			name: "rejects negative daily cap",
 			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", DailyCap: -1},
 		},
@@ -63,6 +67,16 @@ func TestNewJevJudgeValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("accepts shorter timeout under 3s max", func(t *testing.T) {
+		j, err := NewJevJudge(JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: 500 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("expected shorter timeout to be accepted, got: %v", err)
+		}
+		if j.timeout != 500*time.Millisecond {
+			t.Fatalf("timeout = %s, want 500ms", j.timeout)
+		}
+	})
 }
 
 func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
@@ -87,12 +101,14 @@ func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 			"model": "jev-1.14",
 			"answers": {
 				"verdict": {
+					"type": "choice",
 					"choice": "blocked",
 					"confidence": 0.94,
 					"probabilities": {"pass": 0.04, "blocked": 0.94, "error": 0.02}
 				},
 				"is_blocked_or_challenge": {
-					"noul": true
+					"type": "noul",
+					"noul": 0.98
 				}
 			}
 		}`))
@@ -111,8 +127,8 @@ func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 	}
 
 	decision, err := judge.Judge(context.Background(), Input{
-		TargetURL:         "https://user:pass@example.com/page",
-		FinalURL:          "https://example.com/page",
+		TargetURL:         "https://user:pass@example.com/page?token=signed_secret#frag_secret",
+		FinalURL:          "https://example.com/final?session=leakme#hash",
 		HTTPStatus:        200,
 		Title:             "Hold on",
 		ContentType:       "text/html",
@@ -120,6 +136,7 @@ func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 		VisibleTextSample: "Short page text",
 		HeadersSubset: map[string]string{
 			"server":        "cloudflare",
+			"Location":      "https://login.example.com/auth?code=secretcode#tok",
 			"Cookie":        "session=supersecret",
 			"Authorization": "Bearer leakme",
 			"Set-Cookie":    "sid=secret",
@@ -135,8 +152,14 @@ func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 	if capturedBody.Model != testModel {
 		t.Errorf("request model = %q, want %q", capturedBody.Model, testModel)
 	}
-	if strings.Contains(capturedBody.State.TargetURL, "user:pass") {
-		t.Errorf("request state target_url leaked userinfo: %q", capturedBody.State.TargetURL)
+	if capturedBody.State.TargetURL != "https://example.com/page" {
+		t.Errorf("request state target_url = %q, want %q (userinfo/query/fragment stripped)", capturedBody.State.TargetURL, "https://example.com/page")
+	}
+	if capturedBody.State.FinalURL != "https://example.com/final" {
+		t.Errorf("request state final_url = %q, want %q", capturedBody.State.FinalURL, "https://example.com/final")
+	}
+	if capturedBody.State.HeadersSubset["location"] != "https://login.example.com/auth" {
+		t.Errorf("location header = %q, want %q", capturedBody.State.HeadersSubset["location"], "https://login.example.com/auth")
 	}
 	if _, leaked := capturedBody.State.HeadersSubset["cookie"]; leaked {
 		t.Errorf("sensitive cookie header was forwarded to judge")
@@ -150,10 +173,10 @@ func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 	if capturedBody.State.HeadersSubset["server"] != "cloudflare" {
 		t.Errorf("safe server header = %q, want cloudflare", capturedBody.State.HeadersSubset["server"])
 	}
-	if q, ok := capturedBody.Questions["verdict"]; !ok || q.Type != "choice" || len(q.Choices) != 3 {
+	if q, ok := capturedBody.Questions["verdict"]; !ok || q.Type != "choice" || q.Instructions == "" || len(q.Criteria) != 3 {
 		t.Errorf("verdict question malformed: %+v", q)
 	}
-	if q, ok := capturedBody.Questions["is_blocked_or_challenge"]; !ok || q.Type != "noul" {
+	if q, ok := capturedBody.Questions["is_blocked_or_challenge"]; !ok || q.Type != "noul" || q.Instructions == "" {
 		t.Errorf("is_blocked_or_challenge question malformed: %+v", q)
 	}
 
@@ -334,6 +357,18 @@ func TestJevJudgeDailyBudgetCapAndUTCDayRollover(t *testing.T) {
 	if used != 1 || capVal != 2 || day != "2026-12-07" {
 		t.Fatalf("DailyUsage() = (%d, %d, %q), want (1, 2, \"2026-12-07\")", used, capVal, day)
 	}
+
+	// Backward clock step across UTC midnight must NOT replenish already-exhausted 2026-12-06 budget.
+	clockMu.Lock()
+	currentTime = time.Date(2026, 12, 6, 23, 59, 30, 0, time.UTC)
+	clockMu.Unlock()
+
+	if _, err := judge.Judge(context.Background(), input, "Short"); !errors.Is(err, ErrDailyBudgetExceeded) {
+		t.Fatalf("call after backward clock step error = %v, want ErrDailyBudgetExceeded", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("upstream hits after backward clock step = %d, want 3", hits.Load())
+	}
 }
 
 func TestJevJudgeConcurrentBudgetSafety(t *testing.T) {
@@ -395,5 +430,52 @@ func TestJevJudgeRejectsOversizedResponse(t *testing.T) {
 	_, err = judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Short")
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected oversized response error, got %v", err)
+	}
+}
+
+type stubRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f stubRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestJevJudgeTransportErrorOmitsRawUpstreamText(t *testing.T) {
+	judge, err := NewJevJudge(JevConfig{
+		APIKey:  "ts_secret_key",
+		Model:   "jev-1.14",
+		BaseURL: "https://api.typesafe.ai/v1/systemone",
+		HTTPClient: &http.Client{
+			Transport: stubRoundTripper(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("malformed HTTP response \"upstream_sensitive_banner_leak\"")
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewJevJudge error: %v", err)
+	}
+
+	_, err = judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Short")
+	if err == nil {
+		t.Fatal("expected transport error, got nil")
+	}
+	if err.Error() != "jev request failed" {
+		t.Fatalf("transport error = %q, want fixed %q", err.Error(), "jev request failed")
+	}
+}
+
+func TestSanitizeStateURLRedactionFixtures(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"https://user:pass@example.com/items?sig=secret#frag", "https://example.com/items"},
+		{"http://example.com/login?token=abc", "http://example.com/login"},
+		{"https://bad host\x00://invalid:port", ""},
+		{"javascript:alert(1)", ""},
+		{"not-a-valid-url-with-secret-token", ""},
+		{"/relative/path?code=secret#hash", "/relative/path"},
+	}
+	for _, tc := range tests {
+		if got := sanitizeStateURL(tc.in); got != tc.want {
+			t.Errorf("sanitizeStateURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

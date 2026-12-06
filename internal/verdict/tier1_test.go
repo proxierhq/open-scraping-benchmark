@@ -428,6 +428,95 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantFallback: VerdictPass,
 			wantReason:   "ok_content_threshold",
 		},
+		{
+			name: "503 maintenance carrying x-iinfo is origin error not Imperva WAF block",
+			input: Input{
+				TargetURL:         "https://shop.example.com/",
+				FinalURL:          "https://shop.example.com/",
+				HTTPStatus:        503,
+				Title:             "Scheduled Maintenance",
+				ContentType:       "text/html",
+				BodyBytes:         1400,
+				VisibleTextSample: "Our site is down for scheduled maintenance. Please check back in 15 minutes.",
+				HeadersSubset:     map[string]string{"x-iinfo": "10-123456-0 0NNN RT(1700000000 0) q(0 0 0 0)"},
+			},
+			wantOutcome:  Tier1Error,
+			wantFallback: VerdictError,
+			wantReason:   "http_503_service_unavailable",
+		},
+		{
+			name: "202 JSON response with ordinary x-amzn-requestid is not AWS WAF block",
+			input: Input{
+				TargetURL:         "https://api.example.com/jobs",
+				FinalURL:          "https://api.example.com/jobs",
+				HTTPStatus:        202,
+				ContentType:       "application/json",
+				BodyBytes:         28,
+				VisibleTextSample: `{"status":"accepted","id":1}`,
+				HeadersSubset:     map[string]string{"x-amzn-requestid": "12345678-1234-1234-1234-1234567890ab"},
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_structured_content",
+		},
+		{
+			name: "rich HTTP 200 article titled hCaptcha integration guide passes without false block",
+			input: Input{
+				TargetURL:         "https://docs.example.com/guides/hcaptcha",
+				FinalURL:          "https://docs.example.com/guides/hcaptcha",
+				HTTPStatus:        200,
+				Title:             "hCaptcha integration guide",
+				ContentType:       "text/html",
+				BodyBytes:         32000,
+				VisibleTextSample: strings.Repeat("This engineering tutorial explains how hCaptcha works alongside frontend form validation and server verification endpoints. ", 6),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "valid small 200 application/json empty object passes cleanly",
+			input: Input{
+				TargetURL:         "https://api.example.com/v1/empty",
+				FinalURL:          "https://api.example.com/v1/empty",
+				HTTPStatus:        200,
+				ContentType:       "application/json",
+				BodyBytes:         2,
+				VisibleTextSample: "{}",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_structured_content",
+		},
+		{
+			name: "200 application/json with zero visible text does not pass outright",
+			input: Input{
+				TargetURL:         "https://api.example.com/v1/blank",
+				FinalURL:          "https://api.example.com/v1/blank",
+				HTTPStatus:        200,
+				ContentType:       "application/json",
+				BodyBytes:         32,
+				VisibleTextSample: "",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "empty_structured_text_ambiguous",
+		},
+		{
+			name: "low visible-text-to-body ratio on large HTML shell is marked ambiguous",
+			input: Input{
+				TargetURL:         "https://shell.example.com/",
+				FinalURL:          "https://shell.example.com/",
+				HTTPStatus:        200,
+				Title:             "Shop",
+				ContentType:       "text/html",
+				BodyBytes:         80000,
+				VisibleTextSample: strings.Repeat("Navigation menu loading item. ", 8), // ~240 chars / 80000 bytes = 0.003 < 0.005
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "low_text_ratio_ambiguous",
+		},
 	}
 
 	for _, tc := range tests {
@@ -443,5 +532,43 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 				t.Errorf("Reason = %q, want %q", got.Reason, tc.wantReason)
 			}
 		})
+	}
+}
+
+func TestNormalizeHeadersDeterministicAcrossCaseDuplicates(t *testing.T) {
+	input := Input{
+		TargetURL:         "https://protected.example.com/",
+		FinalURL:          "https://protected.example.com/",
+		HTTPStatus:        200,
+		Title:             "Page",
+		ContentType:       "text/html",
+		BodyBytes:         20000,
+		VisibleTextSample: strings.Repeat("Regular visible article paragraph content. ", 15),
+		HeadersSubset: map[string]string{
+			"CF-Mitigated": "challenge",
+			"cf-mitigated": "",
+			"Server":       "cloudflare",
+			"server":       "nginx",
+		},
+	}
+
+	// Run repeatedly to confirm Go map randomization never changes the normalized header or verdict.
+	first := ClassifyTier1(input)
+	firstNorm := normalizeHeaders(input.HeadersSubset)
+	if first.Outcome != Tier1Blocked || first.Reason != "waf_cloudflare_challenge" {
+		t.Fatalf("unexpected verdict with case-variant cf-mitigated: %+v", first)
+	}
+	if firstNorm["server"] != "cloudflare, nginx" {
+		t.Fatalf("normalized duplicate server = %q, want %q", firstNorm["server"], "cloudflare, nginx")
+	}
+	for range 50 {
+		got := ClassifyTier1(input)
+		if got.Outcome != first.Outcome || got.Reason != first.Reason {
+			t.Fatalf("non-deterministic verdict across runs: got %+v, want %+v", got, first)
+		}
+		norm := normalizeHeaders(input.HeadersSubset)
+		if norm["server"] != firstNorm["server"] || norm["cf-mitigated"] != firstNorm["cf-mitigated"] {
+			t.Fatalf("non-deterministic header normalization: got %+v, want %+v", norm, firstNorm)
+		}
 	}
 }

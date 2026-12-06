@@ -1,6 +1,7 @@
 package verdict
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -47,5 +48,8 @@ func TestSanitizeVisibleTextDropsInvalidUTF8AndHandlesZeroMax(t *testing.T) {
 	}
 	if empty := SanitizeVisibleText("hello", -5); empty != "" {
 		t.Fatalf("SanitizeVisibleText(maxRunes=-5) = %q, want empty", empty)
+	}
+	if full := SanitizeVisibleText("hello   world", math.MaxInt); full != "hello world" {
+		t.Fatalf("SanitizeVisibleText(math.MaxInt) = %q, want %q", full, "hello world")
 	}
 }

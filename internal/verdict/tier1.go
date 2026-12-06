@@ -2,6 +2,8 @@ package verdict
 
 import (
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -10,16 +12,19 @@ const (
 	minHTMLPassRunes            = 200
 	minHTMLPassBodyBytes        = 512
 	minHTMLNoTitleBodyBytes     = 2048
+	minHTMLTextRatioBodyBytes   = 8192
+	minHTMLVisibleTextRatio     = 0.005 // 0.5% visible text vs raw HTML bytes on large shells
+	maxGenericCaptchaPassRunes  = 500   // rich HTTP 200 articles mentioning CAPTCHA are not interstitials
 	minLiveUnknownPassRunes     = 350
 	minLiveUnknownPassBodyBytes = 4096
-	minStructuredPassRunes      = 20
-	minStructuredPassBodyBytes  = 32
 )
 
 // ClassifyTier1 evaluates a scrape attempt using pure deterministic rules without
 // making any external network calls.
 func ClassifyTier1(input Input) Tier1Result {
 	sanitized := SanitizeVisibleText(input.VisibleTextSample, DefaultVisibleTextMaxRunes)
+	uncappedText := SanitizeVisibleText(input.VisibleTextSample, math.MaxInt)
+	uncappedRunes := utf8.RuneCountInString(uncappedText)
 	textRunes := utf8.RuneCountInString(sanitized)
 
 	lowerTitle := strings.ToLower(SanitizeVisibleText(input.Title, 300))
@@ -59,7 +64,7 @@ func ClassifyTier1(input Input) Tier1Result {
 	// 3. Hard WAF / CAPTCHA / bot-wall signatures.
 	// Checked before generic status buckets so 403/503/429/200/202 WAF challenges
 	// receive specific vendor/challenge reasons rather than generic HTTP errors.
-	if reason, matched := matchHardWAFOrCaptcha(input, headers, lowerTitle, lowerText, lowerFinalURL, textRunes); matched {
+	if reason, matched := matchHardWAFOrCaptcha(input, headers, lowerTitle, lowerText, lowerFinalURL, lowerContentType, uncappedRunes); matched {
 		// Avoid misclassifying a normal 404/410 page unless an explicit WAF mitigation header fired.
 		if (input.HTTPStatus != 404 && input.HTTPStatus != 410) || hasExplicitWAFHeader(headers) {
 			return Tier1Result{
@@ -200,9 +205,22 @@ func ClassifyTier1(input Input) Tier1Result {
 		}
 	}
 
-	// JSON / XML structured content passes without requiring an HTML <title>.
+	// JSON / XML structured content passes without requiring an HTML <title>,
+	// but requires actual non-empty visible content (never pass 0-text payloads).
 	if isStructuredContentType(lowerContentType) {
-		if textRunes < minStructuredPassRunes && input.BodyBytes < minStructuredPassBodyBytes {
+		if uncappedRunes == 0 {
+			return Tier1Result{
+				Outcome:              Tier1Ambiguous,
+				FallbackVerdict:      VerdictBlocked,
+				Reason:               "empty_structured_text_ambiguous",
+				SanitizedVisibleText: sanitized,
+			}
+		}
+		trimmedStruct := strings.TrimSpace(sanitized)
+		looksStructured := strings.HasPrefix(trimmedStruct, "{") ||
+			strings.HasPrefix(trimmedStruct, "[") ||
+			strings.HasPrefix(trimmedStruct, "<")
+		if !looksStructured && uncappedRunes < 20 {
 			return Tier1Result{
 				Outcome:              Tier1Ambiguous,
 				FallbackVerdict:      VerdictBlocked,
@@ -210,7 +228,7 @@ func ClassifyTier1(input Input) Tier1Result {
 				SanitizedVisibleText: sanitized,
 			}
 		}
-		if input.IsLiveUnknownDomain && textRunes < 80 && input.BodyBytes > 0 && input.BodyBytes < 256 {
+		if input.IsLiveUnknownDomain && uncappedRunes < 80 && input.BodyBytes > 0 && input.BodyBytes < 256 {
 			return Tier1Result{
 				Outcome:              Tier1Ambiguous,
 				FallbackVerdict:      VerdictPass,
@@ -230,9 +248,9 @@ func ClassifyTier1(input Input) Tier1Result {
 	hasTitle := lowerTitle != ""
 	isHTML := isHTMLContentType(lowerContentType)
 
-	if textRunes < minHTMLPassRunes {
+	if uncappedRunes < minHTMLPassRunes {
 		fallback := VerdictPass
-		if textRunes < 50 || (isHTML && !hasTitle && input.BodyBytes > 0 && input.BodyBytes < 1024) {
+		if uncappedRunes < 50 || (isHTML && !hasTitle && input.BodyBytes > 0 && input.BodyBytes < 1024) {
 			fallback = VerdictBlocked
 		}
 		return Tier1Result{
@@ -243,9 +261,23 @@ func ClassifyTier1(input Input) Tier1Result {
 		}
 	}
 
+	// Low visible-text-to-body density on large HTML shells (e.g. heavy JS challenge
+	// wrappers with minimal rendered text) escalates to Tier 2 as ambiguous.
+	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes {
+		ratio := float64(uncappedRunes) / float64(input.BodyBytes)
+		if ratio < minHTMLVisibleTextRatio && uncappedRunes < 400 {
+			return Tier1Result{
+				Outcome:              Tier1Ambiguous,
+				FallbackVerdict:      VerdictPass,
+				Reason:               "low_text_ratio_ambiguous",
+				SanitizedVisibleText: sanitized,
+			}
+		}
+	}
+
 	if isHTML && !hasTitle && input.BodyBytes > 0 && input.BodyBytes < minHTMLNoTitleBodyBytes {
 		fallback := VerdictPass
-		if textRunes < 250 {
+		if uncappedRunes < 250 {
 			fallback = VerdictBlocked
 		}
 		return Tier1Result{
@@ -266,7 +298,7 @@ func ClassifyTier1(input Input) Tier1Result {
 	}
 
 	if input.IsLiveUnknownDomain {
-		if textRunes < minLiveUnknownPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minLiveUnknownPassBodyBytes) || (isHTML && !hasTitle) {
+		if uncappedRunes < minLiveUnknownPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minLiveUnknownPassBodyBytes) || (isHTML && !hasTitle) {
 			return Tier1Result{
 				Outcome:              Tier1Ambiguous,
 				FallbackVerdict:      VerdictPass,
@@ -284,13 +316,14 @@ func ClassifyTier1(input Input) Tier1Result {
 	}
 }
 
-func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, lowerText, lowerFinalURL string, textRunes int) (string, bool) {
+func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, lowerText, lowerFinalURL, lowerContentType string, uncappedRunes int) (string, bool) {
 	combined := lowerTitle + "\n" + lowerText
 	server := headers["server"]
 	location := headers["location"]
+	isChallengeSized := input.HTTPStatus != 200 || uncappedRunes < maxGenericCaptchaPassRunes
 
 	// 1. Cloudflare Turnstile (specific marker takes precedence over generic Cloudflare challenge).
-	if containsAny(combined, "cf-turnstile", "challenges.cloudflare.com/turnstile") ||
+	if (containsAny(combined, "cf-turnstile", "challenges.cloudflare.com/turnstile") && isChallengeSized) ||
 		strings.Contains(lowerFinalURL, "challenges.cloudflare.com/turnstile") {
 		return "captcha_turnstile", true
 	}
@@ -331,12 +364,12 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		if input.HTTPStatus == 401 || input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 ||
 			containsAny(ddVal, "block", "captcha", "interstitial") ||
 			containsAny(combined, "datadome", "captcha", "access denied", "blocked", "verify you are human") ||
-			textRunes < minHTMLPassRunes {
+			uncappedRunes < minHTMLPassRunes {
 			return "waf_datadome_interstitial", true
 		}
 	}
 	if strings.Contains(combined, "datadome") &&
-		(input.HTTPStatus != 200 || containsAny(combined, "captcha", "blocked", "verify", "access denied", "interstitial", "human") || textRunes < 250) {
+		(input.HTTPStatus != 200 || containsAny(combined, "captcha", "blocked", "verify", "access denied", "interstitial", "human") || uncappedRunes < 250) {
 		return "waf_datadome_interstitial", true
 	}
 
@@ -352,23 +385,27 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		containsAny(combined, "px-captcha", "_pxcaptcha") ||
 		containsAny(lowerFinalURL, "px-captcha", "_pxcaptcha") ||
 		(containsAny(combined, "press & hold", "press and hold") &&
-			(input.HTTPStatus != 200 || containsAny(combined, "human", "bot", "confirm", "verify", "perimeterx", "blocked") || textRunes < 300)) ||
+			(input.HTTPStatus != 200 || containsAny(combined, "human", "bot", "confirm", "verify", "perimeterx", "blocked") || uncappedRunes < 300)) ||
 		(strings.Contains(combined, "perimeterx") && containsAny(combined, "blocked", "captcha", "human", "access", "verify")) {
 		return "waf_perimeterx_challenge", true
 	}
 
 	// 7. Imperva / Incapsula.
+	// Note: x-iinfo is attached to ordinary Imperva-fronted origin responses (including
+	// routine 503 maintenance pages), so require challenge-specific evidence rather than
+	// treating 503 + x-iinfo alone as a WAF block.
 	if containsAny(combined, "_incapsula_resource", "incapsula incident id", "powered by incapsula", "request unsuccessful. incapsula") ||
 		strings.Contains(lowerFinalURL, "_incapsula_resource") ||
 		(strings.Contains(combined, "imperva") && containsAny(combined, "incident id", "blocked", "access denied", "captcha")) ||
-		(headers["x-iinfo"] != "" && (input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 || containsAny(combined, "incapsula", "request unsuccessful"))) {
+		(headers["x-iinfo"] != "" && (containsAny(combined, "incapsula", "request unsuccessful", "incident id") ||
+			((input.HTTPStatus == 403 || input.HTTPStatus == 429) && isChallengeSized))) {
 		return "waf_imperva_block", true
 	}
 
 	// 8. Kasada.
 	if hasHeaderPrefix(headers, "x-kpsdk") &&
 		(input.HTTPStatus == 401 || input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 ||
-			textRunes < minHTMLPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minHTMLNoTitleBodyBytes) ||
+			uncappedRunes < minHTMLPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minHTMLNoTitleBodyBytes) ||
 			containsAny(combined, "challenge", "verify", "blocked")) {
 		return "waf_kasada_challenge", true
 	}
@@ -379,27 +416,36 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	}
 
 	// 9. AWS WAF.
+	// Require explicit AWS WAF challenge markers (ordinary API Gateway/Lambda 202 JSON
+	// responses carry x-amzn-requestid without being WAF challenges).
 	if headers["x-amzn-waf-action"] != "" ||
 		containsAny(combined, "aws-waf-captcha", "awswafcaptcha", "captcha.awswaf.com", "token.awswaf.com", "awswaf") ||
 		containsAny(lowerFinalURL, "awswaf", "captcha.awswaf.com", "token.awswaf.com") ||
-		(input.HTTPStatus == 202 && (headers["x-amzn-errortype"] != "" || strings.Contains(headers["x-amzn-requestid"], "-")) && textRunes < 120 && input.BodyBytes < minHTMLNoTitleBodyBytes) {
+		(input.HTTPStatus == 202 && isHTMLContentType(lowerContentType) && headers["x-amzn-errortype"] != "" && uncappedRunes < 120 && input.BodyBytes < minHTMLNoTitleBodyBytes) {
 		return "waf_aws_challenge", true
 	}
 
 	// 10. Generic CAPTCHA and explicit bot-wall interstitials.
-	if containsAny(combined, "hcaptcha", "h-captcha") || strings.Contains(lowerFinalURL, "hcaptcha") {
+	// Require interstitial/challenge sizing (or non-200 status / actual challenge vendor host)
+	// so rich HTTP 200 articles discussing CAPTCHA technologies (e.g. /guides/hcaptcha)
+	// are not falsely blocked.
+	if containsAny(lowerFinalURL, "hcaptcha.com/") ||
+		(isChallengeSized && (containsAny(combined, "h-captcha", "hcaptcha.com") ||
+			(strings.Contains(combined, "hcaptcha") && (input.HTTPStatus != 200 || containsAny(combined, "verify", "challenge", "human", "captcha", "robot", "continue"))))) {
 		return "captcha_hcaptcha", true
 	}
-	if containsAny(combined, "g-recaptcha", "recaptcha/api") || strings.Contains(lowerFinalURL, "recaptcha") {
+	if containsAny(lowerFinalURL, "google.com/recaptcha", "recaptcha.net/") ||
+		(isChallengeSized && containsAny(combined, "g-recaptcha", "recaptcha/api")) {
 		return "captcha_recaptcha", true
 	}
-	if containsAny(combined, "arkoselabs", "funcaptcha") || containsAny(lowerFinalURL, "arkoselabs", "funcaptcha") {
+	if containsAny(lowerFinalURL, "arkoselabs.com/", "funcaptcha.com/") ||
+		(isChallengeSized && containsAny(combined, "arkoselabs", "funcaptcha")) {
 		return "captcha_arkose", true
 	}
-	if strings.Contains(combined, "geetest") {
+	if isChallengeSized && strings.Contains(combined, "geetest") {
 		return "captcha_geetest", true
 	}
-	if containsAny(combined,
+	if isChallengeSized && containsAny(combined,
 		"verify you are human",
 		"please verify you are a human",
 		"confirm you are human",
@@ -408,10 +454,10 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	) {
 		return "bot_wall_human_verification", true
 	}
-	if strings.Contains(lowerText, "enable javascript and cookies to continue") {
+	if isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue") {
 		return "bot_wall_js_cookie_challenge", true
 	}
-	if containsAny(combined,
+	if isChallengeSized && containsAny(combined,
 		"pardon our interruption",
 		"unusual traffic from your computer network",
 		"detected unusual traffic",
@@ -554,13 +600,30 @@ func normalizeHeaders(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	grouped := make(map[string][]string, len(in))
+	for _, k := range keys {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if lk == "" {
 			continue
 		}
-		out[lk] = strings.ToLower(strings.TrimSpace(v))
+		v := strings.ToLower(strings.TrimSpace(in[k]))
+		if v == "" {
+			continue
+		}
+		if !slices.Contains(grouped[lk], v) {
+			grouped[lk] = append(grouped[lk], v)
+		}
+	}
+	out := make(map[string]string, len(grouped))
+	for lk, vals := range grouped {
+		slices.Sort(vals)
+		out[lk] = strings.Join(vals, ", ")
 	}
 	return out
 }

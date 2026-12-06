@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 const (
 	DefaultJevBaseURL   = "https://api.typesafe.ai/v1/systemone"
 	DefaultJevTimeout   = 3 * time.Second
+	MaxJevTimeout       = 3 * time.Second
 	DefaultJevDailyCap  = 5000
 	maxJevResponseBytes = 1 << 20 // 1 MiB response cap
 	maxStateURLRunes    = 500
@@ -70,9 +72,8 @@ type JevJudge struct {
 	httpClient *http.Client
 	now        func() time.Time
 
-	budgetMu   sync.Mutex
-	budgetDay  string
-	budgetUsed int
+	budgetMu    sync.Mutex
+	budgetByDay map[string]int
 }
 
 // NewJevJudge validates JevConfig and returns a ready JevJudge.
@@ -119,6 +120,9 @@ func NewJevJudge(cfg JevConfig) (*JevJudge, error) {
 	if timeout < 0 {
 		return nil, errors.New("jev timeout must be positive")
 	}
+	if timeout > MaxJevTimeout {
+		return nil, fmt.Errorf("jev timeout %s exceeds maximum %s", timeout, MaxJevTimeout)
+	}
 
 	dailyCap := cfg.DailyCap
 	if dailyCap == 0 {
@@ -143,13 +147,14 @@ func NewJevJudge(cfg JevConfig) (*JevJudge, error) {
 	}
 
 	return &JevJudge{
-		apiKey:     apiKey,
-		model:      model,
-		baseURL:    baseURL,
-		timeout:    timeout,
-		dailyCap:   dailyCap,
-		httpClient: &cloned,
-		now:        nowFn,
+		apiKey:      apiKey,
+		model:       model,
+		baseURL:     baseURL,
+		timeout:     timeout,
+		dailyCap:    dailyCap,
+		httpClient:  &cloned,
+		now:         nowFn,
+		budgetByDay: make(map[string]int),
 	}, nil
 }
 
@@ -164,25 +169,31 @@ func (j *JevJudge) DailyUsage() (used int, cap int, utcDay string) {
 	defer j.budgetMu.Unlock()
 
 	today := j.now().UTC().Format("2006-01-02")
-	if j.budgetDay != today {
-		return 0, j.dailyCap, today
-	}
-	return j.budgetUsed, j.dailyCap, j.budgetDay
+	return j.budgetByDay[today], j.dailyCap, today
 }
 
 func (j *JevJudge) reserveBudget() error {
 	j.budgetMu.Lock()
 	defer j.budgetMu.Unlock()
 
-	today := j.now().UTC().Format("2006-01-02")
-	if j.budgetDay != today {
-		j.budgetDay = today
-		j.budgetUsed = 0
-	}
-	if j.budgetUsed >= j.dailyCap {
+	nowUTC := j.now().UTC()
+	today := nowUTC.Format("2006-01-02")
+	used := j.budgetByDay[today]
+	if used >= j.dailyCap {
 		return ErrDailyBudgetExceeded
 	}
-	j.budgetUsed++
+	j.budgetByDay[today] = used + 1
+
+	// Prune very old day keys (>14 days old) while retaining recent dates so a
+	// clock rollback across UTC midnight never replenishes an already-used budget.
+	if len(j.budgetByDay) > 14 {
+		cutoff := nowUTC.AddDate(0, 0, -14).Format("2006-01-02")
+		for day := range j.budgetByDay {
+			if day < cutoff {
+				delete(j.budgetByDay, day)
+			}
+		}
+	}
 	return nil
 }
 
@@ -292,11 +303,7 @@ func (j *JevJudge) sanitizeTransportError(err error) error {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return fmt.Errorf("jev request timed out: %w", context.DeadlineExceeded)
 	}
-	msg := err.Error()
-	if j.apiKey != "" {
-		msg = strings.ReplaceAll(msg, j.apiKey, "[redacted]")
-	}
-	return fmt.Errorf("jev request failed: %s", msg)
+	return errors.New("jev request failed")
 }
 
 func isValidProbability(v float64) bool {
@@ -332,14 +339,9 @@ type jevState struct {
 }
 
 type jevQuestion struct {
-	Type     string      `json:"type"`
-	Question string      `json:"question"`
-	Choices  []jevChoice `json:"choices,omitempty"`
-}
-
-type jevChoice struct {
-	Value       string `json:"value"`
-	Description string `json:"description"`
+	Type         string            `json:"type"`
+	Instructions string            `json:"instructions"`
+	Criteria     map[string]string `json:"criteria,omitempty"`
 }
 
 type jevResponse struct {
@@ -363,10 +365,12 @@ type jevNoulAnswer struct {
 	Confidence *float64  `json:"confidence"`
 }
 
-// noulValue decodes TypeSafe AI's tri-state noul answer from JSON bool, string, or null.
+// noulValue decodes TypeSafe AI's noul answer from JSON probability number
+// (0.0..1.0, e.g. 0.98), bool, string ("true"/"false"/"yes"/"no"), or null.
 type noulValue struct {
 	Valid bool
 	Value bool
+	Score *float64
 }
 
 func (n *noulValue) UnmarshalJSON(data []byte) error {
@@ -374,12 +378,25 @@ func (n *noulValue) UnmarshalJSON(data []byte) error {
 	if trimmed == "" || trimmed == "null" {
 		n.Valid = false
 		n.Value = false
+		n.Score = nil
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(data, &f); err == nil {
+		if !isValidProbability(f) {
+			return fmt.Errorf("noul score out of [0,1] range")
+		}
+		score := f
+		n.Valid = true
+		n.Score = &score
+		n.Value = f >= 0.5
 		return nil
 	}
 	var b bool
 	if err := json.Unmarshal(data, &b); err == nil {
 		n.Valid = true
 		n.Value = b
+		n.Score = nil
 		return nil
 	}
 	var s string
@@ -388,12 +405,15 @@ func (n *noulValue) UnmarshalJSON(data []byte) error {
 		case "true", "yes":
 			n.Valid = true
 			n.Value = true
+			n.Score = nil
 		case "false", "no":
 			n.Valid = true
 			n.Value = false
+			n.Score = nil
 		default:
 			n.Valid = false
 			n.Value = false
+			n.Score = nil
 		}
 		return nil
 	}
@@ -420,26 +440,17 @@ func buildJevRequest(model string, input Input, sanitizedText string) jevRequest
 		},
 		Questions: map[string]jevQuestion{
 			"verdict": {
-				Type:     "choice",
-				Question: "Classify the scrape attempt outcome from the page metadata and visible text sample.",
-				Choices: []jevChoice{
-					{
-						Value:       string(VerdictPass),
-						Description: "Target page returned genuine expected content without an anti-bot block, CAPTCHA, or interstitial challenge.",
-					},
-					{
-						Value:       string(VerdictBlocked),
-						Description: "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot interstitial, access denial, or rate-limit wall.",
-					},
-					{
-						Value:       string(VerdictError),
-						Description: "Attempt failed due to transport failure, broken origin, 404/410 missing resource, or non-anti-bot server error.",
-					},
+				Type:         "choice",
+				Instructions: "Classify the scrape attempt outcome from the page metadata and visible text sample.",
+				Criteria: map[string]string{
+					string(VerdictPass):    "Target page returned genuine expected content without an anti-bot block, CAPTCHA, or interstitial challenge.",
+					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot interstitial, access denial, or rate-limit wall.",
+					string(VerdictError):   "Attempt failed due to transport failure, broken origin, 404/410 missing resource, or non-anti-bot server error.",
 				},
 			},
 			"is_blocked_or_challenge": {
-				Type:     "noul",
-				Question: "Is this response an anti-bot block, WAF denial, CAPTCHA, or interstitial challenge page?",
+				Type:         "noul",
+				Instructions: "The response is an anti-bot block, WAF denial, CAPTCHA, or interstitial challenge page.",
 			},
 		},
 	}
@@ -470,28 +481,41 @@ func filterSafeHeaders(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]string)
-	for k, v := range in {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	grouped := make(map[string][]string)
+	for _, k := range keys {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if !safeJudgeHeaderAllowlist[lk] {
 			continue
 		}
 		var cleanVal string
 		if lk == "location" {
-			cleanVal = sanitizeStateURL(v)
+			cleanVal = sanitizeStateURL(in[k])
 		} else {
-			cleanVal = SanitizeVisibleText(v, maxHeaderValueRunes)
+			cleanVal = SanitizeVisibleText(in[k], maxHeaderValueRunes)
 		}
-		if cleanVal != "" {
-			out[lk] = cleanVal
+		if cleanVal != "" && !slices.Contains(grouped[lk], cleanVal) {
+			grouped[lk] = append(grouped[lk], cleanVal)
 		}
 	}
-	if len(out) == 0 {
+	if len(grouped) == 0 {
 		return nil
+	}
+	out := make(map[string]string, len(grouped))
+	for lk, vals := range grouped {
+		slices.Sort(vals)
+		out[lk] = SanitizeVisibleText(strings.Join(vals, ", "), maxHeaderValueRunes)
 	}
 	return out
 }
 
+// sanitizeStateURL strips userinfo, query parameters, and fragments before
+// forwarding URLs off-box to Jev, and omits unparseable or non-HTTP(S) URLs.
 func sanitizeStateURL(raw string) string {
 	cleaned := SanitizeVisibleText(raw, maxStateURLRunes)
 	if cleaned == "" {
@@ -499,10 +523,23 @@ func sanitizeStateURL(raw string) string {
 	}
 	u, err := url.Parse(cleaned)
 	if err != nil {
-		return cleaned
+		return ""
 	}
-	if u.User != nil {
-		u.User = nil
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "" && scheme != "http" && scheme != "https" {
+		return ""
 	}
+	if scheme != "" && u.Host == "" {
+		return ""
+	}
+	// Omit relative paths only if they look like unparseable opaque strings with credentials.
+	if scheme == "" && u.Host == "" && !strings.HasPrefix(u.Path, "/") {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
 	return SanitizeVisibleText(u.String(), maxStateURLRunes)
 }

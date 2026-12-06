@@ -20,10 +20,10 @@ func SanitizeVisibleText(raw string, maxRunes int) string {
 	}
 
 	var b strings.Builder
-	// Pre-allocate conservatively without over-allocating on huge inputs.
+	// Pre-allocate conservatively without overflowing when maxRunes is huge (e.g. math.MaxInt).
 	initCap := len(raw)
-	if maxBytesGuess := maxRunes * 4; initCap > maxBytesGuess {
-		initCap = maxBytesGuess
+	if maxRunes <= initCap/4 {
+		initCap = maxRunes * 4
 	}
 	b.Grow(initCap)
 
