@@ -29,16 +29,27 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
     driver = Driver(**driver_kwargs)
     try:
-        # Record real top-level Document HTTP status/headers via CDP response hook.
-        if hasattr(driver, "after_response_received"):
+        # Obtain the real root frame ID via CDP Page.getFrameTree before attaching listeners.
+        if hasattr(driver, "run_cdp_command"):
+            try:
+                from botasaurus_driver import cdp as b_cdp  # type: ignore
+
+                tree = driver.run_cdp_command(b_cdp.page.get_frame_tree())
+                frame = getattr(tree, "frame", None)
+                fid = getattr(frame, "id_", None) or getattr(frame, "id", None)
+                if fid:
+                    captured["main_frame_id"] = str(fid)
+            except Exception:
+                pass
+
+        # Record real top-level Document HTTP status/headers strictly for the known root frame.
+        if captured["main_frame_id"] and hasattr(driver, "after_response_received"):
             def _on_response(_request_id: Any, response: Any, event: Any) -> None:
                 res_type = str(getattr(event, "type_", "") or "").lower()
                 if not res_type.endswith("document"):
                     return
                 frame_id = str(getattr(event, "frame_id", "") or "")
-                if not captured["main_frame_id"] and frame_id:
-                    captured["main_frame_id"] = frame_id
-                if captured["main_frame_id"] and frame_id and frame_id != captured["main_frame_id"]:
+                if not frame_id or frame_id != captured["main_frame_id"]:
                     return
                 status = int(getattr(response, "status", 0) or 0)
                 if status > 0:

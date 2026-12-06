@@ -52,7 +52,7 @@ def _parse_host_port(raw_origin: str) -> tuple[str, int | None] | None:
 
 
 def _should_provide_proxy_auth(auth_challenge: dict[str, Any] | None, proxy_server: str) -> bool:
-    """Return True strictly when a Proxy auth challenge matches the configured proxy host and port."""
+    """Return True strictly when a Proxy auth challenge matches the configured proxy host and exact port."""
     if not auth_challenge or not proxy_server:
         return False
     if str(auth_challenge.get("source") or "") != "Proxy":
@@ -63,13 +63,9 @@ def _should_provide_proxy_auth(auth_challenge: dict[str, Any] | None, proxy_serv
         return False
     proxy_host, proxy_port = proxy_hp
     chal_host, chal_port = challenge_hp
-    if chal_host != proxy_host:
+    if proxy_port is None or chal_port is None:
         return False
-    if proxy_port is not None and chal_port is not None:
-        return chal_port == proxy_port
-    if proxy_port is not None and chal_port is None:
-        return proxy_port in (80, 443, 1080)
-    return True
+    return chal_host == proxy_host and chal_port == proxy_port
 
 
 def _pick_free_port() -> int:

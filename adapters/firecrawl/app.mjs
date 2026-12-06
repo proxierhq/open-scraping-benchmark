@@ -75,13 +75,11 @@ async function callFirecrawl(endpoint, body, headers, timeoutMs, fetchImpl) {
 
 export function createFirecrawlScrapeFn({
   apiUrl = process.env.FIRECRAWL_API_URL || "http://firecrawl-api:3002",
-  configuredProxyUrl = process.env.FIRECRAWL_CONFIGURED_PROXY_URL || "",
-  proxyRouterUrl = process.env.FIRECRAWL_PROXY_ROUTER_URL || "",
+  proxyEnforcedGatewayUrl = process.env.FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL || "",
   fetchImpl = fetch,
 } = {}) {
   const normalizedApiUrl = String(apiUrl).replace(/\/+$/, "");
-  const normalizedConfiguredProxy = String(configuredProxyUrl || "").trim();
-  const normalizedRouterUrl = String(proxyRouterUrl || "").trim();
+  const normalizedGatewayUrl = String(proxyEnforcedGatewayUrl || "").trim().replace(/\/+$/, "");
 
   return async function scrape(req) {
     const requestedProxy = String(req.proxy_url || "").trim();
@@ -90,23 +88,26 @@ export function createFirecrawlScrapeFn({
       Accept: "application/json",
     };
 
+    // Self-hosted Firecrawl v2.8.0's scrape pipeline includes direct fetch engines
+    // that do not honor arbitrary per-request proxy_url credentials. Never send a
+    // proxy-requested scrape directly to FIRECRAWL_API_URL; only route through an
+    // explicitly deployed egress-enforcing gateway URL, otherwise fail closed.
+    let targetBaseUrl = normalizedApiUrl;
     if (requestedProxy) {
-      if (normalizedRouterUrl) {
-        // Explicit dynamic proxy gateway configured to route sidecar egress per request.
-        requestHeaders["X-Proxier-Upstream-Proxy"] = requestedProxy;
-      } else if (!normalizedConfiguredProxy || requestedProxy !== normalizedConfiguredProxy) {
-        // Fail closed: never silently ignore proxy_url and fall back to direct egress.
+      if (!normalizedGatewayUrl) {
         return {
           http_status: 0,
           final_url: req.url,
           error_kind: "proxy_error",
           error_message:
-            "self-hosted firecrawl cannot honor requested proxy_url without matching FIRECRAWL_CONFIGURED_PROXY_URL or FIRECRAWL_PROXY_ROUTER_URL",
+            "self-hosted firecrawl cannot guarantee per-request proxy_url routing across all engines without FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL",
         };
       }
+      targetBaseUrl = normalizedGatewayUrl;
+      requestHeaders["X-Proxier-Upstream-Proxy"] = requestedProxy;
     }
 
-    const endpoint = `${normalizedApiUrl}/v1/scrape`;
+    const endpoint = `${targetBaseUrl}/v1/scrape`;
     const baseBody = {
       url: req.url,
       formats: req.capture_screenshot ? ["html", "screenshot"] : ["html"],

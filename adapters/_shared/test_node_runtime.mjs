@@ -425,12 +425,11 @@ test("firecrawl adapter fails closed on unsupported per-request proxy_url and ne
 
   const scrapeFailClosed = createFirecrawlScrapeFn({
     apiUrl: "http://127.0.0.1:3002",
-    configuredProxyUrl: "",
-    proxyRouterUrl: "",
+    proxyEnforcedGatewayUrl: "",
     fetchImpl: mockFetch,
   });
 
-  // 1. Providing proxy_url without matching/dynamic proxy config MUST fail closed with zero fetch calls.
+  // 1. Providing proxy_url without FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL MUST fail closed with zero fetch calls.
   const proxyRes = await scrapeFailClosed({
     url: "https://example.com/",
     proxy_url: "http://user-session-1:secret@proxy.example.net:8000",
@@ -451,4 +450,56 @@ test("firecrawl adapter fails closed on unsupported per-request proxy_url and ne
   assert.equal(fetchCalls, 1);
   assert.equal(directRes.http_status, 0);
   assert.equal(directRes.error_kind ?? "", "");
+
+  // 3. With explicit proxyEnforcedGatewayUrl, proxy requests route to the gateway URL (not apiUrl).
+  let calledUrl = "";
+  const scrapeViaGateway = createFirecrawlScrapeFn({
+    apiUrl: "http://127.0.0.1:3002",
+    proxyEnforcedGatewayUrl: "http://127.0.0.1:3999",
+    fetchImpl: async (url) => {
+      calledUrl = String(url);
+      return mockFetch();
+    },
+  });
+  await scrapeViaGateway({
+    url: "https://example.com/",
+    proxy_url: "http://user-session-2:secret@proxy.example.net:8000",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(calledUrl, "http://127.0.0.1:3999/v1/scrape");
+});
+
+test("stack_cgroup downgrades cleanly to container_cgroup with true adapter peak when sidecar disappears mid-attempt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proxier-stack-mid-"));
+  const primary = path.join(dir, "primary.current");
+  const sidecar = path.join(dir, "sidecar.current");
+  // Initial: adapter = 100 MiB, sidecar = 50 MiB -> 150 MiB stack_cgroup
+  fs.writeFileSync(primary, `${100 * 1024 * 1024}\n`, "utf8");
+  fs.writeFileSync(sidecar, `${50 * 1024 * 1024}\n`, "utf8");
+
+  const { baseUrl, close } = await startTestServer({
+    cgroupScope: "stack_cgroup",
+    cgroupPaths: [primary],
+    extraCgroupPaths: [sidecar],
+    sampleIntervalMs: 10,
+    async scrapeFn(req) {
+      await delay(25);
+      // Sidecar disappears and adapter climbs to 200 MiB mid-attempt.
+      fs.unlinkSync(sidecar);
+      fs.writeFileSync(primary, `${200 * 1024 * 1024}\n`, "utf8");
+      await delay(30);
+      return { http_status: 200, final_url: req.url, html: "<p>downgraded</p>" };
+    },
+  });
+
+  try {
+    const { status, body } = await postScrape(baseUrl, { url: "https://example.com/" });
+    assert.equal(status, 200);
+    assert.equal(body.memory_scope, "container_cgroup");
+    assert.equal(body.peak_memory_mb, 200);
+  } finally {
+    await close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

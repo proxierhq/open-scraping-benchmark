@@ -429,11 +429,16 @@ export class MemorySampler {
       }
     }
     if (primaryPath === null) {
+      this._primaryPath = null;
+      this._primaryPeakBytes = 0;
       this._pinnedPaths = [];
       this.scope = PROCESS_FALLBACK_SCOPE;
       this.peakBytes = readProcessMemoryBytes();
       return;
     }
+
+    this._primaryPath = primaryPath;
+    this._primaryPeakBytes = primaryBytes;
 
     if (this._cgroupScope === STACK_MEMORY_SCOPE) {
       // Only report stack_cgroup when EVERY configured sidecar cgroup path is readable.
@@ -469,18 +474,38 @@ export class MemorySampler {
 
   _sampleOnce() {
     if (this._pinnedPaths.length > 0) {
-      // Never mix process_fallback readings into a cgroup-pinned peak,
-      // and never record partial sums for stack_cgroup when any path is unreadable.
-      let total = 0;
-      for (const p of this._pinnedPaths) {
-        const val = readCgroupBytes(p);
-        if (val === null) {
+      // Always track the adapter container's own cgroup peak separately so that
+      // if a sidecar cgroup disappears mid-attempt we downgrade cleanly to
+      // container_cgroup without losing the adapter's true peak.
+      const primaryVal = this._primaryPath ? readCgroupBytes(this._primaryPath) : null;
+      if (primaryVal !== null && primaryVal > this._primaryPeakBytes) {
+        this._primaryPeakBytes = primaryVal;
+      }
+
+      if (this.scope === STACK_MEMORY_SCOPE) {
+        if (primaryVal === null) {
           return;
         }
-        total += val;
+        let total = primaryVal;
+        for (const extra of this._extraCgroupPaths) {
+          const val = readCgroupBytes(extra);
+          if (val === null) {
+            // Sidecar cgroup became unreadable mid-attempt: downgrade to container_cgroup.
+            this.scope = DEFAULT_MEMORY_SCOPE;
+            this._pinnedPaths = [this._primaryPath];
+            this.peakBytes = this._primaryPeakBytes;
+            return;
+          }
+          total += val;
+        }
+        if (total > this.peakBytes) {
+          this.peakBytes = total;
+        }
+        return;
       }
-      if (total > this.peakBytes) {
-        this.peakBytes = total;
+
+      if (primaryVal !== null && primaryVal > this.peakBytes) {
+        this.peakBytes = primaryVal;
       }
       return;
     }

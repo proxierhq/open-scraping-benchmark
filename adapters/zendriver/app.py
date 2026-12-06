@@ -63,13 +63,13 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         await page.send(cdp.network.enable())
 
         async def _on_response(event: cdp.network.ResponseReceived) -> None:
+            if not captured["main_frame_id"]:
+                return
             res_type = str(getattr(event, "type_", "") or "").lower()
             if not res_type.endswith("document"):
                 return
             frame_id = str(getattr(event, "frame_id", "") or "")
-            if not captured["main_frame_id"] and frame_id:
-                captured["main_frame_id"] = frame_id
-            if captured["main_frame_id"] and frame_id and frame_id != captured["main_frame_id"]:
+            if not frame_id or frame_id != captured["main_frame_id"]:
                 return
             resp = getattr(event, "response", None)
             status = int(getattr(resp, "status", 0) or 0)

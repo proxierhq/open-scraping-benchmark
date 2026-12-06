@@ -453,6 +453,30 @@ class PyRuntimeTest(unittest.TestCase):
             {"response": "CancelAuth"},
         )
 
+        # 2b. Scheme-less proxy origin with ambiguous/missing port MUST NOT receive credentials.
+        cdp_std_port = mod._CDPSession(
+            ws,
+            proxy_server="http://proxy.example.net:80",
+            proxy_auth=("proxyuser", "proxypass"),
+        )
+        cdp_std_port._handle_event(
+            {
+                "method": "Fetch.authRequired",
+                "params": {
+                    "requestId": "req-ambiguous-port",
+                    "authChallenge": {
+                        "source": "Proxy",
+                        "origin": "proxy.example.net",
+                        "scheme": "Basic",
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            ws.sent[-1]["params"]["authChallengeResponse"],
+            {"response": "CancelAuth"},
+        )
+
         # 3. Exact configured proxy challenge DOES receive proxy credentials.
         cdp._handle_event(
             {

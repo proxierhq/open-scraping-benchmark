@@ -30,13 +30,23 @@ def _format_sb_proxy(proxy_url: str) -> str | None:
     return host_port
 
 
-def _extract_top_level_status_from_perf_logs(driver: Any) -> tuple[int, dict[str, Any]]:
-    """Best-effort extraction of top-level Document status/headers from CDP performance logs."""
+def _get_root_frame_id(driver: Any) -> str:
+    try:
+        tree = driver.execute_cdp_cmd("Page.getFrameTree", {})
+        frame = (tree or {}).get("frameTree", {}).get("frame") or {}
+        return str(frame.get("id") or "")
+    except Exception:
+        return ""
+
+
+def _extract_top_level_status_from_perf_logs(driver: Any, root_frame_id: str) -> tuple[int, dict[str, Any]]:
+    """Extract top-level Document status/headers strictly for a known root_frame_id."""
+    if not root_frame_id:
+        return 0, {}
     try:
         entries = driver.get_log("performance")
     except Exception:
         return 0, {}
-    main_frame_id = ""
     status = 0
     headers: dict[str, Any] = {}
     for entry in entries or []:
@@ -50,9 +60,7 @@ def _extract_top_level_status_from_perf_logs(driver: Any) -> tuple[int, dict[str
         if params.get("type") != "Document":
             continue
         frame_id = str(params.get("frameId") or "")
-        if not main_frame_id and frame_id:
-            main_frame_id = frame_id
-        if main_frame_id and frame_id and frame_id != main_frame_id:
+        if not frame_id or frame_id != root_frame_id:
             continue
         resp = params.get("response") or {}
         code = int(resp.get("status") or 0)
@@ -60,6 +68,19 @@ def _extract_top_level_status_from_perf_logs(driver: Any) -> tuple[int, dict[str
             status = code
             headers = resp.get("headers") or {}
     return status, headers
+
+
+def _verify_viewport(driver: Any, expected_w: int = 1280, expected_h: int = 720) -> bool:
+    try:
+        dims = driver.execute_script("return [window.innerWidth, window.innerHeight];")
+        return (
+            isinstance(dims, (list, tuple))
+            and len(dims) == 2
+            and int(dims[0]) == expected_w
+            and int(dims[1]) == expected_h
+        )
+    except Exception:
+        return False
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
@@ -97,7 +118,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         final_url = str(sb.get_current_url() or req.url)
         title = str(sb.get_title() or "")
 
-        # Re-assert inner viewport before screenshot in case UC reconnect reset metrics.
+        # Re-assert inner viewport and verify actual dimensions before screenshot.
         try:
             sb.driver.execute_cdp_cmd(
                 "Emulation.setDeviceMetricsOverride",
@@ -112,14 +133,15 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             pass
 
         screenshot_bytes: bytes | None = None
-        if req.capture_screenshot:
+        if req.capture_screenshot and _verify_viewport(sb.driver, 1280, 720):
             try:
                 screenshot_bytes = sb.driver.get_screenshot_as_png()
             except Exception:
                 screenshot_bytes = None
 
-        # Never fabricate HTTP 200 from non-empty HTML; report 0 if real status is unavailable.
-        http_status, raw_headers = _extract_top_level_status_from_perf_logs(sb.driver)
+        # Never fabricate HTTP 200; require a verified root frame ID or report 0.
+        root_frame_id = _get_root_frame_id(sb.driver)
+        http_status, raw_headers = _extract_top_level_status_from_perf_logs(sb.driver, root_frame_id)
         headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
         content_type = headers_subset.get("content-type", "")
         if not content_type and html_text:

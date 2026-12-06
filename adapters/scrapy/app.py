@@ -31,6 +31,7 @@ from _shared.py_runtime import (  # noqa: E402
 
 _REACTOR_LOCK = threading.Lock()
 _REACTOR_STARTED = False
+_ACTIVE_CRAWL_DONE: threading.Event | None = None
 
 
 def _ensure_reactor() -> None:
@@ -49,9 +50,23 @@ def _ensure_reactor() -> None:
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
+    global _ACTIVE_CRAWL_DONE
     _ensure_reactor()
+
+    # Never admit a new crawl if a prior timed-out crawl is still shutting down.
+    prior = _ACTIVE_CRAWL_DONE
+    if prior is not None and not prior.is_set():
+        if not prior.wait(timeout=5.0):
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="adapter_busy",
+                error_message="previous scrapy crawl is still shutting down",
+            )
+
     timeout_sec = max(1.0, req.timeout_ms / 1000.0)
     done = threading.Event()
+    _ACTIVE_CRAWL_DONE = done
     outcome: dict[str, Any] = {}
     state: dict[str, Any] = {}
 
@@ -143,14 +158,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 pass
 
         reactor.callFromThread(_cancel_crawl)
-        cleanup_done.wait(timeout=5.0)
-        done.wait(timeout=2.0)
+        stopped = cleanup_done.wait(timeout=10.0)
+        settled = done.wait(timeout=5.0)
+        if stopped and settled:
+            _ACTIVE_CRAWL_DONE = None
         return ScrapeResult(
             http_status=0,
             final_url=req.url,
             error_kind="timeout",
             error_message=f"scrapy request exceeded timeout_ms={req.timeout_ms}",
         )
+
+    _ACTIVE_CRAWL_DONE = None
 
     if "result" in outcome:
         return outcome["result"]
