@@ -836,9 +836,9 @@ func (v *Validator) DialContext(ctx context.Context, network, addr string) (net.
 }
 
 // SafeTransport returns a cloned http.Transport configured with DialContext
-// connection pinning and Proxy disabled so ambient proxy environment variables
-// cannot bypass SSRF validation. TLS ServerName verification continues to use
-// the original request hostname automatically.
+// connection pinning, Proxy disabled, custom TLS dialers cleared, and forced
+// hostname certificate verification so supplied transports cannot bypass
+// SSRF pinning or TLS verification.
 func (v *Validator) SafeTransport(base *http.Transport) *http.Transport {
 	var tr *http.Transport
 	if base != nil {
@@ -849,7 +849,16 @@ func (v *Validator) SafeTransport(base *http.Transport) *http.Transport {
 		tr = &http.Transport{}
 	}
 	tr.Proxy = nil
+	tr.Dial = nil
+	tr.DialTLS = nil
+	tr.DialTLSContext = nil
 	tr.DialContext = v.DialContext
+	if tr.TLSClientConfig != nil {
+		tlsCfg := tr.TLSClientConfig.Clone()
+		tlsCfg.ServerName = ""
+		tlsCfg.InsecureSkipVerify = false
+		tr.TLSClientConfig = tlsCfg
+	}
 	return tr
 }
 
@@ -868,6 +877,7 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, fmt.Errorf("%w: only http and https are allowed", ErrUnsupportedScheme)
 	}
 
+	hadUserinfo := req.URL.User != nil
 	target, err := NormalizeTarget(req.URL.String())
 	if err != nil {
 		return nil, err
@@ -890,7 +900,43 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	cloned := req.Clone(ctx)
 	cloned.URL = normalizedURL
 	cloned.Host = target.Host
-	return rt.base.RoundTrip(cloned)
+	if hadUserinfo {
+		// Go's http.Client converts initial URL userinfo into a Basic Authorization
+		// header prior to RoundTrip; strip it so embedded URL credentials are never sent.
+		cloned.Header.Del("Authorization")
+	}
+
+	resp, err := rt.base.RoundTrip(cloned)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pre-validate and sanitize 3xx Location syntax before returning to http.Client
+	// so malformed or credential-bearing redirect locations fail with input-free errors
+	// and never leak raw Location values through Go's url.Error (while CheckRedirect
+	// performs the single DNS lookup and IP pinning for the hop).
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if strings.IndexFunc(loc, func(r rune) bool { return r == 0 || unicode.IsControl(r) }) != -1 {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("%w: redirect location contains control characters", ErrInvalidURL)
+			}
+			ref, parseErr := url.Parse(strings.TrimSpace(loc))
+			if parseErr != nil {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("%w: malformed redirect location", ErrInvalidURL)
+			}
+			resolved := normalizedURL.ResolveReference(ref)
+			nextTarget, normErr := NormalizeTarget(resolved.String())
+			if normErr != nil {
+				_ = resp.Body.Close()
+				return nil, normErr
+			}
+			resp.Header.Set("Location", nextTarget.URL)
+		}
+	}
+
+	return resp, nil
 }
 
 // SafeHTTPClient returns an *http.Client that normalizes URLs (stripping

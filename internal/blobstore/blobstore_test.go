@@ -363,6 +363,7 @@ type fakeAttemptRecord struct {
 type fakeExpiredStore struct {
 	mu           sync.Mutex
 	records      map[int64]*fakeAttemptRecord
+	pendingDel   map[string]struct{}
 	sweeps       int
 	failClaimIDs map[int64]error
 	onBeforeList func()
@@ -427,7 +428,36 @@ func (s *fakeExpiredStore) ClaimExpiredUnpinned(_ context.Context, attemptID int
 		return false, nil
 	}
 	rec.screenshotID = ""
+	if s.pendingDel == nil {
+		s.pendingDel = make(map[string]struct{})
+	}
+	if screenshotID != "" {
+		s.pendingDel[screenshotID] = struct{}{}
+	}
 	return true, nil
+}
+
+func (s *fakeExpiredStore) ListPendingDeletions(_ context.Context, limit int) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ids := make([]string, 0, len(s.pendingDel))
+	for id := range s.pendingDel {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	if limit > 0 && len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return ids, nil
+}
+
+func (s *fakeExpiredStore) MarkDeletionCompleted(_ context.Context, screenshotID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.pendingDel, screenshotID)
+	return nil
 }
 
 func TestJanitorSweepOncePurgesExpiredUnpinnedAndPreservesPinnedAndOpenFlags(t *testing.T) {
@@ -711,5 +741,81 @@ func TestJanitorRunExitsCleanlyOnContextCancel(t *testing.T) {
 	records.mu.Unlock()
 	if sweeps < 2 {
 		t.Fatalf("expected at least 2 periodic sweeps, got %d", sweeps)
+	}
+}
+
+type flakyDeleteBlobStore struct {
+	BlobStore
+	mu         sync.Mutex
+	failDelete map[string]error
+}
+
+func (f *flakyDeleteBlobStore) Delete(ctx context.Context, id string) error {
+	f.mu.Lock()
+	err := f.failDelete[id]
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.BlobStore.Delete(ctx, id)
+}
+
+func TestJanitorRetriesFailedBlobDeletionWithoutOrphaning(t *testing.T) {
+	ctx := context.Background()
+	baseBlobs, err := NewLocalNVMeStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalNVMeStore: %v", err)
+	}
+	defer baseBlobs.Close()
+
+	id1, _ := baseBlobs.PutWebP(ctx, makeValidWebP(128))
+	delErr := errors.New("temporary disk I/O error")
+	blobs := &flakyDeleteBlobStore{
+		BlobStore:  baseBlobs,
+		failDelete: map[string]error{id1: delErr},
+	}
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	records := &fakeExpiredStore{
+		records: map[int64]*fakeAttemptRecord{
+			1: {attemptID: 1, screenshotID: id1, expiresAt: now.Add(-time.Hour)},
+		},
+	}
+
+	janitor, err := NewJanitor(blobs, records)
+	if err != nil {
+		t.Fatalf("NewJanitor: %v", err)
+	}
+
+	// Sweep 1: claim succeeds, disk delete fails -> screenshot remains durably pending.
+	res1, err := janitor.SweepOnce(ctx, now)
+	if !errors.Is(err, delErr) {
+		t.Fatalf("SweepOnce 1 error = %v, want %v", err, delErr)
+	}
+	if res1.Cleared != 1 || res1.Failed != 1 || res1.Deleted != 0 {
+		t.Fatalf("Sweep 1 result = %+v, want {Cleared:1 Failed:1 Deleted:0}", res1)
+	}
+	if _, stillExists := baseBlobs.GetWebP(ctx, id1); stillExists != nil {
+		t.Fatalf("expected blob to still exist before retry: %v", stillExists)
+	}
+
+	// Sweep 2: disk recovers -> Phase 1 retries pending deletion and removes blob cleanly.
+	blobs.mu.Lock()
+	blobs.failDelete = nil
+	blobs.mu.Unlock()
+
+	res2, err := janitor.SweepOnce(ctx, now)
+	if err != nil {
+		t.Fatalf("SweepOnce 2 unexpected error: %v", err)
+	}
+	if res2.Deleted != 1 || res2.Failed != 0 {
+		t.Fatalf("Sweep 2 result = %+v, want {Deleted:1 Failed:0}", res2)
+	}
+	if _, err := baseBlobs.GetWebP(ctx, id1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected pending blob to be deleted on Sweep 2, got err=%v", err)
+	}
+	pending, _ := records.ListPendingDeletions(ctx, 10)
+	if len(pending) != 0 {
+		t.Fatalf("expected empty pending deletion queue, got %v", pending)
 	}
 }

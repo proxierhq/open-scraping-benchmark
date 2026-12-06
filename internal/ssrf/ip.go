@@ -31,6 +31,16 @@ var disallowedIPv4Prefixes = mustParsePrefixes([]string{
 	"240.0.0.0/4",     // Reserved & limited broadcast (255.255.255.255)
 })
 
+// allowedIPv6Exceptions lists more-specific IANA IPv6 Special-Purpose Address
+// Registry entries inside 2001::/23 that IANA explicitly marks Globally Reachable.
+var allowedIPv6Exceptions = mustParsePrefixes([]string{
+	"2001:1::1/128",  // Port Control Protocol Anycast (RFC 7723)
+	"2001:1::2/128",  // Traversal Using Relays around NAT Anycast (RFC 8155)
+	"2001:1::3/128",  // DNS-SD Anycast (RFC 8775)
+	"2001:3::/32",    // AMT (RFC 7450)
+	"2001:4:112::/48", // AS112-v6 (RFC 7535)
+})
+
 // disallowedIPv6Prefixes excludes IANA IPv6 Special-Purpose Address Registry
 // non-public ranges inside 2000::/3 (plus explicit defense-in-depth exclusions
 // outside 2000::/3).
@@ -128,6 +138,11 @@ func IsPublicUnicastAddr(addr netip.Addr) bool {
 
 	if !ipv6AllocatedGlobalUnicast.Contains(addr) {
 		return false
+	}
+	for _, prefix := range allowedIPv6Exceptions {
+		if prefix.Contains(addr) {
+			return true
+		}
 	}
 	for _, prefix := range disallowedIPv6Prefixes {
 		if prefix.Contains(addr) {

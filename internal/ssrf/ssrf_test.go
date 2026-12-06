@@ -473,7 +473,7 @@ func TestValidateAddrStrictIANAPublicUnicast(t *testing.T) {
 		{"ipv6 outside 2000::/3 unallocated 4000::1", "4000::1"},
 		{"ipv6 outside 2000::/3 unallocated 8000::1", "8000::1"},
 		{"ipv6 outside 2000::/3 srv6 5f00::/16", "5f00::1"},
-		{"ipv6 ietf protocol assignments 2001::/23", "2001:1::1"},
+		{"ipv6 ietf protocol assignments 2001::/23 non-public", "2001:1::99"},
 		{"ipv6 teredo 2001::/32", "2001:0:4136:e378:8000:63bf:3fff:fdd2"},
 		{"ipv6 bmwg benchmark 2001:2::/48", "2001:2::1"},
 		{"ipv6 orchid 2001:10::/28", "2001:10::1"},
@@ -501,6 +501,9 @@ func TestValidateAddrStrictIANAPublicUnicast(t *testing.T) {
 		"1.1.1.1",
 		"8.8.8.8",
 		"2001:4860:4860::8888",
+		"2001:1::1",
+		"2001:3::1",
+		"2001:4:112::1",
 		"2606:4700:4700::1111",
 		"2606:2800:220:1:248:1893:25c8:1946",
 		"2a00:1450:4001:800::200e",
@@ -887,13 +890,70 @@ func TestSafeHTTPClientPinsDNSAcrossRedirectsAndPreservesTLSServerName(t *testin
 			t.Fatalf("TLS ClientHello ServerName = %q, want tls.example.com", gotSNI)
 		}
 
-		// A hostname not covered by the server certificate must still fail TLS verification.
-		badResp, badErr := tlsClient.Get("https://mismatch.other.test/")
+		// A hostname not covered by the server certificate must still fail TLS verification,
+		// even if the caller supplied a transport with DialTLSContext, ServerName override, or InsecureSkipVerify.
+		evilTr := tlsSrv.Client().Transport.(*http.Transport).Clone()
+		evilTr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			t.Errorf("caller DialTLSContext must be cleared and never invoked")
+			return nil, errors.New("bypassed pinned dialer")
+		}
+		evilTr.TLSClientConfig = evilTr.TLSClientConfig.Clone()
+		evilTr.TLSClientConfig.ServerName = "tls.example.com"
+		evilTr.TLSClientConfig.InsecureSkipVerify = true
+		hardenedClient := tlsValidator.SafeHTTPClient(ctx, &http.Client{Transport: evilTr})
+
+		badResp, badErr := hardenedClient.Get("https://mismatch.other.test/")
 		if badResp != nil {
 			_ = badResp.Body.Close()
 		}
 		if badErr == nil {
-			t.Fatal("expected TLS certificate verification error for mismatch.other.test")
+			t.Fatal("expected TLS certificate verification error for mismatch.other.test even with overridden base transport")
+		}
+	})
+
+	t.Run("strips URL credentials Authorization header and scrubs malformed redirect Location errors", func(t *testing.T) {
+		var gotAuthHeader string
+		credSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuthHeader = r.Header.Get("Authorization")
+			if r.URL.Path == "/bad-redirect" {
+				w.Header().Set("Location", "http://admin:supersecret@127.0.0.1:notaport/%zz")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer credSrv.Close()
+
+		credValidator := NewValidator(ValidatorOptions{
+			Resolver: fakeResolver{
+				records: map[string][]net.IPAddr{
+					"cred.example.com": {mustIPAddr(t, "93.184.216.34")},
+				},
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return localDialer.DialContext(ctx, network, credSrv.Listener.Addr().String())
+			},
+		})
+		c := credValidator.SafeHTTPClient(ctx, nil)
+
+		resp, err := c.Get("http://alice:topsecret@cred.example.com/ok")
+		if err != nil {
+			t.Fatalf("SafeHTTPClient.Get failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if gotAuthHeader != "" {
+			t.Fatalf("Authorization header = %q, want empty (URL userinfo must not be transmitted)", gotAuthHeader)
+		}
+
+		badResp, err := c.Get("http://cred.example.com/bad-redirect")
+		if badResp != nil {
+			_ = badResp.Body.Close()
+		}
+		if err == nil {
+			t.Fatal("expected error for malformed credential-bearing redirect Location")
+		}
+		if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "admin") {
+			t.Fatalf("redirect error leaked raw Location credentials: %q", err.Error())
 		}
 	})
 }
