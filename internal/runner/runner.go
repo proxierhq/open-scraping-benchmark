@@ -414,7 +414,6 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					continue
 				}
 
-				executedAnyAttempt = true
 				pubAtt, inserted, attErr := r.executeAttempt(ctx, run, contender, baseURL, target)
 				if attErr != nil {
 					mu.Lock()
@@ -423,6 +422,9 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					}
 					mu.Unlock()
 					return
+				}
+				if pubAtt != nil {
+					executedAnyAttempt = true
 				}
 
 				if run.RunType == "live" && r.events != nil && pubAtt != nil && inserted {

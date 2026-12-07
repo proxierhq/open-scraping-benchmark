@@ -245,23 +245,24 @@ def select_latest_github_release(
 
 def select_latest_chrome_for_testing_release(
     dash_releases: list[dict[str, Any]],
-    cft_milestones_payload: dict[str, Any],
+    cft_known_good_payload: dict[str, Any],
     *,
     now: datetime,
     cooldown_hours: float = DEFAULT_COOLDOWN_HOURS,
     download_platform: str = "linux64",
 ) -> CandidateRelease | None:
     """Select the newest Stable Chrome for Testing build that has both:
-      1. A verified download URL for `download_platform` in Chrome for Testing, and
+      1. A verified download URL for `download_platform` in the Chrome for Testing
+         known-good versions feed (`versions[]`), and
       2. A Chromium Dash release publish timestamp (`time` ms) >= cooldown_hours old.
     """
-    if not isinstance(dash_releases, list) or not isinstance(cft_milestones_payload, dict):
+    if not isinstance(dash_releases, list) or not isinstance(cft_known_good_payload, dict):
         return None
 
     available_downloads: dict[str, str] = {}
-    milestones = cft_milestones_payload.get("milestones")
-    if isinstance(milestones, dict):
-        for meta in milestones.values():
+    versions_list = cft_known_good_payload.get("versions")
+    if isinstance(versions_list, list):
+        for meta in versions_list:
             if not isinstance(meta, dict):
                 continue
             ver = str(meta.get("version") or "").strip()
@@ -441,7 +442,7 @@ def check_all_contenders(
                     None,
                 )
                 cft_payload = fetch_json(
-                    "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone-with-downloads.json",
+                    "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json",
                     None,
                 )
                 candidate = select_latest_chrome_for_testing_release(

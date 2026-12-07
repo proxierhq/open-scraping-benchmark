@@ -392,6 +392,7 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			c.live_test_enabled
 		FROM bench.attempts a
 		JOIN bench.targets t ON t.id = a.target_id
+		JOIN bench.contenders c ON c.slug = a.contender_slug
 		LEFT JOIN bench.run_contender_rollups r ON r.run_id = a.run_id AND r.contender_slug = a.contender_slug
 		WHERE a.run_id = $1::uuid
 		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))

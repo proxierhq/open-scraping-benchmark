@@ -1987,3 +1987,81 @@ func TestRunnerCompletionRetryPreservesSavedPerRunVersion(t *testing.T) {
 		t.Fatalf("saved rollup version after retry = %+v, want strictly preserved 1.65.1", store.rollups[runID])
 	}
 }
+
+func TestRunnerPolicySkippedRetryDoesNotStampOldAttemptsWithNewVersion(t *testing.T) {
+	var healthHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "1.99.0",
+			})
+			return
+		}
+		t.Errorf("unexpected adapter scrape call to %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	runID := "77777777-7777-7777-7777-777777777777"
+	t1ID := int64(1)
+	t2ID := int64(2)
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: t1ID, Domain: "done.example.org", URL: "https://done.example.org/", Enabled: true},
+		// Target 2 is a restricted/loopback URL rejected by SSRF policy before adapter dispatch.
+		{ID: t2ID, Domain: "localhost", URL: "http://127.0.0.1/admin", Enabled: true},
+	}
+	// Earlier phase already persisted attempt 1 before rollups were saved.
+	store.attempts = []db.Attempt{
+		{
+			ID:            1,
+			RunID:         runID,
+			ContenderSlug: "playwright",
+			TargetID:      &t1ID,
+			TargetURL:     "https://done.example.org/",
+			Verdict:       "pass",
+			TimingMS:      100,
+		},
+	}
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL:    func(db.Contender) string { return srv.URL },
+		Validator: ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: testStaticResolver{
+				ips: map[string][]net.IPAddr{
+					"done.example.org": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+			},
+		}),
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if got := healthHits.Load(); got != 0 {
+		t.Fatalf("/healthz hits on zero-dispatch policy-skipped retry = %d, want 0", got)
+	}
+	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion != nil {
+		t.Fatalf("rollup installed_version = %+v, want nil when retry dispatched zero scrapes", store.rollups[runID])
+	}
+}

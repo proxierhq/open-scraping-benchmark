@@ -109,38 +109,49 @@ class TestVersionChecker(unittest.TestCase):
         self.assertEqual(cand.raw_tag, "v2.11.0")
 
     def test_chrome_for_testing_selector_requires_download_and_24h_cooldown(self) -> None:
-        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 2, 6, 0, 0, tzinfo=timezone.utc)
         old_ms = int((now - timedelta(hours=36)).timestamp() * 1000)
-        too_new_ms = int((now - timedelta(hours=6)).timestamp() * 1000)
+        too_new_ms = int((now - timedelta(hours=10)).timestamp() * 1000)
+        # Reproduces same-milestone displacement: 158.0.8127.107 is <24h old, while
+        # 158.0.8127.88 cleared cooldown and MUST still be selected from known-good versions.
         dash_releases = [
-            {"version": "159.0.8200.12", "time": too_new_ms},   # <24h -> must ignore
-            {"version": "158.0.8127.150", "time": old_ms},      # missing from CFT downloads -> must ignore
-            {"version": "158.0.8127.140", "time": old_ms},      # valid & >=24h
+            {"version": "158.0.8127.107", "time": too_new_ms},  # <24h -> must ignore
+            {"version": "158.0.8127.99", "time": old_ms},       # missing from CFT downloads -> must ignore
+            {"version": "158.0.8127.88", "time": old_ms},       # valid & >=24h (same milestone!)
+            {"version": "157.0.8103.78", "time": old_ms},       # older milestone
         ]
         cft_payload = {
-            "milestones": {
-                "159": {
-                    "version": "159.0.8200.12",
+            "versions": [
+                {
+                    "version": "157.0.8103.78",
                     "downloads": {
                         "chrome": [
-                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8200.12/linux64/chrome-linux64.zip"}
+                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-linux64.zip"}
                         ]
                     },
                 },
-                "158": {
-                    "version": "158.0.8127.140",
+                {
+                    "version": "158.0.8127.88",
                     "downloads": {
                         "chrome": [
-                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.140/linux64/chrome-linux64.zip"}
+                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-linux64.zip"}
                         ]
                     },
                 },
-            }
+                {
+                    "version": "158.0.8127.107",
+                    "downloads": {
+                        "chrome": [
+                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-linux64.zip"}
+                        ]
+                    },
+                },
+            ]
         }
         cand = select_latest_chrome_for_testing_release(dash_releases, cft_payload, now=now, cooldown_hours=24)
         self.assertIsNotNone(cand)
         assert cand is not None
-        self.assertEqual(cand.version, "158.0.8127.140")
+        self.assertEqual(cand.version, "158.0.8127.88")
 
     def test_versions_manifest_covers_all_20_seeds_and_freezes_cloakbrowser(self) -> None:
         seeds = json.loads((REPO_ROOT / "seeds" / "contenders.json").read_text(encoding="utf-8"))
@@ -186,10 +197,10 @@ class TestVersionChecker(unittest.TestCase):
                     return [
                         {"version": "159.0.8200.50", "time": int(datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)},
                     ]
-                if "latest-versions-per-milestone-with-downloads.json" in url:
+                if "known-good-versions-with-downloads.json" in url:
                     return {
-                        "milestones": {
-                            "159": {
+                        "versions": [
+                            {
                                 "version": "159.0.8200.50",
                                 "downloads": {
                                     "chrome": [
@@ -197,7 +208,7 @@ class TestVersionChecker(unittest.TestCase):
                                     ]
                                 },
                             }
-                        }
+                        ]
                     }
                 if "pypi.org/" in url:
                     return {"releases": {}}
