@@ -15,6 +15,7 @@ from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
     filter_headers_subset,
+    resolve_package_version,
     serve_adapter,
 )
 
@@ -97,4 +98,4 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
 
 if __name__ == "__main__":
-    serve_adapter("crawlee-python", scrape, supports_screenshots=True)
+    serve_adapter("crawlee-python", scrape, supports_screenshots=True, tool_version=resolve_package_version("crawlee"))

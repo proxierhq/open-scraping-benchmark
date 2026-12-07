@@ -23,16 +23,17 @@ type AttemptSample struct {
 
 // ContenderRollup summarizes a contender's performance for a single benchmark run.
 type ContenderRollup struct {
-	ContenderSlug string   `json:"contender_slug"`
-	TotalAttempts int      `json:"total_attempts"`
-	PassCount     int      `json:"pass_count"`
-	BlockedCount  int      `json:"blocked_count"`
-	ErrorCount    int      `json:"error_count"`
-	SuccessRate   float64  `json:"success_rate"`
-	LatencyP50MS  float64  `json:"latency_p50_ms"`
-	LatencyP95MS  float64  `json:"latency_p95_ms"`
-	MemoryP50MB   *float64 `json:"memory_p50_mb"`
-	MemoryP95MB   *float64 `json:"memory_p95_mb"`
+	ContenderSlug    string   `json:"contender_slug"`
+	InstalledVersion *string  `json:"installed_version,omitempty"`
+	TotalAttempts    int      `json:"total_attempts"`
+	PassCount        int      `json:"pass_count"`
+	BlockedCount     int      `json:"blocked_count"`
+	ErrorCount       int      `json:"error_count"`
+	SuccessRate      float64  `json:"success_rate"`
+	LatencyP50MS     float64  `json:"latency_p50_ms"`
+	LatencyP95MS     float64  `json:"latency_p95_ms"`
+	MemoryP50MB      *float64 `json:"memory_p50_mb"`
+	MemoryP95MB      *float64 `json:"memory_p95_mb"`
 }
 
 // Percentile computes the p-th percentile (0 <= p <= 100) using linear

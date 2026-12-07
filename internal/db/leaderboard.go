@@ -180,6 +180,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			c.license,
 			c.repo_url,
 			c.version_pin,
+			COALESCE(r.installed_version, c.installed_version) AS installed_version,
 			c.notes,
 			c.enabled,
 			c.live_test_enabled
@@ -205,6 +206,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			ORDER BY t.domain ASC, a.contender_slug ASC, a.created_at DESC, a.id DESC
 		) latest
 		JOIN bench.contenders c ON c.slug = latest.contender_slug
+		LEFT JOIN bench.run_contender_rollups r ON r.run_id = $1::uuid AND r.contender_slug = latest.contender_slug
 		ORDER BY latest.domain ASC, latest.contender_slug ASC
 	`, runID, category, antiBot)
 	if err != nil {
@@ -242,6 +244,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			&meta.License,
 			&meta.RepoURL,
 			&meta.VersionPin,
+			&meta.InstalledVersion,
 			&meta.Notes,
 			&meta.Enabled,
 			&meta.LiveTestEnabled,
@@ -268,7 +271,9 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 	contenders := make([]DailyLeaderboardRow, 0, len(rollups))
 	for _, r := range rollups {
 		row := metaBySlug[r.ContenderSlug]
+		ver := row.InstalledVersion
 		row.ContenderRollup = r
+		row.InstalledVersion = ver
 		contenders = append(contenders, row)
 	}
 
@@ -298,6 +303,7 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 				c.license,
 				c.repo_url,
 				c.version_pin,
+				COALESCE(r.installed_version, c.installed_version) AS installed_version,
 				c.notes,
 				c.enabled,
 				c.live_test_enabled,
@@ -339,6 +345,7 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 				&row.License,
 				&row.RepoURL,
 				&row.VersionPin,
+				&row.InstalledVersion,
 				&row.Notes,
 				&row.Enabled,
 				&row.LiveTestEnabled,
@@ -379,12 +386,14 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			c.license,
 			c.repo_url,
 			c.version_pin,
+			COALESCE(r.installed_version, c.installed_version) AS installed_version,
 			c.notes,
 			c.enabled,
 			c.live_test_enabled
 		FROM bench.attempts a
 		JOIN bench.targets t ON t.id = a.target_id
 		JOIN bench.contenders c ON c.slug = a.contender_slug
+		LEFT JOIN bench.run_contender_rollups r ON r.run_id = a.run_id AND r.contender_slug = a.contender_slug
 		WHERE a.run_id = $1::uuid
 		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
 		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
@@ -416,6 +425,7 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			&meta.License,
 			&meta.RepoURL,
 			&meta.VersionPin,
+			&meta.InstalledVersion,
 			&meta.Notes,
 			&meta.Enabled,
 			&meta.LiveTestEnabled,
@@ -435,7 +445,9 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 	out := make([]DailyLeaderboardRow, 0, len(rollups))
 	for _, r := range rollups {
 		row := metaBySlug[r.ContenderSlug]
+		ver := row.InstalledVersion
 		row.ContenderRollup = r
+		row.InstalledVersion = ver
 		out = append(out, row)
 	}
 	return out, nil
@@ -502,6 +514,7 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 			SELECT
 				run_id::text,
 				contender_slug,
+				installed_version,
 				total_attempts,
 				pass_count,
 				blocked_count,
@@ -527,6 +540,7 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 			if err := rollupRows.Scan(
 				&runID,
 				&r.ContenderSlug,
+				&r.InstalledVersion,
 				&r.TotalAttempts,
 				&r.PassCount,
 				&r.BlockedCount,
@@ -556,11 +570,14 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 		SELECT
 			a.run_id::text,
 			a.contender_slug,
+			COALESCE(r.installed_version, c.installed_version) AS installed_version,
 			a.verdict,
 			a.timing_ms,
 			a.peak_memory_mb
 		FROM bench.attempts a
 		JOIN bench.targets t ON t.id = a.target_id
+		JOIN bench.contenders c ON c.slug = a.contender_slug
+		LEFT JOIN bench.run_contender_rollups r ON r.run_id = a.run_id AND r.contender_slug = a.contender_slug
 		WHERE a.run_id = ANY($1::uuid[])
 		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
 		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
@@ -571,14 +588,17 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 	defer attemptRows.Close()
 
 	samplesByRun := make(map[string][]metrics.AttemptSample, len(runIDs))
+	versionsByRun := make(map[string]map[string]*string, len(runIDs))
 	for attemptRows.Next() {
 		var (
 			runID  string
+			ver    *string
 			sample metrics.AttemptSample
 		)
 		if err := attemptRows.Scan(
 			&runID,
 			&sample.ContenderSlug,
+			&ver,
 			&sample.Verdict,
 			&sample.TimingMS,
 			&sample.PeakMemoryMB,
@@ -586,6 +606,13 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 			return nil, fmt.Errorf("scan filtered daily history attempt: %w", err)
 		}
 		samplesByRun[runID] = append(samplesByRun[runID], sample)
+		if ver != nil && strings.TrimSpace(*ver) != "" {
+			if versionsByRun[runID] == nil {
+				versionsByRun[runID] = make(map[string]*string)
+			}
+			v := strings.TrimSpace(*ver)
+			versionsByRun[runID][sample.ContenderSlug] = &v
+		}
 	}
 	if err := attemptRows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate filtered daily history attempts: %w", err)
@@ -594,7 +621,14 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 	for i := range runs {
 		samples := samplesByRun[runs[i].RunID]
 		if len(samples) > 0 {
-			runs[i].Contenders = metrics.ComputeRollups(samples)
+			rollups := metrics.ComputeRollups(samples)
+			runVers := versionsByRun[runs[i].RunID]
+			for j := range rollups {
+				if v, ok := runVers[rollups[j].ContenderSlug]; ok {
+					rollups[j].InstalledVersion = v
+				}
+			}
+			runs[i].Contenders = rollups
 		}
 	}
 	return runs, nil

@@ -20,16 +20,18 @@ import html as html_lib
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import metadata as importlib_metadata
 import io
 import json
 import os
 import re
 import resource
 import signal
+import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
 DEFAULT_BIND_ADDR = "127.0.0.1:8090"
@@ -69,6 +71,55 @@ _URL_CREDENTIALS_RE = re.compile(
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 _IGNORED_HTML_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+_VERSION_TOKEN_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9._-]+)?)\b")
+MAX_TOOL_VERSION_CHARS = 64
+
+
+def normalize_tool_version(raw: str | None) -> str:
+    """Normalize a reported tool version into a compact, single-line printable token."""
+    cleaned = _WHITESPACE_RE.sub(" ", str(raw or "")).strip()
+    if cleaned.startswith(("v", "V")) and len(cleaned) > 1 and cleaned[1].isdigit():
+        cleaned = cleaned[1:]
+    cleaned = "".join(ch for ch in cleaned if 32 <= ord(ch) < 127)
+    return cleaned[:MAX_TOOL_VERSION_CHARS].strip()
+
+
+def resolve_package_version(dist_name: str, fallback: str = "") -> str:
+    """Return the installed Python distribution version via importlib.metadata."""
+    name = (dist_name or "").strip()
+    if name:
+        try:
+            ver = normalize_tool_version(importlib_metadata.version(name))
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return normalize_tool_version(fallback)
+
+
+def resolve_command_version(
+    cmd: Sequence[str],
+    *,
+    fallback: str = "",
+    timeout_sec: float = 3.0,
+) -> str:
+    """Execute a binary version command and extract the first version token."""
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        if combined:
+            match = _VERSION_TOKEN_RE.search(combined)
+            if match:
+                return normalize_tool_version(match.group(1))
+    except Exception:
+        pass
+    return normalize_tool_version(fallback)
 
 
 @dataclass(frozen=True)
@@ -581,6 +632,7 @@ class AdapterServer(ThreadingHTTPServer):
         cgroup_paths: Iterable[str] = DEFAULT_CGROUP_PATHS,
         sample_interval_sec: float = DEFAULT_SAMPLE_INTERVAL_SEC,
         cgroup_scope: str = DEFAULT_MEMORY_SCOPE,
+        tool_version: str | Callable[[], str] | None = None,
     ) -> None:
         self.adapter_slug = adapter_slug
         self.scrape_fn = scrape_fn
@@ -588,6 +640,15 @@ class AdapterServer(ThreadingHTTPServer):
         self.cgroup_paths = tuple(cgroup_paths)
         self.sample_interval_sec = sample_interval_sec
         self.cgroup_scope = cgroup_scope
+        resolved_version = ""
+        if callable(tool_version):
+            try:
+                resolved_version = normalize_tool_version(tool_version())
+            except Exception:
+                resolved_version = ""
+        elif tool_version is not None:
+            resolved_version = normalize_tool_version(tool_version)
+        self.tool_version = resolved_version
         self.scrape_lock = threading.Lock()
         super().__init__(bind_addr, _AdapterRequestHandler)
 
@@ -610,10 +671,10 @@ class _AdapterRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._write_json(
-                HTTPStatus.OK,
-                {"status": "ok", "adapter": self.server.adapter_slug},
-            )
+            payload: dict[str, Any] = {"status": "ok", "adapter": self.server.adapter_slug}
+            if self.server.tool_version:
+                payload["tool_version"] = self.server.tool_version
+            self._write_json(HTTPStatus.OK, payload)
             return
         self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -724,6 +785,7 @@ def serve_adapter(
     *,
     supports_screenshots: bool = False,
     cgroup_scope: str = DEFAULT_MEMORY_SCOPE,
+    tool_version: str | Callable[[], str] | None = None,
 ) -> None:
     """Start the adapter HTTP server bound to ADAPTER_BIND_ADDR with clean shutdown."""
     bind_addr = parse_bind_addr(os.environ.get("ADAPTER_BIND_ADDR"))
@@ -733,6 +795,7 @@ def serve_adapter(
         scrape_fn=scrape_fn,
         supports_screenshots=supports_screenshots,
         cgroup_scope=cgroup_scope,
+        tool_version=tool_version,
     )
 
     def _shutdown_handler(signum: int, _frame: Any) -> None:

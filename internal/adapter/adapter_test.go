@@ -136,3 +136,34 @@ func TestClientStatusCheckedBeforeBodyReadAndReadErrorRedacted(t *testing.T) {
 		}
 	})
 }
+
+func TestClientHealthInfoAndNormalizeToolVersion(t *testing.T) {
+	if got := NormalizeToolVersion(" v1.65.2\n"); got != "1.65.2" {
+		t.Fatalf("NormalizeToolVersion = %q, want 1.65.2", got)
+	}
+	if got := NormalizeToolVersion("V0.6.5"); got != "0.6.5" {
+		t.Fatalf("NormalizeToolVersion = %q, want 0.6.5", got)
+	}
+	if got := NormalizeToolVersion("   "); got != "" {
+		t.Fatalf("NormalizeToolVersion(blank) = %q, want empty", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","adapter":"playwright","tool_version":"v1.65.2"}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(nil)
+	info, err := client.HealthInfo(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("HealthInfo: %v", err)
+	}
+	if info.Status != "ok" || info.Adapter != "playwright" || info.ToolVersion != "1.65.2" {
+		t.Fatalf("HealthInfo = %+v, want status=ok adapter=playwright tool_version=1.65.2", info)
+	}
+}

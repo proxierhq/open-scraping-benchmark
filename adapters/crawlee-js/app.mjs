@@ -5,6 +5,7 @@
 import { Configuration, PlaywrightCrawler, ProxyConfiguration } from "crawlee";
 import {
   filterHeadersSubset,
+  resolvePackageVersion,
   serveAdapter,
 } from "./_shared/node_runtime.mjs";
 
@@ -95,4 +96,5 @@ serveAdapter({
   adapterSlug: "crawlee-js",
   scrapeFn: scrape,
   supportsScreenshots: true,
+  toolVersion: resolvePackageVersion("crawlee"),
 });

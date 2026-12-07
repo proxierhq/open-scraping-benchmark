@@ -1,0 +1,73 @@
+name: Check Contender Versions
+
+on:
+  schedule:
+    # Daily check at 06:00 UTC (never auto-merges or silently upgrades live containers).
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: check-contender-versions
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run version checker unit tests
+        run: python3 -m unittest scripts/test_check_contender_versions.py
+
+      - name: Check upstream registries (>=24h release cooldown)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check_contender_versions.py \
+            --cooldown-hours 24 \
+            --apply \
+            --summary-file /tmp/version-bump-summary.md
+
+      - name: Open or update review PR if updates found
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet; then
+            echo "No eligible contender updates found."
+            exit 0
+          fi
+
+          BRANCH="chore/contender-version-updates"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "${BRANCH}"
+          git add adapters/ compose.adapters.yaml
+          git commit -m "chore(adapters): bump eligible contender versions (>=24h cooldown)"
+
+          EXISTING_PR="$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_PR}" ] && git rev-parse --verify "refs/remotes/origin/${BRANCH}" >/dev/null 2>&1 && git diff --quiet "refs/remotes/origin/${BRANCH}" HEAD; then
+            echo "Open PR #${EXISTING_PR} already has identical tree; skipping duplicate force-push."
+            exit 0
+          fi
+
+          git push --force-with-lease origin "${BRANCH}"
+
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --body-file /tmp/version-bump-summary.md
+            echo "Updated existing version bump PR #${EXISTING_PR}"
+          else
+            gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(adapters): update contender versions" \
+              --body-file /tmp/version-bump-summary.md
+          fi

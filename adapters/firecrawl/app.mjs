@@ -356,6 +356,7 @@ async function main() {
     supportsScreenshots: true,
     cgroupScope: "stack_cgroup",
     extraCgroupPaths: parseSidecarCgroupPaths(),
+    toolVersion: process.env.FIRECRAWL_VERSION || "",
   });
 }
 

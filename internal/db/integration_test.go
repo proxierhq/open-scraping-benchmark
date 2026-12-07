@@ -103,13 +103,13 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	pool := openDisposableTestPool(t, dsn)
 
-	// 1. Migrations 0001-0004 + idempotency.
+	// 1. Migrations 0001-0007 + idempotency.
 	applied, err := db.Migrate(ctx, pool)
 	if err != nil {
 		t.Fatalf("db.Migrate #1: %v", err)
 	}
-	if applied < 4 {
-		t.Fatalf("applied migrations = %d, want >= 4", applied)
+	if applied < 7 {
+		t.Fatalf("applied migrations = %d, want >= 7", applied)
 	}
 	applied2, err := db.Migrate(ctx, pool)
 	if err != nil {
@@ -163,6 +163,38 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	revertedCloak, err := store.UpdateContender(ctx, "cloakbrowser", db.ContenderPatch{LiveTestEnabled: &disableLive})
 	if err != nil || revertedCloak.LiveTestEnabled || !revertedCloak.Enabled {
 		t.Fatalf("UpdateContender(cloakbrowser, live_test_enabled=false) = (%+v, %v)", revertedCloak, err)
+	}
+
+	// Verify UpdateContenderInstalledVersion persists installed_version WITHOUT bumping updated_at
+	// (preserving the Live Test contender-change watermark invariant).
+	var pwBefore time.Time
+	for _, c := range listedContenders {
+		if c.Slug == "playwright" {
+			pwBefore = c.UpdatedAt
+			break
+		}
+	}
+	if err := store.UpdateContenderInstalledVersion(ctx, "playwright", "1.65.2"); err != nil {
+		t.Fatalf("UpdateContenderInstalledVersion: %v", err)
+	}
+	afterList, err := store.ListContenders(ctx, false)
+	if err != nil {
+		t.Fatalf("ListContenders after installed_version update: %v", err)
+	}
+	foundPW := false
+	for _, c := range afterList {
+		if c.Slug == "playwright" {
+			foundPW = true
+			if c.InstalledVersion == nil || *c.InstalledVersion != "1.65.2" {
+				t.Fatalf("playwright installed_version = %v, want 1.65.2", c.InstalledVersion)
+			}
+			if !c.UpdatedAt.Equal(pwBefore) {
+				t.Fatalf("UpdateContenderInstalledVersion mutated updated_at (%v -> %v)", pwBefore, c.UpdatedAt)
+			}
+		}
+	}
+	if !foundPW {
+		t.Fatal("playwright contender missing after UpdateContenderInstalledVersion")
 	}
 
 	// Verify AdmitLiveTest persists roster_slugs and scopes 24h host cache by exact roster.
@@ -1272,8 +1304,22 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 		{ContenderSlug: cFastHighMem, Verdict: "blocked", TimingMS: 300, PeakMemoryMB: &memHigh},
 		{ContenderSlug: cFastHighMem, Verdict: "pass", TimingMS: 300, PeakMemoryMB: &memHigh},
 	})
+	runVerTop := "1.65.2"
+	for i := range rollups {
+		if rollups[i].ContenderSlug == cTopSuccess {
+			rollups[i].InstalledVersion = &runVerTop
+		}
+	}
 	if err := store.SaveRunRollups(ctx, dailyRun.ID, rollups); err != nil {
 		t.Fatalf("SaveRunRollups: %v", err)
+	}
+	// Update catalog version AFTER saving rollups to confirm per-run version takes precedence.
+	if err := store.UpdateContenderInstalledVersion(ctx, cTopSuccess, "1.66.0"); err != nil {
+		t.Fatalf("UpdateContenderInstalledVersion(%s): %v", cTopSuccess, err)
+	}
+	runVersions, err := store.ListRunInstalledVersions(ctx, dailyRun.ID)
+	if err != nil || runVersions[cTopSuccess] != runVerTop {
+		t.Fatalf("ListRunInstalledVersions = (%+v, %v), want %s=%s", runVersions, err, cTopSuccess, runVerTop)
 	}
 	if err := store.MarkRunCompleted(ctx, dailyRun.ID, time.Now().UTC()); err != nil {
 		t.Fatalf("MarkRunCompleted: %v", err)
@@ -1320,9 +1366,20 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 	if !slices.Equal(gotSlugs, wantSlugs) {
 		t.Fatalf("unfiltered contender order = %v, want %v", gotSlugs, wantSlugs)
 	}
-	// cTopSuccess rollup in matrix must count only the 2 active deduplicated cells (not disabled target or stale retry).
+	// cTopSuccess rollup in matrix must count only the 2 active deduplicated cells (not disabled target or stale retry)
+	// and preserve the run-scoped installed_version (1.65.2) even after a later catalog update (1.66.0).
 	if fullMat.Contenders[0].TotalAttempts != 2 || fullMat.Contenders[0].PassCount != 2 || fullMat.Contenders[0].SuccessRate != 100 {
 		t.Fatalf("cTopSuccess matrix rollup = %+v, want 2/2 pass (100%%) from visible active cells only", fullMat.Contenders[0])
+	}
+	if fullMat.Contenders[0].InstalledVersion == nil || *fullMat.Contenders[0].InstalledVersion != runVerTop {
+		t.Fatalf("cTopSuccess matrix installed_version = %v, want %q", fullMat.Contenders[0].InstalledVersion, runVerTop)
+	}
+	board, err := store.LatestDailyLeaderboard(ctx, "", "")
+	if err != nil || board == nil || len(board.Rows) == 0 {
+		t.Fatalf("LatestDailyLeaderboard = (%+v, %v)", board, err)
+	}
+	if board.Rows[0].ContenderSlug != cTopSuccess || board.Rows[0].InstalledVersion == nil || *board.Rows[0].InstalledVersion != runVerTop {
+		t.Fatalf("LatestDailyLeaderboard top row installed_version = %v, want %q", board.Rows[0].InstalledVersion, runVerTop)
 	}
 	if len(fullMat.Domains) != 2 || len(fullMat.Cells) != 6 {
 		t.Fatalf("domains=%d cells=%d, want 2 and 6", len(fullMat.Domains), len(fullMat.Cells))

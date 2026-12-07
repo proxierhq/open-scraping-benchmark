@@ -45,8 +45,10 @@ jobs:
       - name: Go build
         run: go build ./...
 
-      - name: Python adapter runtime tests
-        run: python3 -m unittest adapters/_shared/test_py_runtime.py
+      - name: Python adapter runtime & version checker tests
+        run: |
+          python3 -m unittest adapters/_shared/test_py_runtime.py
+          python3 -m unittest scripts/test_check_contender_versions.py
 
       - name: Node adapter runtime tests
         run: node --test adapters/_shared/test_node_runtime.mjs adapters/firecrawl/test_firecrawl_proxy.mjs

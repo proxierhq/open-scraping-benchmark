@@ -2,7 +2,10 @@
 
 FROM node:22-bookworm-slim
 
+ARG FIRECRAWL_VERSION=v2.8.0
+
 ENV NODE_ENV=production \
+    FIRECRAWL_VERSION=${FIRECRAWL_VERSION} \
     FIRECRAWL_API_URL=http://firecrawl-api:3002 \
     ADAPTER_BIND_ADDR=:8090
 

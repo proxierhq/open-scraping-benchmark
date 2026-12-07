@@ -7,6 +7,7 @@ import net from "node:net";
 import puppeteer from "puppeteer-core";
 import {
   filterHeadersSubset,
+  resolveCommandVersion,
   serveAdapter,
 } from "./_shared/node_runtime.mjs";
 
@@ -115,4 +116,7 @@ serveAdapter({
   adapterSlug: "lightpanda",
   scrapeFn: scrape,
   supportsScreenshots: false,
+  toolVersion: resolveCommandVersion(LIGHTPANDA_BIN, ["version"], {
+    fallback: process.env.LIGHTPANDA_VERSION || "",
+  }),
 });

@@ -556,3 +556,83 @@ func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
 }
+
+type versionManifestUpdate struct {
+	Type    string `json:"type"`
+	File    string `json:"file"`
+	Package string `json:"package"`
+	Arg     string `json:"arg"`
+}
+
+type versionManifestEntry struct {
+	Slug          string                  `json:"slug"`
+	Source        string                  `json:"source"`
+	Package       string                  `json:"package"`
+	Repo          string                  `json:"repo"`
+	Frozen        bool                    `json:"frozen"`
+	FrozenVersion string                  `json:"frozen_version"`
+	Updates       []versionManifestUpdate `json:"updates"`
+}
+
+func TestAdapterVersionsManifestIntegrity(t *testing.T) {
+	root := repoRoot(t)
+
+	seedBytes, err := os.ReadFile(filepath.Join(root, "seeds", "contenders.json"))
+	if err != nil {
+		t.Fatalf("read seeds/contenders.json: %v", err)
+	}
+	var seeds []contenderSeed
+	if err := json.Unmarshal(seedBytes, &seeds); err != nil {
+		t.Fatalf("decode seeds/contenders.json: %v", err)
+	}
+
+	verBytes, err := os.ReadFile(filepath.Join(root, "adapters", "versions.json"))
+	if err != nil {
+		t.Fatalf("read adapters/versions.json: %v", err)
+	}
+	var entries []versionManifestEntry
+	if err := json.Unmarshal(verBytes, &entries); err != nil {
+		t.Fatalf("decode adapters/versions.json: %v", err)
+	}
+	if len(entries) != len(seeds) {
+		t.Fatalf("adapters/versions.json entries = %d, want %d", len(entries), len(seeds))
+	}
+
+	bySlug := make(map[string]versionManifestEntry, len(entries))
+	for _, e := range entries {
+		if _, dup := bySlug[e.Slug]; dup {
+			t.Fatalf("duplicate slug %q in adapters/versions.json", e.Slug)
+		}
+		bySlug[e.Slug] = e
+
+		switch e.Source {
+		case "pypi", "npm", "os_package":
+			if strings.TrimSpace(e.Package) == "" {
+				t.Errorf("%s (%s) missing package name", e.Slug, e.Source)
+			}
+		case "github_release":
+			if !strings.Contains(e.Repo, "/") {
+				t.Errorf("%s (github_release) invalid repo %q", e.Slug, e.Repo)
+			}
+		default:
+			t.Errorf("%s has unsupported source %q", e.Slug, e.Source)
+		}
+
+		for _, u := range e.Updates {
+			if !fileExists(filepath.Join(root, u.File)) {
+				t.Errorf("%s update target file does not exist: %s", e.Slug, u.File)
+			}
+		}
+	}
+
+	for _, s := range seeds {
+		if _, ok := bySlug[s.Slug]; !ok {
+			t.Errorf("seeded contender %q missing from adapters/versions.json", s.Slug)
+		}
+	}
+
+	cloak, ok := bySlug["cloakbrowser"]
+	if !ok || !cloak.Frozen || cloak.FrozenVersion != "0.6.5" {
+		t.Fatalf("cloakbrowser must remain strictly frozen at 0.6.5 in adapters/versions.json, got %+v", cloak)
+	}
+}

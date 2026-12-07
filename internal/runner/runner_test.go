@@ -216,6 +216,34 @@ func (m *memRunStore) SaveRunRollups(_ context.Context, runID string, rollups []
 	return nil
 }
 
+func (m *memRunStore) UpdateContenderInstalledVersion(_ context.Context, slug, version string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return nil
+	}
+	for i := range m.contenders {
+		if m.contenders[i].Slug == slug {
+			cp := v
+			m.contenders[i].InstalledVersion = &cp
+		}
+	}
+	return nil
+}
+
+func (m *memRunStore) ListRunInstalledVersions(_ context.Context, runID string) (map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string)
+	for _, r := range m.rollups[runID] {
+		if r.InstalledVersion != nil && strings.TrimSpace(*r.InstalledVersion) != "" {
+			out[r.ContenderSlug] = strings.TrimSpace(*r.InstalledVersion)
+		}
+	}
+	return out, nil
+}
+
 func (m *memRunStore) EnqueueJob(_ context.Context, jobType, runID string, _ any, maxAttempts int) (*db.Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -487,6 +515,10 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) 
 func TestRunnerIdempotentResumeOnRetryProducesZeroDuplicatesAndExactRollups(t *testing.T) {
 	var scrapeCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			return
+		}
 		scrapeCalls.Add(1)
 		var req adapter.ScrapeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -568,6 +600,10 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 	webpB64 := base64.StdEncoding.EncodeToString(makeValidWebPBytes())
 	var gotProxyURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			return
+		}
 		var req adapter.ScrapeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		gotProxyURL = req.ProxyURL
@@ -1358,6 +1394,10 @@ func TestRunnerDailyRunSSRFBlocklistAndEgressProxyEnforcement(t *testing.T) {
 			scrapedURLs []string
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+				return
+			}
 			var req adapter.ScrapeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
@@ -1694,5 +1734,131 @@ func TestRunnerLiveTestZeroRosterFailsAndPersistedRosterSurvivesRetry(t *testing
 	}
 	if len(storeRetry.attempts) != 1 || storeRetry.attempts[0].ContenderSlug != "playwright" {
 		t.Fatalf("retry mixed rosters: attempts = %+v, want strictly [playwright]", storeRetry.attempts)
+	}
+}
+
+func TestRunnerProbesAdapterInstalledVersionAndPublishesSnapshot(t *testing.T) {
+	var pwHealthHits atomic.Int32
+	pwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			pwHealthHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "v1.65.2",
+			})
+			return
+		}
+		mem := 120.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     90,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer pwSrv.Close()
+
+	// Second adapter returns 500 on /healthz to prove version probing is best-effort
+	// and falls back cleanly to catalog installed_version without failing the run.
+	scraplingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		mem := 85.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     110,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer scraplingSrv.Close()
+
+	store := newMemRunStore()
+	runID := "55555555-5555-5555-5555-555555555555"
+	fallbackVer := "0.5.2"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+		{Slug: "scrapling", DisplayName: "Scrapling", Kind: "stealth_browser", Enabled: true, InstalledVersion: &fallbackVer},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "a.example.org", URL: "https://a.example.org/", Enabled: true},
+		{ID: 2, Domain: "b.example.org", URL: "https://b.example.org/", Enabled: true},
+	}
+
+	pub := &captureSnapshotPublisher{}
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL: func(c db.Contender) string {
+			if c.Slug == "playwright" {
+				return pwSrv.URL
+			}
+			return scraplingSrv.URL
+		},
+		LiveEgressProxy:   &stubLiveEgressProxy{},
+		VerdictEngine:     verdict.NewEngine(nil),
+		SnapshotPublisher: pub,
+		RunnerMode:        "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if got := pwHealthHits.Load(); got != 1 {
+		t.Fatalf("playwright /healthz hits = %d, want 1 (probed once per contender per run)", got)
+	}
+	// Catalog contender installed_version must be updated with normalized "1.65.2".
+	if store.contenders[0].InstalledVersion == nil || *store.contenders[0].InstalledVersion != "1.65.2" {
+		t.Fatalf("playwright catalog InstalledVersion = %v, want 1.65.2", store.contenders[0].InstalledVersion)
+	}
+	// Rollups must capture probed "1.65.2" for playwright and fallback "0.5.2" for scrapling.
+	rollupVer := make(map[string]string)
+	for _, ro := range store.rollups[runID] {
+		if ro.InstalledVersion != nil {
+			rollupVer[ro.ContenderSlug] = *ro.InstalledVersion
+		}
+	}
+	if rollupVer["playwright"] != "1.65.2" || rollupVer["scrapling"] != "0.5.2" {
+		t.Fatalf("saved rollup installed_versions = %+v, want playwright=1.65.2 scrapling=0.5.2", rollupVer)
+	}
+
+	// Simulate a later catalog upgrade before snapshot publishing: ExecuteSnapshot must
+	// still emit this run's persisted version ("1.65.2"), not the newer catalog version.
+	newerCatalog := "1.66.0"
+	store.contenders[0].InstalledVersion = &newerCatalog
+	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteSnapshot: %v", err)
+	}
+	if len(pub.snaps) != 1 {
+		t.Fatalf("published snapshots = %d, want 1", len(pub.snaps))
+	}
+	snapVer := make(map[string]string)
+	for _, cs := range pub.snaps[0].Contenders {
+		if cs.InstalledVersion != nil {
+			snapVer[cs.ContenderSlug] = *cs.InstalledVersion
+		}
+	}
+	if snapVer["playwright"] != "1.65.2" || snapVer["scrapling"] != "0.5.2" {
+		t.Fatalf("snapshot installed_versions = %+v, want playwright=1.65.2 scrapling=0.5.2", snapVer)
 	}
 }

@@ -1013,19 +1013,20 @@ func (s *Store) SaveRunRollups(ctx context.Context, runID string, rollups []metr
 	for _, r := range rollups {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO bench.run_contender_rollups (
-				run_id, contender_slug,
+				run_id, contender_slug, installed_version,
 				total_attempts, pass_count, blocked_count, error_count,
 				success_rate, latency_p50_ms, latency_p95_ms,
 				memory_p50_mb, memory_p95_mb
 			) VALUES (
-				$1::uuid, $2,
-				$3, $4, $5, $6,
-				$7, $8, $9,
-				$10, $11
+				$1::uuid, $2, $3,
+				$4, $5, $6, $7,
+				$8, $9, $10,
+				$11, $12
 			)
 		`,
 			runID,
 			r.ContenderSlug,
+			r.InstalledVersion,
 			r.TotalAttempts,
 			r.PassCount,
 			r.BlockedCount,
@@ -1044,4 +1045,40 @@ func (s *Store) SaveRunRollups(ctx context.Context, runID string, rollups []metr
 		return fmt.Errorf("commit save rollups tx: %w", err)
 	}
 	return nil
+}
+
+// ListRunInstalledVersions returns contender_slug -> installed_version recorded
+// on bench.run_contender_rollups for runID.
+func (s *Store) ListRunInstalledVersions(ctx context.Context, runID string) (map[string]string, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("db store pool is nil")
+	}
+	if !IsValidUUID(runID) {
+		return nil, fmt.Errorf("%w: invalid run_id", ErrInvalidInput)
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT contender_slug, installed_version
+		FROM bench.run_contender_rollups
+		WHERE run_id = $1::uuid
+		  AND installed_version IS NOT NULL
+	`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("list run installed versions for %s: %w", runID, err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var slug, ver string
+		if err := rows.Scan(&slug, &ver); err != nil {
+			return nil, fmt.Errorf("scan run installed version: %w", err)
+		}
+		if trimmed := strings.TrimSpace(ver); trimmed != "" {
+			out[slug] = trimmed
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate run installed versions: %w", err)
+	}
+	return out, nil
 }

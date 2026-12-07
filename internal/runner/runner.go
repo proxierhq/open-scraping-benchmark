@@ -375,9 +375,10 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 	}
 
 	var (
-		mu            sync.Mutex
-		firstFatalErr error
-		wg            sync.WaitGroup
+		mu               sync.Mutex
+		firstFatalErr    error
+		observedVersions = make(map[string]string, len(contenders))
+		wg               sync.WaitGroup
 	)
 
 	// Concurrency invariant: exactly 1 goroutine per enabled contender slug,
@@ -416,6 +417,24 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					})
 				}
 			}
+
+			// Probe GET /healthz once per contender after its attempts complete cleanly
+			// to capture the exact runtime-installed tool version (best-effort; never
+			// contacts adapters when egress setup fails closed).
+			if ctx.Err() == nil {
+				if ver := r.probeAdapterVersion(ctx, baseURL); ver != "" {
+					mu.Lock()
+					observedVersions[contender.Slug] = ver
+					mu.Unlock()
+					if updater, ok := r.store.(interface {
+						UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
+					}); ok {
+						if updErr := updater.UpdateContenderInstalledVersion(ctx, contender.Slug, ver); updErr != nil && r.logger != nil {
+							r.logger.Printf("runner: record installed_version for %s: %v", contender.Slug, updErr)
+						}
+					}
+				}
+			}
 		}()
 	}
 
@@ -434,7 +453,23 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 	if err != nil {
 		return fmt.Errorf("runner: load persisted attempts for rollups %s: %w", run.ID, err)
 	}
+	contenderFallbackVersions := make(map[string]string, len(contenders))
+	for _, c := range contenders {
+		if c.InstalledVersion != nil && strings.TrimSpace(*c.InstalledVersion) != "" {
+			contenderFallbackVersions[c.Slug] = strings.TrimSpace(*c.InstalledVersion)
+		}
+	}
 	rollups := rollupsFromAttempts(persistedAttempts)
+	for i := range rollups {
+		slug := rollups[i].ContenderSlug
+		if ver := observedVersions[slug]; ver != "" {
+			v := ver
+			rollups[i].InstalledVersion = &v
+		} else if ver := contenderFallbackVersions[slug]; ver != "" {
+			v := ver
+			rollups[i].InstalledVersion = &v
+		}
+	}
 	if err := r.store.SaveRunRollups(ctx, run.ID, rollups); err != nil {
 		return fmt.Errorf("runner: save rollups for %s: %w", run.ID, err)
 	}
@@ -494,6 +529,18 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 		return fmt.Errorf("runner snapshot: list persisted attempts for %s: %w", run.ID, err)
 	}
 	rollups := rollupsFromAttempts(persistedAttempts)
+	if versionLoader, ok := r.store.(interface {
+		ListRunInstalledVersions(ctx context.Context, runID string) (map[string]string, error)
+	}); ok {
+		if runVersions, loadErr := versionLoader.ListRunInstalledVersions(ctx, run.ID); loadErr == nil {
+			for i := range rollups {
+				if ver := runVersions[rollups[i].ContenderSlug]; ver != "" {
+					v := ver
+					rollups[i].InstalledVersion = &v
+				}
+			}
+		}
+	}
 
 	snapDBAttempts, err := r.store.ListSnapshotAttemptsByRun(ctx, run.ID)
 	if err != nil {
@@ -865,6 +912,10 @@ func buildDailySnapshot(
 	summaries := make([]snapshot.ContenderSummary, 0, len(rollups))
 	for _, r := range rollups {
 		c := metaBySlug[r.ContenderSlug]
+		if r.InstalledVersion == nil && c.InstalledVersion != nil && strings.TrimSpace(*c.InstalledVersion) != "" {
+			v := strings.TrimSpace(*c.InstalledVersion)
+			r.InstalledVersion = &v
+		}
 		summaries = append(summaries, snapshot.ContenderSummary{
 			ContenderRollup: r,
 			DisplayName:     c.DisplayName,
@@ -902,6 +953,22 @@ func nonEmptyPtr(s string) *string {
 		return nil
 	}
 	return &t
+}
+
+func (r *Runner) probeAdapterVersion(ctx context.Context, baseURL string) string {
+	prober, ok := r.adapterClient.(interface {
+		HealthInfo(ctx context.Context, baseURL string) (*adapter.HealthResponse, error)
+	})
+	if !ok || strings.TrimSpace(baseURL) == "" {
+		return ""
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	info, err := prober.HealthInfo(probeCtx, baseURL)
+	if err != nil || info == nil {
+		return ""
+	}
+	return adapter.NormalizeToolVersion(info.ToolVersion)
 }
 
 func scrubPotentialSecret(msg, secret string) string {

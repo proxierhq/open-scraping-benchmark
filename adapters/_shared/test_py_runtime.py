@@ -524,6 +524,36 @@ class PyRuntimeTest(unittest.TestCase):
         self.assertEqual(cdp.main_status, 403)
         self.assertEqual(cdp.main_headers, {"server": "cloudflare"})
 
+    def test_healthz_reports_normalized_tool_version(self) -> None:
+        from _shared.py_runtime import normalize_tool_version, resolve_command_version
+
+        self.assertEqual(normalize_tool_version("v0.6.5\n"), "0.6.5")
+        self.assertEqual(normalize_tool_version("V1.65.2"), "1.65.2")
+        self.assertEqual(resolve_command_version(["python3", "--version"]).count(".") >= 1, True)
+
+        def ok_scrape(req: ScrapeRequest) -> ScrapeResult:
+            return ScrapeResult(http_status=200, final_url=req.url, html="<p>ok</p>")
+
+        srv = AdapterServer(
+            ("127.0.0.1", 0),
+            adapter_slug="version-test",
+            scrape_fn=ok_scrape,
+            cgroup_paths=("/nonexistent/cgroup",),
+            tool_version="v1.2.3",
+        )
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body, {"status": "ok", "adapter": "version-test", "tool_version": "1.2.3"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
