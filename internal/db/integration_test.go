@@ -899,6 +899,30 @@ func TestAdmitLiveTestConcurrencyIntegration(t *testing.T) {
 	}
 	store := db.NewStore(pool)
 
+	// (0) Zero eligible live-test contenders -> AdmitLiveTest fails closed with ErrLiveTestUnavailable.
+	emptyURL := "https://zero-roster.example.com/"
+	if _, err := store.AdmitLiveTest(ctx, db.AdmitLiveTestParams{
+		Run: db.Run{
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+			TargetURL:      &emptyURL,
+		},
+		NormalizedHost: "zero-roster.example.com",
+		CacheSince:     time.Now().UTC().Add(-24 * time.Hour),
+		MaxConcurrent:  2,
+	}); !errors.Is(err, db.ErrLiveTestUnavailable) {
+		t.Fatalf("AdmitLiveTest with 0 contenders error = %v, want ErrLiveTestUnavailable", err)
+	}
+
+	// Seed contenders so the concurrency tests execute with the canonical 18 live-test-enabled roster.
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, nil); err != nil {
+		t.Fatalf("seed.UpsertAll contenders: %v", err)
+	}
+
 	// (a) Simultaneous AdmitLiveTest goroutines for the SAME host -> strictly 1 created + N-1 cache hits.
 	const sameHostWorkers = 6
 	var (
