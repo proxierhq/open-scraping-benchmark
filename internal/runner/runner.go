@@ -642,6 +642,12 @@ func (r *Runner) executeAttempt(
 	resp, scrapeErr := r.adapterClient.Scrape(ctx, baseURL, scrapeReq)
 	elapsedMS := int(time.Since(start).Milliseconds())
 
+	if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok && adapterProxyURL != "" {
+		if infraErr := checker.SessionInfraError(adapterProxyURL); infraErr != nil {
+			return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
+		}
+	}
+
 	if scrapeErr != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()

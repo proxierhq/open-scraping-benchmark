@@ -1451,6 +1451,138 @@ func TestRunnerDailyRunSSRFBlocklistAndEgressProxyEnforcement(t *testing.T) {
 				store.attempts[0].TargetURL, store.attempts[1].TargetURL, storedURL1, storedURL2)
 		}
 	})
+
+	t.Run("egress proxy DNS outage during scrape fails attempt instead of persisting synthetic 503", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://outage-redirect.example.com/next", http.StatusFound)
+		}))
+		defer origin.Close()
+		originAddr := strings.TrimPrefix(origin.URL, "http://")
+
+		dnsOutageErr := &net.DNSError{
+			Err:       "i/o timeout",
+			Name:      "outage-redirect.example.com",
+			IsTimeout: true,
+		}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: mixedResolver{
+				ips: map[string][]net.IPAddr{
+					"start.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+				errs: map[string]error{
+					"outage-redirect.example.com": dnsOutageErr,
+				},
+			},
+		})
+
+		egressSrv, err := egressproxy.NewServer(egressproxy.Options{
+			Validator:          validator,
+			RequireSessionAuth: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:80" {
+					return (&net.Dialer{}).DialContext(ctx, network, originAddr)
+				}
+				return nil, errors.New("unexpected dial: " + addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+			t.Fatalf("egressproxy.Start: %v", err)
+		}
+		defer func() { _ = egressSrv.Close(context.Background()) }()
+
+		// Adapter fetches the target through the egress proxy session URL and returns
+		// whatever HTTP status the egress proxy replied with (503 during DNS outage).
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad req", http.StatusBadRequest)
+				return
+			}
+			parsedProxy, err := url.Parse(req.ProxyURL)
+			if err != nil {
+				http.Error(w, "bad proxy", http.StatusBadRequest)
+				return
+			}
+			hc := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			resp, err := hc.Get(req.URL)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			_ = resp.Body.Close()
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus: resp.StatusCode,
+				FinalURL:   req.URL,
+				TimingMS:   25,
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "start.example.com", URL: "http://start.example.com/start", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			Validator:       validator,
+			LiveEgressProxy: egressSrv,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		execErr := r.ExecuteRun(context.Background(), runID)
+		if execErr == nil {
+			t.Fatal("expected ExecuteRun to fail on egress redirect DNS outage instead of persisting a synthetic 503")
+		}
+		if !errors.Is(execErr, ssrf.ErrDNSResolutionFailed) {
+			t.Fatalf("ExecuteRun error = %v, want wrapped ssrf.ErrDNSResolutionFailed", execErr)
+		}
+		if len(store.attempts) != 0 {
+			t.Fatalf("persisted attempts = %d (%+v), want 0 on egress DNS outage", len(store.attempts), store.attempts)
+		}
+	})
+}
+
+type mixedResolver struct {
+	ips  map[string][]net.IPAddr
+	errs map[string]error
+}
+
+func (r mixedResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	h := strings.ToLower(host)
+	if err, ok := r.errs[h]; ok {
+		return nil, err
+	}
+	if addrs, ok := r.ips[h]; ok {
+		return addrs, nil
+	}
+	return nil, errors.New("host not found")
 }
 
 type failingLiveEgressProxy struct {

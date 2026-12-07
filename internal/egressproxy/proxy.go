@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -56,6 +57,16 @@ type Options struct {
 type sessionEntry struct {
 	token            string
 	upstreamProxyURL string
+	infraErr         error
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader io.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
 }
 
 // Server is an SSRF-enforcing HTTP/HTTPS CONNECT forward proxy that validates
@@ -71,6 +82,8 @@ type Server struct {
 	upstreamDialContext ssrf.DialContextFunc
 	dialTimeout         time.Duration
 	logger              *log.Logger
+	upstreamTLSRootCAs  *x509.CertPool
+	originTLSRootCAs    *x509.CertPool
 
 	mu       sync.RWMutex
 	sessions map[string]sessionEntry
@@ -232,10 +245,42 @@ func (s *Server) RegisterSession(upstreamProxyURL string) (proxyURL string, clea
 	return proxyURL, cleanup, nil
 }
 
+// SessionInfraError returns any resolver/infrastructure error recorded during
+// an active egress proxy session (e.g., DNS outage during redirect validation),
+// allowing callers to retry the job rather than persisting a synthetic block.
+func (s *Server) SessionInfraError(proxyURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || parsed.User == nil {
+		return nil
+	}
+	token, ok := parsed.User.Password()
+	if !ok || token == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if entry, exists := s.sessions[token]; exists {
+		return entry.infraErr
+	}
+	return nil
+}
+
+func (s *Server) recordSessionInfraError(token string, err error) {
+	if token == "" || err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, exists := s.sessions[token]; exists && entry.infraErr == nil {
+		entry.infraErr = err
+		s.sessions[token] = entry
+	}
+}
+
 // ServeHTTP enforces optional session authentication and SSRF destination
 // validation for both HTTPS CONNECT tunnels and plain HTTP proxy requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	upstreamURL, ok := s.authenticate(r)
+	token, upstreamURL, ok := s.authenticate(r)
 	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="proxier-egress"`)
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
@@ -243,13 +288,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodConnect {
-		s.handleConnect(w, r, upstreamURL)
+		s.handleConnect(w, r, token, upstreamURL)
 		return
 	}
-	s.handleHTTP(w, r, upstreamURL)
+	s.handleHTTP(w, r, token, upstreamURL)
 }
 
-func (s *Server) authenticate(r *http.Request) (upstreamURL string, ok bool) {
+func (s *Server) authenticate(r *http.Request) (sessionToken, upstreamURL string, ok bool) {
 	authHeader := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
 	if authHeader != "" {
 		if token, parsed := parseBasicProxyToken(authHeader); parsed {
@@ -258,22 +303,22 @@ func (s *Server) authenticate(r *http.Request) (upstreamURL string, ok bool) {
 			s.mu.RUnlock()
 			if exists && subtle.ConstantTimeCompare([]byte(entry.token), []byte(token)) == 1 {
 				if entry.upstreamProxyURL != "" {
-					return entry.upstreamProxyURL, true
+					return token, entry.upstreamProxyURL, true
 				}
-				return s.defaultUpstreamURL, true
+				return token, s.defaultUpstreamURL, true
 			}
 			if s.requireSessionAuth {
-				return "", false
+				return "", "", false
 			}
 		} else if s.requireSessionAuth {
-			return "", false
+			return "", "", false
 		}
 	}
 
 	if s.requireSessionAuth {
-		return "", false
+		return "", "", false
 	}
-	return s.defaultUpstreamURL, true
+	return "", s.defaultUpstreamURL, true
 }
 
 func parseBasicProxyToken(headerVal string) (string, bool) {
@@ -292,7 +337,7 @@ func parseBasicProxyToken(headerVal string) (string, bool) {
 	return pass, true
 }
 
-func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, upstreamProxyURL string) {
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionToken, upstreamProxyURL string) {
 	authority := strings.TrimSpace(r.Host)
 	if authority == "" {
 		authority = strings.TrimSpace(r.RequestURI)
@@ -311,6 +356,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, upstreamP
 
 	addrs, err := s.validator.ValidateHost(r.Context(), normalizedHost)
 	if err != nil || len(addrs) == 0 {
+		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
+			s.recordSessionInfraError(sessionToken, err)
+			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
 		return
 	}
@@ -377,7 +427,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, upstreamP
 	<-done
 }
 
-func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProxyURL string) {
+func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken, upstreamProxyURL string) {
 	if r.URL == nil || (r.URL.Scheme != "http" && r.URL.Scheme != "https") {
 		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
 		return
@@ -385,6 +435,11 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 
 	target, addrs, err := s.validator.ValidateURL(r.Context(), r.URL.String())
 	if err != nil || len(addrs) == 0 {
+		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
+			s.recordSessionInfraError(sessionToken, err)
+			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
 		return
 	}
@@ -407,10 +462,12 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 	outReq.Host = hostHeader
 	stripHopByHopHeaders(outReq.Header)
 
+	pinnedAddrs := append([]netip.Addr(nil), addrs...)
+	targetPort := target.Port
+
 	var tr *http.Transport
 	if upstreamProxyURL != "" {
-		parsedUpstream, parseErr := parseUpstreamProxyURL(upstreamProxyURL)
-		if parseErr != nil {
+		if _, parseErr := parseUpstreamProxyURL(upstreamProxyURL); parseErr != nil {
 			http.Error(w, "upstream proxy misconfigured", http.StatusBadGateway)
 			return
 		}
@@ -418,19 +475,32 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 		if strings.EqualFold(parsedTarget.Scheme, "https") {
 			tlsCfg = &tls.Config{
 				ServerName: target.Host,
+				RootCAs:    s.originTLSRootCAs,
 				MinVersion: tls.VersionTLS12,
 			}
 		}
+		// Tunnel both plain HTTP and absolute-form HTTPS requests via upstream
+		// CONNECT to the locally validated IP. That way:
+		//  1. Upstream proxy TLS uses its own ServerName inside dialUpstreamConnect.
+		//  2. The upstream proxy cannot re-resolve the hostname.
+		//  3. The origin receives the exact original HTTP Host header and TLS SNI.
 		tr = &http.Transport{
-			Proxy:              http.ProxyURL(parsedUpstream),
-			DialContext:        s.upstreamDialContext,
+			Proxy: nil,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				conn, br, dialErr := s.dialUpstreamConnectPinned(ctx, upstreamProxyURL, pinnedAddrs, targetPort)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				if br != nil && br.Buffered() > 0 {
+					return &bufferedConn{Conn: conn, reader: br}, nil
+				}
+				return conn, nil
+			},
 			TLSClientConfig:    tlsCfg,
 			DisableKeepAlives:  true,
 			DisableCompression: true,
 		}
 	} else {
-		pinnedAddrs := append([]netip.Addr(nil), addrs...)
-		targetPort := target.Port
 		tr = &http.Transport{
 			Proxy: nil,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -442,53 +512,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 	}
 	defer tr.CloseIdleConnections()
 
-	var resp *http.Response
-	if upstreamProxyURL != "" {
-		canRetryBody := r.Body == nil || r.Body == http.NoBody
-		var lastErr error
-		for i, ip := range addrs {
-			if valErr := ssrf.ValidateAddr(ip); valErr != nil {
-				http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
-				return
-			}
-			pinnedHost := net.JoinHostPort(ip.String(), target.Port)
-			pinnedURL := *parsedTarget
-			pinnedURL.Host = pinnedHost
-			if strings.EqualFold(pinnedURL.Scheme, "http") {
-				// Go's net/http Request.WriteProxy overwrites the proxy request-URI host
-				// with req.Host unless URL.Opaque is set. Setting Opaque to "//<ip>:<port><path>"
-				// sends the pinned IP in the absolute-form proxy request line while keeping
-				// the original target hostname in the Host header.
-				escapedPath := pinnedURL.EscapedPath()
-				if escapedPath == "" {
-					escapedPath = "/"
-				}
-				pinnedURL.Opaque = "//" + pinnedHost + escapedPath
-			}
-
-			attemptReq := outReq
-			if i > 0 {
-				attemptReq = r.Clone(r.Context())
-				attemptReq.RequestURI = ""
-				stripHopByHopHeaders(attemptReq.Header)
-			}
-			attemptReq.URL = &pinnedURL
-			attemptReq.Host = hostHeader
-
-			resp, err = tr.RoundTrip(attemptReq)
-			if err == nil {
-				lastErr = nil
-				break
-			}
-			lastErr = err
-			if !canRetryBody {
-				break
-			}
-		}
-		err = lastErr
-	} else {
-		resp, err = tr.RoundTrip(outReq)
-	}
+	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
@@ -505,6 +529,11 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 			if loc := strings.TrimSpace(locs[0]); loc != "" {
 				validated, _, redirErr := s.validator.ResolveAndValidateRedirect(r.Context(), target.URL, loc, 1)
 				if redirErr != nil {
+					if errors.Is(redirErr, ssrf.ErrDNSResolutionFailed) {
+						s.recordSessionInfraError(sessionToken, redirErr)
+						http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
+						return
+					}
 					http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
 					return
 				}
@@ -592,6 +621,7 @@ func (s *Server) dialUpstreamConnect(ctx context.Context, upstreamProxyURL, targ
 	if strings.EqualFold(u.Scheme, "https") {
 		tlsConn := tls.Client(conn, &tls.Config{
 			ServerName: u.Hostname(),
+			RootCAs:    s.upstreamTLSRootCAs,
 			MinVersion: tls.VersionTLS12,
 		})
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
