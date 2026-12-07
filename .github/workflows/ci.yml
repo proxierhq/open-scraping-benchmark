@@ -49,7 +49,7 @@ jobs:
         run: python3 -m unittest adapters/_shared/test_py_runtime.py
 
       - name: Node adapter runtime tests
-        run: node --test adapters/_shared/test_node_runtime.mjs
+        run: node --test adapters/_shared/test_node_runtime.mjs adapters/firecrawl/test_firecrawl_proxy.mjs
 
   postgres-integration:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

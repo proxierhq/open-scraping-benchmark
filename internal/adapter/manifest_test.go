@@ -441,15 +441,34 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		}
 	}
 
-	// Verify compose.adapters.yaml has no stray port bindings or host env_file references.
+	// Verify compose.adapters.yaml has no stray port bindings, host env_file references,
+	// or stale Firecrawl proxy env-var mismatches.
 	composeRawBytes, err := os.ReadFile(composePath)
 	if err != nil {
 		t.Fatalf("read compose.adapters.yaml: %v", err)
 	}
-	composeRaw := strings.ToLower(string(composeRawBytes))
-	for _, disallowed := range []string{"\n    ports:", "env_file:", "agents.md", "host.docker.internal"} {
-		if strings.Contains(composeRaw, disallowed) {
+	composeRaw := string(composeRawBytes)
+	composeLower := strings.ToLower(composeRaw)
+	for _, disallowed := range []string{
+		"\n    ports:",
+		"env_file:",
+		"agents.md",
+		"host.docker.internal",
+		"firecrawl_configured_proxy_url",
+		"firecrawl_proxy_router_url",
+	} {
+		if strings.Contains(composeLower, disallowed) {
 			t.Errorf("compose.adapters.yaml contains disallowed directive %q", disallowed)
+		}
+	}
+	for _, required := range []string{
+		"FIRECRAWL_PROXY_GATEWAY_BIND_ADDR:",
+		"FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL:",
+		"PROXY_SERVER: \"${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}\"",
+		"ALLOW_LOCAL_WEBHOOKS: \"true\"",
+	} {
+		if !strings.Contains(composeRaw, required) {
+			t.Errorf("compose.adapters.yaml missing required Firecrawl proxy wiring %q", required)
 		}
 	}
 }

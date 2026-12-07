@@ -79,8 +79,9 @@ services:
     environment:
       ADAPTER_BIND_ADDR: ":8090"
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
-      FIRECRAWL_CONFIGURED_PROXY_URL: "${FIRECRAWL_CONFIGURED_PROXY_URL:-}"
-      FIRECRAWL_PROXY_ROUTER_URL: "${FIRECRAWL_PROXY_ROUTER_URL:-}"
+      FIRECRAWL_PROXY_GATEWAY_BIND_ADDR: "${FIRECRAWL_PROXY_GATEWAY_BIND_ADDR:-:8091}"
+      FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL: "${FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL:-}"
+      FIRECRAWL_PROXY_GATEWAY_TOKEN: "${FIRECRAWL_PROXY_GATEWAY_TOKEN:-}"
       # Comma-separated cgroup memory.current paths under /host-cgroup for all
       # Firecrawl sidecars. When unset or any path is unreadable, the runtime
       # automatically downgrades memory_scope to container_cgroup.
@@ -152,7 +153,7 @@ services:
     restart: unless-stopped
     environment:
       PORT: "3000"
-      PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-}"
+      PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}"
       PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-}"
       PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-}"
     shm_size: 256m
@@ -180,6 +181,13 @@ services:
       POSTGRES_PASSWORD: "${FIRECRAWL_POSTGRES_PASSWORD:-postgres}"
       POSTGRES_DB: "${FIRECRAWL_POSTGRES_DB:-postgres}"
       PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
+      PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}"
+      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-}"
+      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-}"
+      # Required so Firecrawl's undici ProxyAgent can dial the internal Docker
+      # egress gateway (`adapter-firecrawl:8091`); SSRF + blocklist enforcement
+      # is performed upstream by go-engine's egressproxy on every destination.
+      ALLOW_LOCAL_WEBHOOKS: "true"
       USE_DB_AUTHENTICATION: "false"
     depends_on:
       firecrawl-redis:
