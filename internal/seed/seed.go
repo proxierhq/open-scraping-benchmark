@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Contender represents a single open-source scraping tool entry in seeds/contenders.json.
+// Contender represents a single scraping tool entry in seeds/contenders.json.
 type Contender struct {
 	Slug                string  `json:"slug"`
 	DisplayName         string  `json:"display_name"`

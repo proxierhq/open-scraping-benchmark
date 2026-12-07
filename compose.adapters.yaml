@@ -297,6 +297,7 @@ services:
 
   adapter-shardbrowser:
     image: proxier-adapter-shardbrowser:latest
+    pull_policy: build
     container_name: proxier-adapter-shardbrowser
     build:
       context: ./adapters
@@ -345,6 +346,7 @@ services:
 
   adapter-cloakbrowser:
     image: proxier-adapter-cloakbrowser:latest
+    pull_policy: build
     container_name: proxier-adapter-cloakbrowser
     build:
       context: ./adapters
