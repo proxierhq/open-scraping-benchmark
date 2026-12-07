@@ -158,10 +158,10 @@
     "headed": true,
     "supports_screenshots": true,
     "memory_scope": "container_cgroup",
-    "license": "MIT",
+    "license": "Proprietary (MIT launcher)",
     "repo_url": "https://github.com/ProxyShard/ShardBrowser",
     "version_pin": null,
-    "notes": null,
+    "notes": "Partially open source: MIT launcher; patched Chromium binary is closed-source (proprietary).",
     "enabled": true
   },
   {
@@ -188,10 +188,10 @@
     "headed": true,
     "supports_screenshots": true,
     "memory_scope": "container_cgroup",
-    "license": "MIT",
+    "license": "MIT / MPL-2.0",
     "repo_url": "https://github.com/oss-invisible/playwright",
     "version_pin": null,
-    "notes": null,
+    "notes": "MIT wrapper with MPL-2.0 patched Firefox binary and open C++ patches.",
     "enabled": true
   },
   {
@@ -263,10 +263,10 @@
     "headed": true,
     "supports_screenshots": true,
     "memory_scope": "container_cgroup",
-    "license": "MIT",
+    "license": "Proprietary (MIT wrapper)",
     "repo_url": "https://github.com/CloakHQ/CloakBrowser",
     "version_pin": "0.6.5",
-    "notes": "Pinned to 0.6.5 — the last keyless open-source release before mandatory license keys in 0.7.0+.",
+    "notes": "Partially open source: MIT wrapper, proprietary Chromium binary (CloakBrowser Binary License v1.3), pinned to 0.6.5 — the last keyless release before mandatory license keys in 0.7.0+.",
     "enabled": true
   },
   {

@@ -14,7 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xauth \
     && rm -rf /var/lib/apt/lists/*
 
-# Strictly pinned to cloakbrowser==0.6.5 (last keyless open-source release).
+# Strictly pinned to cloakbrowser==0.6.5 (last keyless release; MIT wrapper,
+# proprietary Chromium binary under CloakBrowser Binary License v1.3).
+# Listed solely as a build-time dependency per the Dependency Listing clause;
+# never publish or redistribute prebuilt CloakBrowser container images.
 COPY cloakbrowser/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt \
     && playwright install-deps chromium \

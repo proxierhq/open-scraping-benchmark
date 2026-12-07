@@ -288,7 +288,8 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		})
 	}
 
-	// Verify cloakbrowser is strictly pinned to 0.6.5 (last keyless open-source release).
+	// Verify cloakbrowser is strictly pinned to 0.6.5 (last keyless release;
+	// MIT wrapper + proprietary Chromium binary under CloakBrowser Binary License v1.3).
 	cloakReqBytes, err := os.ReadFile(filepath.Join(root, "adapters", "cloakbrowser", "requirements.txt"))
 	if err != nil {
 		t.Fatalf("read adapters/cloakbrowser/requirements.txt: %v", err)
@@ -302,6 +303,30 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 	}
 	if !foundCloakPin {
 		t.Errorf("adapters/cloakbrowser/requirements.txt must strictly pin cloakbrowser==0.6.5")
+	}
+
+	// Verify proprietary-binary adapters (cloakbrowser, shardbrowser) are strictly local
+	// build-time images with no external registry prefix (never redistributed as prebuilt images).
+	for _, slug := range []string{"cloakbrowser", "shardbrowser"} {
+		svc := compose.Services["adapter-"+slug]
+		if strings.Contains(svc.Image, "/") {
+			t.Errorf("adapter-%s image %q must stay a local build-only tag (never push/redistribute prebuilt binary images)", slug, svc.Image)
+		}
+		if svc.Dockerfile != slug+"/Dockerfile" {
+			t.Errorf("adapter-%s must build locally from %s/Dockerfile, got %q", slug, slug, svc.Dockerfile)
+		}
+	}
+
+	// Verify CI never pushes or publishes prebuilt CloakBrowser or ShardBrowser images.
+	ciBytes, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read .github/workflows/ci.yml: %v", err)
+	}
+	ciLower := strings.ToLower(string(ciBytes))
+	for _, forbidden := range []string{"docker push", "ghcr.io", "cloakbrowser", "shardbrowser"} {
+		if strings.Contains(ciLower, forbidden) {
+			t.Errorf(".github/workflows/ci.yml must not reference %q (no prebuilt proprietary binary redistribution)", forbidden)
+		}
 	}
 
 	// Verify all required self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names
