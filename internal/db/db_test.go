@@ -144,6 +144,10 @@ func TestValidateAndSanitizeTargetURL(t *testing.T) {
 		"https://shop.example.com/?token=abc&lang=en",
 		"https://shop.example.com/?access-token=xyz",
 		"https://shop.example.com/?password=pw",
+		"https://shop.example.com/?X-Amz-Credential=AKIAEXAMPLE%2F20261207%2Feu-north-1%2Fs3%2Faws4_request",
+		"https://shop.example.com/?X-Amz-Security-Token=IQoJb3JpZ2luX2Vj",
+		"https://shop.example.com/?X-Amz-Signature=deadbeef",
+		"https://shop.example.com/?X-Goog-Signature=deadbeef",
 		"ftp://shop.example.com/",
 	}
 	for _, raw := range rejected {
@@ -152,7 +156,7 @@ func TestValidateAndSanitizeTargetURL(t *testing.T) {
 		}
 	}
 
-	gotSanitized := SanitizePublicTargetURL("https://alice:topsecret@shop.example.com/item?intl=nosplash&api_key=sk_live_123&lang=en-us&token=abc#frag")
+	gotSanitized := SanitizePublicTargetURL("https://alice:topsecret@shop.example.com/item?intl=nosplash&api_key=sk_live_123&X-Amz-Credential=cred&X-Amz-Security-Token=tok&X-Amz-Signature=sig&bad=%ZZ&lang=en-us&token=abc#frag")
 	wantSanitized := "https://shop.example.com/item?intl=nosplash&lang=en-us"
 	if gotSanitized != wantSanitized {
 		t.Errorf("SanitizePublicTargetURL = %q, want %q", gotSanitized, wantSanitized)

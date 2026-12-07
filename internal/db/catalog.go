@@ -56,8 +56,32 @@ func isSensitiveTargetQueryKey(rawKey string) bool {
 	k := strings.ToLower(strings.TrimSpace(rawKey))
 	k = strings.ReplaceAll(k, "_", "")
 	k = strings.ReplaceAll(k, "-", "")
-	_, found := sensitiveTargetQueryKeys[k]
-	return found
+	if _, found := sensitiveTargetQueryKeys[k]; found {
+		return true
+	}
+	for _, prefix := range []string{"xamz", "xgoog"} {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{
+		"credential",
+		"credentials",
+		"signature",
+		"token",
+		"secret",
+		"password",
+		"passwd",
+		"apikey",
+		"accesskey",
+		"secretkey",
+		"privatekey",
+	} {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateTargetURL validates a target URL for admin writes, rejecting non-http(s)
@@ -111,12 +135,21 @@ func SanitizePublicTargetURL(raw string) string {
 				continue
 			}
 			rawKey := part
+			rawVal := ""
+			hasVal := false
 			if eq := strings.IndexByte(part, '='); eq >= 0 {
 				rawKey = part[:eq]
+				rawVal = part[eq+1:]
+				hasVal = true
 			}
 			decodedKey, decErr := url.QueryUnescape(rawKey)
 			if decErr != nil {
 				continue
+			}
+			if hasVal {
+				if _, valErr := url.QueryUnescape(rawVal); valErr != nil {
+					continue
+				}
 			}
 			if isSensitiveTargetQueryKey(decodedKey) {
 				continue
