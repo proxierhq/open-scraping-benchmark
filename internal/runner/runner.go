@@ -1,0 +1,696 @@
+package runner
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
+	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
+	"github.com/proxierhq/open-scraping-benchmark/internal/config"
+	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
+	"github.com/proxierhq/open-scraping-benchmark/internal/snapshot"
+	"github.com/proxierhq/open-scraping-benchmark/internal/verdict"
+)
+
+const (
+	DefaultMockAdapterURL     = "http://mock-adapter:8090"
+	DefaultAdapterURLTemplate = "http://adapter-{slug}:8090"
+)
+
+// RunStore is the persistence interface required by Runner.
+type RunStore interface {
+	GetRun(ctx context.Context, runID string) (*db.Run, error)
+	MarkRunRunning(ctx context.Context, runID string, startedAt time.Time) error
+	MarkRunCompleted(ctx context.Context, runID string, completedAt time.Time) error
+	MarkRunFailed(ctx context.Context, runID string, completedAt time.Time) error
+	ListContenders(ctx context.Context, enabledOnly bool) ([]db.Contender, error)
+	ListTargets(ctx context.Context, enabledOnly bool) ([]db.Target, error)
+	ListAttemptsByRun(ctx context.Context, runID string) ([]db.Attempt, error)
+	ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]db.SnapshotAttempt, error)
+	InsertAttemptIdempotent(ctx context.Context, attempt db.Attempt) (int64, bool, error)
+	StagePendingScreenshotDeletion(ctx context.Context, screenshotID string) error
+	SaveRunRollups(ctx context.Context, runID string, rollups []metrics.ContenderRollup) error
+	EnqueueJob(ctx context.Context, jobType, runID string, payload any, maxAttempts int) (*db.Job, error)
+}
+
+var _ RunStore = (*db.Store)(nil)
+
+// AdapterClient invokes an adapter container's POST /scrape endpoint.
+type AdapterClient interface {
+	Scrape(ctx context.Context, baseURL string, req adapter.ScrapeRequest) (*adapter.ScrapeResponse, error)
+}
+
+// ProxySessionProvider generates a fresh residential proxy URL per Attempt.
+type ProxySessionProvider interface {
+	NextSession() (proxyURL string, sessionID string, err error)
+}
+
+// LiveEgressProxy wraps an adapter's Live Test outbound traffic behind an
+// SSRF-enforcing forward proxy using an ephemeral per-attempt session token.
+type LiveEgressProxy interface {
+	RegisterSession(upstreamProxyURL string) (proxyURL string, cleanup func(), err error)
+}
+
+// SnapshotPublisher persists and publishes completed Daily Run snapshots.
+type SnapshotPublisher interface {
+	PublishDailySnapshot(ctx context.Context, snap snapshot.DailySnapshot) error
+}
+
+// AdapterURLFunc resolves the base HTTP URL for a given contender.
+type AdapterURLFunc func(contender db.Contender) string
+
+// DefaultAdapterURLResolver maps contenders to either the mock adapter URL (mock mode)
+// or an adapter container URL derived from liveTemplate (e.g. http://adapter-{slug}:8090).
+func DefaultAdapterURLResolver(mode, mockURL, liveTemplate string) AdapterURLFunc {
+	if strings.TrimSpace(mockURL) == "" {
+		mockURL = DefaultMockAdapterURL
+	}
+	if strings.TrimSpace(liveTemplate) == "" {
+		liveTemplate = DefaultAdapterURLTemplate
+	}
+	mockURL = strings.TrimRight(strings.TrimSpace(mockURL), "/")
+	liveTemplate = strings.TrimRight(strings.TrimSpace(liveTemplate), "/")
+
+	return func(contender db.Contender) string {
+		if strings.EqualFold(strings.TrimSpace(mode), "live") {
+			return strings.ReplaceAll(liveTemplate, "{slug}", contender.Slug)
+		}
+		return mockURL
+	}
+}
+
+// Options configures a Runner instance.
+type Options struct {
+	Store             RunStore
+	AdapterClient     AdapterClient
+	AdapterURL        AdapterURLFunc
+	ProxySessions     ProxySessionProvider
+	LiveEgressProxy   LiveEgressProxy
+	VerdictEngine     *verdict.Engine
+	Blobs             blobstore.BlobStore
+	Events            *EventHub
+	SnapshotPublisher SnapshotPublisher
+	RunnerMode        string
+	AttemptTimeoutMS  int
+	Now               func() time.Time
+	Logger            *log.Logger
+}
+
+// Runner executes Daily Runs and Live Tests across all enabled contenders using
+// strictly 1 worker goroutine per contender slug (concurrency = 1 active Attempt
+// per adapter container during measurement).
+type Runner struct {
+	store             RunStore
+	adapterClient     AdapterClient
+	adapterURL        AdapterURLFunc
+	proxySessions     ProxySessionProvider
+	liveEgressProxy   LiveEgressProxy
+	verdictEngine     *verdict.Engine
+	blobs             blobstore.BlobStore
+	events            *EventHub
+	snapshotPublisher SnapshotPublisher
+	runnerMode        string
+	attemptTimeoutMS  int
+	now               func() time.Time
+	logger            *log.Logger
+}
+
+// New creates a Runner after validating required dependencies.
+func New(opts Options) (*Runner, error) {
+	if opts.Store == nil {
+		return nil, errors.New("runner: store is required")
+	}
+	if opts.AdapterClient == nil {
+		return nil, errors.New("runner: adapter client is required")
+	}
+	mode := strings.ToLower(strings.TrimSpace(opts.RunnerMode))
+	if mode == "" {
+		mode = config.DefaultRunnerMode
+	}
+	if mode == "live" && opts.ProxySessions == nil {
+		return nil, errors.New("runner: proxy session provider is required in live mode")
+	}
+
+	adapterURL := opts.AdapterURL
+	if adapterURL == nil {
+		adapterURL = DefaultAdapterURLResolver(mode, DefaultMockAdapterURL, DefaultAdapterURLTemplate)
+	}
+	verdictEngine := opts.VerdictEngine
+	if verdictEngine == nil {
+		verdictEngine = verdict.NewEngine(nil)
+	}
+	timeoutMS := opts.AttemptTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = adapter.DefaultTimeoutMS
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &Runner{
+		store:             opts.Store,
+		adapterClient:     opts.AdapterClient,
+		adapterURL:        adapterURL,
+		proxySessions:     opts.ProxySessions,
+		liveEgressProxy:   opts.LiveEgressProxy,
+		verdictEngine:     verdictEngine,
+		blobs:             opts.Blobs,
+		events:            opts.Events,
+		snapshotPublisher: opts.SnapshotPublisher,
+		runnerMode:        mode,
+		attemptTimeoutMS:  timeoutMS,
+		now:               nowFn,
+		logger:            opts.Logger,
+	}, nil
+}
+
+type runTarget struct {
+	ID     *int64
+	Domain string
+	URL    string
+}
+
+type attemptWorkKey struct {
+	contenderSlug string
+	targetID      int64
+	targetURL     string
+}
+
+func makeWorkKey(contenderSlug string, targetID *int64, targetURL string) attemptWorkKey {
+	var tid int64
+	if targetID != nil {
+		tid = *targetID
+	}
+	return attemptWorkKey{
+		contenderSlug: contenderSlug,
+		targetID:      tid,
+		targetURL:     targetURL,
+	}
+}
+
+// ExecuteRun executes all missing contender/target attempts for runID (resuming
+// idempotently on retry), computes and stores rollups strictly from the full
+// persisted attempt set in the database, emits origin-only Live Test SSE events,
+// and enqueues a retryable `snapshot` job on completed Daily Runs.
+func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
+	run, err := r.store.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("runner: load run %s: %w", runID, err)
+	}
+
+	// If a previous worker already completed the run (e.g., failed only while
+	// enqueuing the snapshot job), do not rerun any benchmark attempts.
+	if run.Status == "completed" {
+		if run.RunType == "daily" && r.snapshotPublisher != nil {
+			completedAt := r.now().UTC()
+			if run.CompletedAt != nil {
+				completedAt = run.CompletedAt.UTC()
+			}
+			if _, err := r.store.EnqueueJob(ctx, "snapshot", run.ID, map[string]any{
+				"date": completedAt.Format("2006-01-02"),
+			}, db.DefaultJobMaxAttempts); err != nil {
+				return fmt.Errorf("runner: enqueue snapshot job for completed run %s: %w", run.ID, err)
+			}
+		}
+		return nil
+	}
+
+	if err := r.store.MarkRunRunning(ctx, run.ID, r.now().UTC()); err != nil {
+		return fmt.Errorf("runner: mark run %s running: %w", run.ID, err)
+	}
+
+	contenders, err := r.store.ListContenders(ctx, true)
+	if err != nil {
+		return fmt.Errorf("runner: list enabled contenders: %w", err)
+	}
+
+	targets, err := r.resolveTargets(ctx, run)
+	if err != nil {
+		return err
+	}
+
+	// Load already-committed attempts for idempotent resume on retry.
+	existingAttempts, err := r.store.ListAttemptsByRun(ctx, run.ID)
+	if err != nil {
+		return fmt.Errorf("runner: load existing attempts for %s: %w", run.ID, err)
+	}
+	completedWork := make(map[attemptWorkKey]struct{}, len(existingAttempts))
+	for _, att := range existingAttempts {
+		completedWork[makeWorkKey(att.ContenderSlug, att.TargetID, att.TargetURL)] = struct{}{}
+	}
+
+	var (
+		mu            sync.Mutex
+		firstFatalErr error
+		wg            sync.WaitGroup
+	)
+
+	// Concurrency invariant: exactly 1 goroutine per enabled contender slug,
+	// executing targets sequentially so each adapter container handles at most
+	// 1 active Attempt during measurement.
+	for _, contender := range contenders {
+		contender := contender
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			baseURL := r.adapterURL(contender)
+
+			for _, target := range targets {
+				if ctx.Err() != nil {
+					return
+				}
+				if _, alreadyDone := completedWork[makeWorkKey(contender.Slug, target.ID, target.URL)]; alreadyDone {
+					continue
+				}
+
+				pubAtt, inserted, attErr := r.executeAttempt(ctx, run, contender, baseURL, target)
+				if attErr != nil {
+					mu.Lock()
+					if firstFatalErr == nil {
+						firstFatalErr = attErr
+					}
+					mu.Unlock()
+					return
+				}
+
+				if run.RunType == "live" && r.events != nil && pubAtt != nil && inserted {
+					r.events.Publish(run.ID, Event{
+						Type:    EventTypeAttempt,
+						RunID:   run.ID,
+						Attempt: pubAtt,
+					})
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if firstFatalErr != nil {
+		return firstFatalErr
+	}
+
+	// Build rollups strictly from the full persisted attempt set in the database
+	// so retried/resumed runs always produce exact rollups across all phases.
+	persistedAttempts, err := r.store.ListAttemptsByRun(ctx, run.ID)
+	if err != nil {
+		return fmt.Errorf("runner: load persisted attempts for rollups %s: %w", run.ID, err)
+	}
+	rollups := rollupsFromAttempts(persistedAttempts)
+	if err := r.store.SaveRunRollups(ctx, run.ID, rollups); err != nil {
+		return fmt.Errorf("runner: save rollups for %s: %w", run.ID, err)
+	}
+
+	completedAt := r.now().UTC()
+	if err := r.store.MarkRunCompleted(ctx, run.ID, completedAt); err != nil {
+		return fmt.Errorf("runner: mark run %s completed: %w", run.ID, err)
+	}
+
+	if run.RunType == "live" && r.events != nil {
+		r.events.Publish(run.ID, Event{
+			Type:  EventTypeDone,
+			RunID: run.ID,
+			Done: &DonePayload{
+				RunID:       run.ID,
+				Status:      "completed",
+				CompletedAt: &completedAt,
+			},
+		})
+	}
+
+	if run.RunType == "daily" && r.snapshotPublisher != nil {
+		if _, err := r.store.EnqueueJob(ctx, "snapshot", run.ID, map[string]any{
+			"date": completedAt.Format("2006-01-02"),
+		}, db.DefaultJobMaxAttempts); err != nil {
+			return fmt.Errorf("runner: enqueue snapshot job for run %s: %w", run.ID, err)
+		}
+	}
+
+	return nil
+}
+
+// ExecuteSnapshot builds a DailySnapshot strictly from the persisted database
+// state for runID and publishes it via SnapshotPublisher. Returning an error
+// allows the queue Worker to retry snapshot publishing with bounded backoff
+// without ever rerunning benchmark attempts.
+func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
+	if r.snapshotPublisher == nil {
+		return nil
+	}
+
+	run, err := r.store.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("runner snapshot: load run %s: %w", runID, err)
+	}
+	if run.RunType != "daily" {
+		return fmt.Errorf("runner snapshot: run %s has unsupported run_type %q", runID, run.RunType)
+	}
+
+	contenders, err := r.store.ListContenders(ctx, false)
+	if err != nil {
+		return fmt.Errorf("runner snapshot: list contenders: %w", err)
+	}
+
+	persistedAttempts, err := r.store.ListAttemptsByRun(ctx, run.ID)
+	if err != nil {
+		return fmt.Errorf("runner snapshot: list persisted attempts for %s: %w", run.ID, err)
+	}
+	rollups := rollupsFromAttempts(persistedAttempts)
+
+	snapDBAttempts, err := r.store.ListSnapshotAttemptsByRun(ctx, run.ID)
+	if err != nil {
+		return fmt.Errorf("runner snapshot: list snapshot attempts for %s: %w", run.ID, err)
+	}
+	snapAtts := make([]snapshot.AttemptRecord, 0, len(snapDBAttempts))
+	for _, a := range snapDBAttempts {
+		snapAtts = append(snapAtts, snapshot.AttemptRecord{
+			ContenderSlug: a.ContenderSlug,
+			Domain:        a.Domain,
+			Verdict:       a.Verdict,
+			VerdictReason: a.VerdictReason,
+			VerdictSource: a.VerdictSource,
+			JudgeModel:    a.JudgeModel,
+			Confidence:    a.Confidence,
+			HTTPStatus:    a.HTTPStatus,
+			TimingMS:      a.TimingMS,
+			PeakMemoryMB:  a.PeakMemoryMB,
+			MemoryScope:   a.MemoryScope,
+		})
+	}
+
+	completedAt := r.now().UTC()
+	if run.CompletedAt != nil {
+		completedAt = run.CompletedAt.UTC()
+	}
+
+	snap := buildDailySnapshot(run, completedAt, contenders, rollups, snapAtts)
+	if err := r.snapshotPublisher.PublishDailySnapshot(ctx, snap); err != nil {
+		return fmt.Errorf("runner snapshot: publish daily snapshot for %s: %w", run.ID, err)
+	}
+	return nil
+}
+
+func rollupsFromAttempts(attempts []db.Attempt) []metrics.ContenderRollup {
+	samples := make([]metrics.AttemptSample, 0, len(attempts))
+	for _, a := range attempts {
+		samples = append(samples, metrics.AttemptSample{
+			ContenderSlug: a.ContenderSlug,
+			Verdict:       a.Verdict,
+			TimingMS:      a.TimingMS,
+			PeakMemoryMB:  a.PeakMemoryMB,
+		})
+	}
+	return metrics.ComputeRollups(samples)
+}
+
+func (r *Runner) resolveTargets(ctx context.Context, run *db.Run) ([]runTarget, error) {
+	if run.RunType == "live" {
+		if run.TargetURL == nil || strings.TrimSpace(*run.TargetURL) == "" {
+			return nil, errors.New("runner: live run is missing target_url")
+		}
+		domain := ""
+		if run.NormalizedHost != nil {
+			domain = *run.NormalizedHost
+		}
+		return []runTarget{{
+			Domain: domain,
+			URL:    strings.TrimSpace(*run.TargetURL),
+		}}, nil
+	}
+
+	dbTargets, err := r.store.ListTargets(ctx, true)
+	if err != nil {
+		return nil, fmt.Errorf("runner: list enabled targets: %w", err)
+	}
+	out := make([]runTarget, 0, len(dbTargets))
+	for _, t := range dbTargets {
+		id := t.ID
+		out = append(out, runTarget{
+			ID:     &id,
+			Domain: t.Domain,
+			URL:    t.URL,
+		})
+	}
+	return out, nil
+}
+
+func (r *Runner) executeAttempt(
+	ctx context.Context,
+	run *db.Run,
+	contender db.Contender,
+	baseURL string,
+	target runTarget,
+) (*db.PublicAttempt, bool, error) {
+	var upstreamProxyURL string
+	if r.proxySessions != nil {
+		var err error
+		upstreamProxyURL, _, err = r.proxySessions.NextSession()
+		if err != nil {
+			return nil, false, fmt.Errorf("runner: generate proxy session: %w", err)
+		}
+	}
+
+	adapterProxyURL := upstreamProxyURL
+	if run.RunType == "live" {
+		if r.liveEgressProxy != nil {
+			egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
+			if err != nil {
+				return nil, false, fmt.Errorf("runner: register live egress proxy session: %w", err)
+			}
+			defer cleanup()
+			adapterProxyURL = egressURL
+		} else if r.runnerMode == "live" {
+			return nil, false, errors.New("runner: live egress SSRF proxy is required for live tests in live mode")
+		}
+	}
+
+	scrapeReq := adapter.ScrapeRequest{
+		URL:               target.URL,
+		ProxyURL:          adapterProxyURL,
+		TimeoutMS:         r.attemptTimeoutMS,
+		CaptureScreenshot: contender.SupportsScreenshots,
+	}
+
+	start := time.Now()
+	resp, scrapeErr := r.adapterClient.Scrape(ctx, baseURL, scrapeReq)
+	elapsedMS := int(time.Since(start).Milliseconds())
+
+	if scrapeErr != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		errMsg := scrubPotentialSecret(scrubPotentialSecret(scrapeErr.Error(), upstreamProxyURL), adapterProxyURL)
+		resp = &adapter.ScrapeResponse{
+			TimingMS:     elapsedMS,
+			MemoryScope:  contender.MemoryScope,
+			ErrorKind:    "adapter_error",
+			ErrorMessage: errMsg,
+		}
+	}
+
+	timingMS := resp.TimingMS
+	if timingMS < 0 {
+		timingMS = elapsedMS
+	}
+	memScope := resp.MemoryScope
+	if memScope == "" {
+		memScope = contender.MemoryScope
+	}
+	if memScope == "" {
+		memScope = adapter.DefaultMemoryScope
+	}
+
+	vRes := r.verdictEngine.Evaluate(ctx, verdict.Input{
+		TargetURL:           target.URL,
+		FinalURL:            resp.FinalURL,
+		HTTPStatus:          resp.HTTPStatus,
+		Title:               resp.Title,
+		ContentType:         resp.ContentType,
+		BodyBytes:           resp.BodyBytes,
+		VisibleTextSample:   resp.VisibleTextSample,
+		HeadersSubset:       resp.HeadersSubset,
+		ErrorKind:           resp.ErrorKind,
+		ErrorMessage:        resp.ErrorMessage,
+		IsLiveUnknownDomain: run.RunType == "live",
+	})
+
+	now := r.now().UTC()
+	var (
+		screenshotID        *string
+		screenshotExpiresAt *time.Time
+	)
+	if r.blobs != nil &&
+		contender.SupportsScreenshots &&
+		(vRes.Verdict == verdict.VerdictPass || vRes.Verdict == verdict.VerdictBlocked) &&
+		strings.TrimSpace(resp.ScreenshotWebPB64) != "" {
+		if decoded, decErr := decodeBase64WebP(resp.ScreenshotWebPB64); decErr == nil {
+			if blobID, putErr := r.blobs.PutWebP(ctx, decoded); putErr == nil {
+				// Durably stage blobID in bench.pending_screenshot_deletions BEFORE
+				// InsertAttempt so a crash or DB error between PutWebP and InsertAttempt
+				// is automatically recovered by the janitor with zero orphaned blobs.
+				if stageErr := r.store.StagePendingScreenshotDeletion(ctx, blobID); stageErr != nil {
+					_ = r.blobs.Delete(context.Background(), blobID)
+					return nil, false, fmt.Errorf("runner: stage screenshot deletion for %s: %w", contender.Slug, stageErr)
+				}
+				exp := blobstore.ScreenshotExpiresAt(now, run.RunType)
+				screenshotID = &blobID
+				screenshotExpiresAt = &exp
+			} else if r.logger != nil {
+				r.logger.Printf("runner: discard invalid screenshot for %s on %s: %v", contender.Slug, target.Domain, putErr)
+			}
+		} else if r.logger != nil {
+			r.logger.Printf("runner: decode screenshot base64 failed for %s: %v", contender.Slug, decErr)
+		}
+	}
+
+	var httpStatusPtr *int
+	if resp.HTTPStatus > 0 {
+		code := resp.HTTPStatus
+		httpStatusPtr = &code
+	}
+	var bodyBytesPtr *int64
+	if resp.BodyBytes > 0 {
+		b := resp.BodyBytes
+		bodyBytesPtr = &b
+	}
+
+	cleanErrMsg := scrubPotentialSecret(scrubPotentialSecret(resp.ErrorMessage, upstreamProxyURL), adapterProxyURL)
+	att := db.Attempt{
+		RunID:               run.ID,
+		ContenderSlug:       contender.Slug,
+		TargetID:            target.ID,
+		TargetURL:           target.URL,
+		Verdict:             string(vRes.Verdict),
+		VerdictSource:       string(vRes.Source),
+		VerdictReason:       vRes.Reason,
+		VisibleTextSample:   vRes.SanitizedVisibleText,
+		JudgeModel:          vRes.JudgeModel,
+		Confidence:          vRes.Confidence,
+		HTTPStatus:          httpStatusPtr,
+		FinalURL:            nonEmptyPtr(resp.FinalURL),
+		Title:               nonEmptyPtr(resp.Title),
+		ContentType:         nonEmptyPtr(resp.ContentType),
+		BodyBytes:           bodyBytesPtr,
+		TimingMS:            timingMS,
+		PeakMemoryMB:        resp.PeakMemoryMB,
+		MemoryScope:         memScope,
+		ErrorKind:           nonEmptyPtr(resp.ErrorKind),
+		ErrorMessage:        nonEmptyPtr(cleanErrMsg),
+		ScreenshotID:        screenshotID,
+		ScreenshotExpiresAt: screenshotExpiresAt,
+		ScreenshotPinned:    false,
+	}
+
+	attemptID, inserted, err := r.store.InsertAttemptIdempotent(ctx, att)
+	if err != nil {
+		return nil, false, fmt.Errorf("runner: persist attempt for %s: %w", contender.Slug, err)
+	}
+
+	// Build strictly public-safe event payload (NEVER includes VisibleTextSample or raw HTML).
+	pubAtt := db.PublicAttempt{
+		ID:            attemptID,
+		RunID:         run.ID,
+		ContenderSlug: contender.Slug,
+		ContenderName: contender.DisplayName,
+		ContenderKind: contender.Kind,
+		TargetURL:     att.TargetURL,
+		Verdict:       att.Verdict,
+		VerdictSource: att.VerdictSource,
+		VerdictReason: att.VerdictReason,
+		JudgeModel:    att.JudgeModel,
+		Confidence:    att.Confidence,
+		HTTPStatus:    att.HTTPStatus,
+		FinalURL:      att.FinalURL,
+		Title:         att.Title,
+		ContentType:   att.ContentType,
+		BodyBytes:     att.BodyBytes,
+		TimingMS:      att.TimingMS,
+		PeakMemoryMB:  att.PeakMemoryMB,
+		MemoryScope:   att.MemoryScope,
+		ErrorKind:     att.ErrorKind,
+		ScreenshotID:  att.ScreenshotID,
+		ScreenshotURL: db.ScreenshotPath(att.ScreenshotID),
+		CreatedAt:     now,
+	}
+	if run.RunType == "live" {
+		normHost := ""
+		if run.NormalizedHost != nil {
+			normHost = *run.NormalizedHost
+		}
+		pubAtt = db.SanitizePublicLiveAttempt(pubAtt, normHost)
+	}
+
+	return &pubAtt, inserted, nil
+}
+
+func buildDailySnapshot(
+	run *db.Run,
+	completedAt time.Time,
+	contenders []db.Contender,
+	rollups []metrics.ContenderRollup,
+	attempts []snapshot.AttemptRecord,
+) snapshot.DailySnapshot {
+	metaBySlug := make(map[string]db.Contender, len(contenders))
+	for _, c := range contenders {
+		metaBySlug[c.Slug] = c
+	}
+
+	summaries := make([]snapshot.ContenderSummary, 0, len(rollups))
+	for _, r := range rollups {
+		c := metaBySlug[r.ContenderSlug]
+		summaries = append(summaries, snapshot.ContenderSummary{
+			ContenderRollup: r,
+			DisplayName:     c.DisplayName,
+			Kind:            c.Kind,
+		})
+	}
+
+	return snapshot.DailySnapshot{
+		SchemaVersion:   snapshot.SchemaVersion,
+		RunID:           run.ID,
+		Date:            completedAt.UTC().Format("2006-01-02"),
+		RunnerLocation:  run.RunnerLocation,
+		JudgeMode:       run.JudgeMode,
+		CompletedAt:     completedAt.UTC(),
+		RankingCriteria: append([]string(nil), metrics.RankingCriteria...),
+		Contenders:      summaries,
+		Attempts:        attempts,
+	}.Normalize()
+}
+
+func decodeBase64WebP(encoded string) ([]byte, error) {
+	cleaned := strings.TrimSpace(encoded)
+	if cleaned == "" {
+		return nil, errors.New("empty screenshot payload")
+	}
+	if b, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+		return b, nil
+	}
+	return base64.RawStdEncoding.DecodeString(cleaned)
+}
+
+func nonEmptyPtr(s string) *string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+
+func scrubPotentialSecret(msg, secret string) string {
+	if secret == "" || msg == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, secret, config.ScrubProxyURL(secret))
+}

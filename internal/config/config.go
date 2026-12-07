@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -25,6 +26,11 @@ const (
 	DefaultLiveTestIPLimitPerHour = 3
 	DefaultLiveTestMaxConcurrent  = 2
 	DefaultSnapshotGitBranch      = "main"
+	DefaultAdapterMockURL         = "http://mock-adapter:8090"
+	DefaultAdapterURLTemplate     = "http://adapter-{slug}:8090"
+	DefaultDailyScheduleUTCHour   = 2
+	DefaultDailyScheduleUTCMinute = 0
+	DefaultEgressProxyBindAddr    = "127.0.0.1:0"
 
 	SessionTemplateMarker = "-session-{session}"
 )
@@ -38,8 +44,16 @@ type Config struct {
 
 	ProxyURLTemplate string
 
-	RunnerLocation string
-	RunnerMode     string
+	RunnerLocation         string
+	RunnerMode             string
+	AdapterMockURL         string
+	AdapterURLTemplate     string
+	DailyScheduleUTCHour     int
+	DailyScheduleUTCMinute   int
+	TrustedProxyCIDRs        []netip.Prefix
+	TrustCloudflareHeader    bool
+	EgressProxyBindAddr      string
+	EgressProxyAdvertiseAddr string
 
 	VerdictJudge    string
 	TypesafeAPIKey  string
@@ -136,6 +150,22 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	dailyUTCHour, err := getInt("DAILY_SCHEDULE_UTC_HOUR", DefaultDailyScheduleUTCHour)
+	if err != nil {
+		return Config{}, err
+	}
+	dailyUTCMinute, err := getInt("DAILY_SCHEDULE_UTC_MINUTE", DefaultDailyScheduleUTCMinute)
+	if err != nil {
+		return Config{}, err
+	}
+	trustedProxyCIDRs, err := ParseTrustedProxyCIDRs(getStr("TRUSTED_PROXY_CIDRS", ""))
+	if err != nil {
+		return Config{}, err
+	}
+	trustCloudflareHeader, err := getBool("TRUST_CLOUDFLARE_HEADER", false)
+	if err != nil {
+		return Config{}, err
+	}
 
 	// Preserve explicit empty string for JEV_MODEL when set so empty values fail validation under VERDICT_JUDGE=jev.
 	jevModel := DefaultJevModel
@@ -150,6 +180,14 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		ProxyURLTemplate:       getStr("PROXY_URL_TEMPLATE", ""),
 		RunnerLocation:         getStr("RUNNER_LOCATION", DefaultRunnerLocation),
 		RunnerMode:             strings.ToLower(getStr("RUNNER_MODE", DefaultRunnerMode)),
+		AdapterMockURL:         getStr("ADAPTER_MOCK_URL", DefaultAdapterMockURL),
+		AdapterURLTemplate:     getStr("ADAPTER_URL_TEMPLATE", DefaultAdapterURLTemplate),
+		DailyScheduleUTCHour:     dailyUTCHour,
+		DailyScheduleUTCMinute:   dailyUTCMinute,
+		TrustedProxyCIDRs:        trustedProxyCIDRs,
+		TrustCloudflareHeader:    trustCloudflareHeader,
+		EgressProxyBindAddr:      getStr("EGRESS_PROXY_BIND_ADDR", DefaultEgressProxyBindAddr),
+		EgressProxyAdvertiseAddr: getStr("EGRESS_PROXY_ADVERTISE_ADDR", ""),
 		VerdictJudge:           strings.ToLower(getStr("VERDICT_JUDGE", DefaultVerdictJudge)),
 		TypesafeAPIKey:         getStr("TYPESAFE_API_KEY", ""),
 		JevModel:               jevModel,
@@ -205,22 +243,16 @@ func (c Config) Validate() error {
 	}
 
 	if c.RunnerMode == "live" {
-		if strings.TrimSpace(c.ProxyURLTemplate) == "" {
-			return errors.New("PROXY_URL_TEMPLATE is required when RUNNER_MODE=live")
+		if err := ValidateProxyURLTemplate(c.ProxyURLTemplate); err != nil {
+			return err
 		}
-		if !strings.Contains(c.ProxyURLTemplate, SessionTemplateMarker) {
-			return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must contain %q so each attempt receives a fresh session", ScrubProxyURL(c.ProxyURLTemplate), SessionTemplateMarker)
-		}
-		sample := strings.ReplaceAll(c.ProxyURLTemplate, "{session}", "sample")
-		u, err := url.Parse(sample)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must be a valid proxy URL with scheme and host", ScrubProxyURL(c.ProxyURLTemplate))
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "http", "https", "socks5", "socks5h":
-		default:
-			return fmt.Errorf("PROXY_URL_TEMPLATE (%s) has unsupported scheme %q", ScrubProxyURL(c.ProxyURLTemplate), u.Scheme)
-		}
+	}
+
+	if c.DailyScheduleUTCHour < 0 || c.DailyScheduleUTCHour > 23 {
+		return errors.New("DAILY_SCHEDULE_UTC_HOUR must be between 0 and 23")
+	}
+	if c.DailyScheduleUTCMinute < 0 || c.DailyScheduleUTCMinute > 59 {
+		return errors.New("DAILY_SCHEDULE_UTC_MINUTE must be between 0 and 59")
 	}
 
 	if c.JevTimeoutMS <= 0 {
@@ -237,6 +269,32 @@ func (c Config) Validate() error {
 	}
 
 	return nil
+}
+
+// ParseTrustedProxyCIDRs parses a comma-separated list of CIDR prefixes (e.g.,
+// "127.0.0.1/32,::1/128,173.245.48.0/20") for trusted reverse proxy hops.
+func ParseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return nil, errors.New("TRUSTED_PROXY_CIDRS contains an empty entry")
+		}
+		prefix, err := netip.ParsePrefix(token)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXY_CIDRS invalid CIDR %q: %w", token, err)
+		}
+		if prefix.Addr().Is4In6() {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		out = append(out, prefix.Masked())
+	}
+	return out, nil
 }
 
 // ScrubProxyURL masks credentials (username and password) in a proxy URL or
@@ -326,4 +384,117 @@ func isSafeProxyHost(host string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateProxyURLTemplate validates PROXY_URL_TEMPLATE with the exact same
+// invariants enforced by internal/proxy.NewSessionBuilder:
+//   - -session-{session} must appear strictly in the proxy username (exactly one {session})
+//   - only http/https/socks5/socks5h schemes with valid host/port
+//   - no non-root path, query, fragment, whitespace/control chars, or unescaped '@'
+//   - all validation errors scrub credentials and omit any raw path text
+func ValidateProxyURLTemplate(rawTemplate string) error {
+	const (
+		sessionPlaceholder = "{session}"
+		sampleSessionID    = "0123456789abcdef0123456789abcdef"
+		altSampleSessionID = "fedcba9876543210fedcba9876543210"
+	)
+
+	trimmed := strings.TrimSpace(rawTemplate)
+	if trimmed == "" {
+		return errors.New("PROXY_URL_TEMPLATE is required when RUNNER_MODE=live")
+	}
+
+	scrubbed := scrubProxyWithoutPath(trimmed)
+
+	if strings.IndexFunc(trimmed, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) != -1 {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must not contain whitespace or control characters", scrubbed)
+	}
+
+	if strings.ContainsAny(trimmed, "?#") {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must not contain query or fragment delimiters", scrubbed)
+	}
+
+	if strings.Count(trimmed, "@") > 1 {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) contains unescaped '@' in credentials (percent-encode as %%40)", scrubbed)
+	}
+
+	if !strings.Contains(trimmed, SessionTemplateMarker) {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must contain %q in username so each attempt receives a fresh session", scrubbed, SessionTemplateMarker)
+	}
+
+	if strings.Count(trimmed, sessionPlaceholder) != 1 {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must contain exactly one %q placeholder", scrubbed, sessionPlaceholder)
+	}
+
+	if scrubbed == "" || scrubbed == "[redacted-invalid-proxy-url]" {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) failed credential-safe validation", scrubbed)
+	}
+
+	sample := strings.Replace(trimmed, sessionPlaceholder, sampleSessionID, 1)
+	u, err := url.Parse(sample)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must be a valid proxy URL with scheme and host", scrubbed)
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) has unsupported scheme %q", scrubbed, u.Scheme)
+	}
+
+	if portStr := u.Port(); portStr != "" {
+		port, portErr := strconv.Atoi(portStr)
+		if portErr != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("PROXY_URL_TEMPLATE (%s) has invalid port", scrubbed)
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) has empty port", scrubbed)
+	}
+
+	if (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must not include a non-root path", scrubbed)
+	}
+
+	if u.User == nil {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must include username with %q", scrubbed, SessionTemplateMarker)
+	}
+
+	if !strings.Contains(u.User.Username(), "-session-"+sampleSessionID) {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must place %q inside the proxy username", scrubbed, SessionTemplateMarker)
+	}
+
+	altSample := strings.Replace(trimmed, sessionPlaceholder, altSampleSessionID, 1)
+	altU, altErr := url.Parse(altSample)
+	if altErr != nil || altU.User == nil ||
+		altU.Scheme != u.Scheme ||
+		altU.Host != u.Host ||
+		altU.Path != u.Path {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must place %q strictly inside the proxy username", scrubbed, SessionTemplateMarker)
+	}
+
+	samplePass, sampleHasPass := u.User.Password()
+	altPass, altHasPass := altU.User.Password()
+	if sampleHasPass != altHasPass || samplePass != altPass || !strings.Contains(altU.User.Username(), "-session-"+altSampleSessionID) {
+		return fmt.Errorf("PROXY_URL_TEMPLATE (%s) must place %q strictly inside the proxy username", scrubbed, SessionTemplateMarker)
+	}
+
+	return nil
+}
+
+func scrubProxyWithoutPath(raw string) string {
+	scrubbed := ScrubProxyURL(raw)
+	if scrubbed == "" || scrubbed == "[redacted-invalid-proxy-url]" {
+		return scrubbed
+	}
+	schemeIdx := strings.Index(scrubbed, "://")
+	if schemeIdx == -1 {
+		return "[redacted-invalid-proxy-url]"
+	}
+	afterScheme := scrubbed[schemeIdx+3:]
+	if slashIdx := strings.IndexByte(afterScheme, '/'); slashIdx != -1 {
+		return scrubbed[:schemeIdx+3+slashIdx]
+	}
+	return scrubbed
 }

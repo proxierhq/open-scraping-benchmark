@@ -5,57 +5,37 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/api"
+	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
 	"github.com/proxierhq/open-scraping-benchmark/internal/config"
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/egressproxy"
+	"github.com/proxierhq/open-scraping-benchmark/internal/proxy"
+	"github.com/proxierhq/open-scraping-benchmark/internal/runner"
 	"github.com/proxierhq/open-scraping-benchmark/internal/seed"
+	"github.com/proxierhq/open-scraping-benchmark/internal/snapshot"
+	"github.com/proxierhq/open-scraping-benchmark/internal/ssrf"
+	"github.com/proxierhq/open-scraping-benchmark/internal/verdict"
 )
 
-type dbLeaderboardAdapter struct {
-	store *db.Store
-}
-
-func (a dbLeaderboardAdapter) LatestDailyLeaderboard(ctx context.Context) (*api.LeaderboardSnapshot, error) {
-	board, err := a.store.LatestDailyLeaderboard(ctx)
-	if err != nil || board == nil {
-		return nil, err
-	}
-	entries := make([]api.LeaderboardEntry, 0, len(board.Rows))
-	for _, row := range board.Rows {
-		entries = append(entries, api.LeaderboardEntry{
-			ContenderRollup:     row.ContenderRollup,
-			DisplayName:         row.DisplayName,
-			Kind:                row.Kind,
-			Language:            row.Language,
-			DefaultMode:         row.DefaultMode,
-			Headed:              row.Headed,
-			SupportsScreenshots: row.SupportsScreenshots,
-			MemoryScope:         row.MemoryScope,
-			License:             row.License,
-			RepoURL:             row.RepoURL,
-			VersionPin:          row.VersionPin,
-			Notes:               row.Notes,
-		})
-	}
-	return &api.LeaderboardSnapshot{
-		RunID:          board.RunID,
-		RunnerLocation: board.RunnerLocation,
-		JudgeMode:      board.JudgeMode,
-		CompletedAt:    board.CompletedAt,
-		Entries:        entries,
-	}, nil
-}
+const janitorInterval = 15 * time.Minute
 
 func main() {
 	var (
 		doMigrate      = flag.Bool("migrate", false, "apply embedded bench schema SQL migrations and exit")
 		doSeed         = flag.Bool("seed", false, "idempotently upsert contenders and targets seeds and exit")
+		judgeOverride  = flag.String("judge", "", "verdict judge mode override (none | jev)")
 		contendersFile = flag.String("contenders-file", "seeds/contenders.json", "path to contenders seed JSON")
 		targetsFile    = flag.String("targets-file", "seeds/targets.json", "path to targets seed JSON")
 	)
@@ -64,6 +44,13 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("invalid configuration: %v", err)
+	}
+
+	if trimmedJudge := strings.ToLower(strings.TrimSpace(*judgeOverride)); trimmedJudge != "" {
+		cfg.VerdictJudge = trimmedJudge
+		if err := cfg.Validate(); err != nil {
+			log.Fatalf("invalid configuration after --judge override: %v", err)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -101,23 +88,204 @@ func main() {
 		return
 	}
 
-	var store api.LeaderboardStore
+	logger := log.Default()
+
+	var (
+		store *db.Store
+		blobs *blobstore.LocalNVMeStore
+	)
+
 	if cfg.DatabaseURL != "" {
 		pool, err := db.NewPool(ctx, cfg.DatabaseURL)
 		if err != nil {
 			log.Fatalf("connect database: %v", err)
 		}
 		defer pool.Close()
-		store = dbLeaderboardAdapter{store: db.NewStore(pool)}
+		store = db.NewStore(pool)
 	} else {
-		log.Printf("DATABASE_URL is unset; starting API server with empty leaderboard store")
+		log.Printf("DATABASE_URL is unset; starting API server without DB worker/scheduler")
+	}
+
+	if strings.TrimSpace(cfg.ScreenshotStorageDir) != "" {
+		bs, err := blobstore.NewLocalNVMeStore(cfg.ScreenshotStorageDir)
+		if err != nil {
+			log.Fatalf("initialize screenshot blobstore: %v", err)
+		}
+		defer func() { _ = bs.Close() }()
+		blobs = bs
+	}
+
+	verdictEngine, err := buildVerdictEngine(cfg)
+	if err != nil {
+		log.Fatalf("initialize verdict engine: %v", err)
+	}
+
+	proxySessions, err := buildProxySessions(cfg)
+	if err != nil {
+		log.Fatalf("initialize proxy session builder: %v", err)
+	}
+
+	var snapPublisher runner.SnapshotPublisher
+	if cfg.SnapshotGitEnabled {
+		pub, err := snapshot.NewGitPublisher(snapshot.GitPublisherConfig{
+			RepoURL:  cfg.SnapshotGitRepoURL,
+			Branch:   cfg.SnapshotGitBranch,
+			BotName:  cfg.SnapshotGitBotName,
+			BotEmail: cfg.SnapshotGitBotEmail,
+			Token:    cfg.SnapshotGitToken,
+		})
+		if err != nil {
+			log.Fatalf("initialize snapshot git publisher: %v", err)
+		}
+		snapPublisher = pub
+	}
+
+	var turnstileVerifier api.TurnstileVerifier
+	if cfg.TurnstileSecretKey != "" {
+		tv, err := api.NewCloudflareTurnstileVerifier(cfg.TurnstileSecretKey, "", nil)
+		if err != nil {
+			log.Fatalf("initialize turnstile verifier: %v", err)
+		}
+		turnstileVerifier = tv
+	}
+
+	eventHub := runner.NewEventHub()
+
+	var blocklist ssrf.BlocklistMatcher
+	if store != nil {
+		blocklist = store
+	}
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+		Blocklist: blocklist,
+	})
+
+	var (
+		egressProxyServer *egressproxy.Server
+		liveEgressProxy   runner.LiveEgressProxy
+	)
+	if strings.TrimSpace(cfg.EgressProxyBindAddr) != "" {
+		ep, err := egressproxy.NewServer(egressproxy.Options{
+			Validator:          validator,
+			RequireSessionAuth: true,
+			AdvertiseAddr:      cfg.EgressProxyAdvertiseAddr,
+			Logger:             logger,
+		})
+		if err != nil {
+			log.Fatalf("initialize live egress SSRF proxy: %v", err)
+		}
+		advAddr, err := ep.Start(cfg.EgressProxyBindAddr)
+		if err != nil {
+			log.Fatalf("start live egress SSRF proxy: %v", err)
+		}
+		egressProxyServer = ep
+		liveEgressProxy = ep
+		logger.Printf("live egress SSRF proxy listening on %s (advertised=%s)", ep.Addr(), advAddr)
+	}
+
+	rateLimiter := api.NewIPRateLimiter(cfg.LiveTestIPLimitPerHour, time.Hour, 0, nil)
+
+	var bgWG sync.WaitGroup
+
+	if store != nil {
+		if blobs != nil {
+			janitor, err := blobstore.NewJanitor(blobs, store, blobstore.WithLogger(logger))
+			if err != nil {
+				log.Fatalf("initialize screenshot janitor: %v", err)
+			}
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				if err := janitor.Run(ctx, janitorInterval); err != nil {
+					logger.Printf("screenshot janitor exited with error: %v", err)
+				}
+			}()
+		}
+
+		var blobsIface blobstore.BlobStore
+		if blobs != nil {
+			blobsIface = blobs
+		}
+
+		benchRunner, err := runner.New(buildRunnerOptions(
+			cfg,
+			store,
+			adapter.NewClient(nil),
+			proxySessions,
+			liveEgressProxy,
+			verdictEngine,
+			blobsIface,
+			eventHub,
+			snapPublisher,
+			logger,
+		))
+		if err != nil {
+			log.Fatalf("initialize benchmark runner: %v", err)
+		}
+
+		worker, err := runner.NewWorker(runner.WorkerOptions{
+			Store:            store,
+			Executor:         benchRunner,
+			SnapshotExecutor: benchRunner,
+			Events:           eventHub,
+			Logger:           logger,
+		})
+		if err != nil {
+			log.Fatalf("initialize job worker: %v", err)
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			if err := worker.Run(ctx); err != nil {
+				logger.Printf("job worker exited with error: %v", err)
+			}
+		}()
+
+		scheduler, err := runner.NewDailyScheduler(runner.DailySchedulerOptions{
+			Store:          store,
+			RunnerLocation: cfg.RunnerLocation,
+			JudgeMode:      cfg.VerdictJudge,
+			UTCHour:        cfg.DailyScheduleUTCHour,
+			UTCMinute:      cfg.DailyScheduleUTCMinute,
+			Logger:         logger,
+		})
+		if err != nil {
+			log.Fatalf("initialize daily scheduler: %v", err)
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			if err := scheduler.Run(ctx); err != nil {
+				logger.Printf("daily scheduler exited with error: %v", err)
+			}
+		}()
+	}
+
+	var benchStore api.BenchStore
+	if store != nil {
+		benchStore = store
+	}
+
+	var blobsIface blobstore.BlobStore
+	if blobs != nil {
+		blobsIface = blobs
 	}
 
 	handler := api.NewHandler(api.ServerOptions{
-		InternalAPISecret: cfg.InternalAPISecret,
-		RunnerLocation:    cfg.RunnerLocation,
-		JudgeMode:         cfg.VerdictJudge,
-		Store:             store,
+		InternalAPISecret:       cfg.InternalAPISecret,
+		RunnerLocation:          cfg.RunnerLocation,
+		JudgeMode:               cfg.VerdictJudge,
+		BenchStore:              benchStore,
+		Blobs:                   blobsIface,
+		Events:                  eventHub,
+		Validator:               validator,
+		Turnstile:               turnstileVerifier,
+		RateLimiter:             rateLimiter,
+		LiveTestHostCacheHours:  cfg.LiveTestHostCacheHours,
+		LiveTestMaxConcurrent:   cfg.LiveTestMaxConcurrent,
+		LiveTestEgressProtected: isLiveEgressProtected(cfg, egressProxyServer),
+		TrustedProxyCIDRs:       cfg.TrustedProxyCIDRs,
+		TrustCloudflareHeader:   cfg.TrustCloudflareHeader,
+		ShutdownCtx:             ctx,
 	})
 
 	srv := &http.Server{
@@ -141,16 +309,116 @@ func main() {
 
 	select {
 	case err := <-errCh:
+		stop()
+		if egressProxyServer != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = egressProxyServer.Close(closeCtx)
+			cancel()
+		}
+		bgWG.Wait()
 		if err != nil {
 			log.Fatalf("http server error: %v", err)
 		}
 	case <-ctx.Done():
-		log.Printf("shutdown signal received; draining active requests")
+		log.Printf("shutdown signal received; draining active requests and background workers")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Fatalf("graceful shutdown failed: %v", err)
+			log.Printf("http graceful shutdown error: %v", err)
 		}
+		if egressProxyServer != nil {
+			if err := egressProxyServer.Close(shutdownCtx); err != nil {
+				log.Printf("egress proxy shutdown error: %v", err)
+			}
+		}
+		bgWG.Wait()
 		log.Printf("benchmark engine stopped cleanly")
 	}
+}
+
+func isLiveEgressProtected(cfg config.Config, ep *egressproxy.Server) bool {
+	if ep == nil {
+		return false
+	}
+	if cfg.RunnerMode != "live" {
+		return true
+	}
+	adv := strings.TrimSpace(cfg.EgressProxyAdvertiseAddr)
+	if adv == "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(adv)
+	if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLoopback() || unmapped.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+func buildProxySessions(cfg config.Config) (runner.ProxySessionProvider, error) {
+	if cfg.RunnerMode != "live" {
+		return nil, nil
+	}
+	pb, err := proxy.NewSessionBuilder(cfg.ProxyURLTemplate)
+	if err != nil {
+		return nil, err
+	}
+	return pb, nil
+}
+
+func buildRunnerOptions(
+	cfg config.Config,
+	store runner.RunStore,
+	adapterClient runner.AdapterClient,
+	proxySessions runner.ProxySessionProvider,
+	liveEgressProxy runner.LiveEgressProxy,
+	verdictEngine *verdict.Engine,
+	blobs blobstore.BlobStore,
+	events *runner.EventHub,
+	snapPublisher runner.SnapshotPublisher,
+	logger *log.Logger,
+) runner.Options {
+	opts := runner.Options{
+		Store:             store,
+		AdapterClient:     adapterClient,
+		AdapterURL:        runner.DefaultAdapterURLResolver(cfg.RunnerMode, cfg.AdapterMockURL, cfg.AdapterURLTemplate),
+		VerdictEngine:     verdictEngine,
+		Blobs:             blobs,
+		Events:            events,
+		SnapshotPublisher: snapPublisher,
+		RunnerMode:        cfg.RunnerMode,
+		Logger:            logger,
+	}
+	if proxySessions != nil {
+		opts.ProxySessions = proxySessions
+	}
+	if liveEgressProxy != nil {
+		opts.LiveEgressProxy = liveEgressProxy
+	}
+	return opts
+}
+
+func buildVerdictEngine(cfg config.Config) (*verdict.Engine, error) {
+	if cfg.VerdictJudge != "jev" {
+		return verdict.NewEngine(nil), nil
+	}
+	jevJudge, err := verdict.NewJevJudge(verdict.JevConfig{
+		APIKey:   cfg.TypesafeAPIKey,
+		Model:    cfg.JevModel,
+		Timeout:  time.Duration(cfg.JevTimeoutMS) * time.Millisecond,
+		DailyCap: cfg.JevDailyCallCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return verdict.NewEngine(jevJudge), nil
 }
