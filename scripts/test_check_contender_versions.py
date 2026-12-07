@@ -15,6 +15,7 @@ from scripts.check_contender_versions import (
     compare_versions,
     is_cooldown_satisfied,
     parse_stable_version_tuple,
+    select_latest_chrome_for_testing_release,
     select_latest_github_release,
     select_latest_npm_release,
     select_latest_pypi_release,
@@ -95,6 +96,7 @@ class TestVersionChecker(unittest.TestCase):
     def test_github_release_selector_respects_cooldown_and_skips_draft_prerelease(self) -> None:
         now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         releases = [
+            {"tag_name": "v2.13.0", "published_at": None, "created_at": "2026-11-01T00:00:00Z", "draft": False, "prerelease": False},
             {"tag_name": "v2.12.0", "published_at": "2026-12-07T06:00:00Z", "draft": False, "prerelease": False},
             {"tag_name": "v2.11.1", "published_at": "2026-12-01T00:00:00Z", "draft": True, "prerelease": False},
             {"tag_name": "v2.11.0-rc1", "published_at": "2026-12-01T00:00:00Z", "draft": False, "prerelease": True},
@@ -105,6 +107,40 @@ class TestVersionChecker(unittest.TestCase):
         assert cand is not None
         self.assertEqual(cand.version, "2.11.0")
         self.assertEqual(cand.raw_tag, "v2.11.0")
+
+    def test_chrome_for_testing_selector_requires_download_and_24h_cooldown(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        old_ms = int((now - timedelta(hours=36)).timestamp() * 1000)
+        too_new_ms = int((now - timedelta(hours=6)).timestamp() * 1000)
+        dash_releases = [
+            {"version": "159.0.8200.12", "time": too_new_ms},   # <24h -> must ignore
+            {"version": "158.0.8127.150", "time": old_ms},      # missing from CFT downloads -> must ignore
+            {"version": "158.0.8127.140", "time": old_ms},      # valid & >=24h
+        ]
+        cft_payload = {
+            "milestones": {
+                "159": {
+                    "version": "159.0.8200.12",
+                    "downloads": {
+                        "chrome": [
+                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8200.12/linux64/chrome-linux64.zip"}
+                        ]
+                    },
+                },
+                "158": {
+                    "version": "158.0.8127.140",
+                    "downloads": {
+                        "chrome": [
+                            {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.140/linux64/chrome-linux64.zip"}
+                        ]
+                    },
+                },
+            }
+        }
+        cand = select_latest_chrome_for_testing_release(dash_releases, cft_payload, now=now, cooldown_hours=24)
+        self.assertIsNotNone(cand)
+        assert cand is not None
+        self.assertEqual(cand.version, "158.0.8127.140")
 
     def test_versions_manifest_covers_all_20_seeds_and_freezes_cloakbrowser(self) -> None:
         seeds = json.loads((REPO_ROOT / "seeds" / "contenders.json").read_text(encoding="utf-8"))
@@ -146,6 +182,23 @@ class TestVersionChecker(unittest.TestCase):
                     return [
                         {"tag_name": "v2.9.0", "published_at": "2026-12-04T00:00:00Z", "draft": False, "prerelease": False},
                     ]
+                if "chromiumdash.appspot.com/fetch_releases" in url:
+                    return [
+                        {"version": "159.0.8200.50", "time": int(datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)},
+                    ]
+                if "latest-versions-per-milestone-with-downloads.json" in url:
+                    return {
+                        "milestones": {
+                            "159": {
+                                "version": "159.0.8200.50",
+                                "downloads": {
+                                    "chrome": [
+                                        {"platform": "linux64", "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8200.50/linux64/chrome-linux64.zip"}
+                                    ]
+                                },
+                            }
+                        }
+                    }
                 if "pypi.org/" in url:
                     return {"releases": {}}
                 if "registry.npmjs.org/" in url:
@@ -165,6 +218,7 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(bumped_map["playwright"], "1.66.0")
             self.assertEqual(bumped_map["obscura"], "0.3.0")
             self.assertEqual(bumped_map["firecrawl"], "2.9.0")
+            self.assertEqual(bumped_map["chrome-cdp"], "159.0.8200.50")
             self.assertNotIn("cloakbrowser", bumped_map)
 
             # Verify exact file edits & CloakBrowser freeze preservation.
@@ -175,9 +229,11 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(pw_pkg["dependencies"]["playwright"], "1.66.0")
             self.assertEqual(cj_pkg["dependencies"]["playwright"], "1.66.0")
             self.assertIn("ARG OBSCURA_VERSION=v0.3.0", (tmp_root / "adapters/obscura/Dockerfile").read_text())
+            self.assertIn("ARG CHROMIUM_VERSION=159.0.8200.50", (tmp_root / "adapters/chrome-cdp/Dockerfile").read_text())
             compose_text = (tmp_root / "compose.adapters.yaml").read_text()
-            self.assertIn("proxier-firecrawl-api:v2.9.0", compose_text)
-            self.assertIn("firecrawl.git#v2.9.0:apps/api", compose_text)
+            self.assertIn("proxier-firecrawl-api:${FIRECRAWL_VERSION:-v2.9.0}", compose_text)
+            self.assertIn("firecrawl.git#${FIRECRAWL_VERSION:-v2.9.0}:apps/api", compose_text)
+            self.assertIn('FIRECRAWL_VERSION: "${FIRECRAWL_VERSION:-v2.9.0}"', compose_text)
 
     def test_apply_update_spec_preserves_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

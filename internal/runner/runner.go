@@ -374,6 +374,20 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		completedWork[makeWorkKey(att.ContenderSlug, att.TargetID, att.TargetURL)] = struct{}{}
 	}
 
+	// Load any already-saved per-run installed versions so retries after
+	// SaveRunRollups (e.g., if MarkRunCompleted failed transiently) strictly
+	// preserve the recorded version instead of overwriting it with a newer deploy.
+	savedRunVersions := make(map[string]string)
+	if versionLoader, ok := r.store.(interface {
+		ListRunInstalledVersions(ctx context.Context, runID string) (map[string]string, error)
+	}); ok {
+		loaded, loadErr := versionLoader.ListRunInstalledVersions(ctx, run.ID)
+		if loadErr != nil {
+			return fmt.Errorf("runner: load saved installed versions for %s: %w", run.ID, loadErr)
+		}
+		savedRunVersions = loaded
+	}
+
 	var (
 		mu               sync.Mutex
 		firstFatalErr    error
@@ -390,6 +404,7 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		go func() {
 			defer wg.Done()
 			baseURL := r.adapterURL(contender)
+			executedAnyAttempt := false
 
 			for _, target := range targets {
 				if ctx.Err() != nil {
@@ -399,6 +414,7 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					continue
 				}
 
+				executedAnyAttempt = true
 				pubAtt, inserted, attErr := r.executeAttempt(ctx, run, contender, baseURL, target)
 				if attErr != nil {
 					mu.Lock()
@@ -418,10 +434,9 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 				}
 			}
 
-			// Probe GET /healthz once per contender after its attempts complete cleanly
-			// to capture the exact runtime-installed tool version (best-effort; never
-			// contacts adapters when egress setup fails closed).
-			if ctx.Err() == nil {
+			// Probe GET /healthz once per contender only when this execution actually
+			// ran attempts and no per-run version is already persisted for this run.
+			if ctx.Err() == nil && executedAnyAttempt && savedRunVersions[contender.Slug] == "" {
 				if ver := r.probeAdapterVersion(ctx, baseURL); ver != "" {
 					mu.Lock()
 					observedVersions[contender.Slug] = ver
@@ -453,19 +468,13 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 	if err != nil {
 		return fmt.Errorf("runner: load persisted attempts for rollups %s: %w", run.ID, err)
 	}
-	contenderFallbackVersions := make(map[string]string, len(contenders))
-	for _, c := range contenders {
-		if c.InstalledVersion != nil && strings.TrimSpace(*c.InstalledVersion) != "" {
-			contenderFallbackVersions[c.Slug] = strings.TrimSpace(*c.InstalledVersion)
-		}
-	}
 	rollups := rollupsFromAttempts(persistedAttempts)
 	for i := range rollups {
 		slug := rollups[i].ContenderSlug
-		if ver := observedVersions[slug]; ver != "" {
+		if ver := savedRunVersions[slug]; ver != "" {
 			v := ver
 			rollups[i].InstalledVersion = &v
-		} else if ver := contenderFallbackVersions[slug]; ver != "" {
+		} else if ver := observedVersions[slug]; ver != "" {
 			v := ver
 			rollups[i].InstalledVersion = &v
 		}
@@ -532,12 +541,14 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 	if versionLoader, ok := r.store.(interface {
 		ListRunInstalledVersions(ctx context.Context, runID string) (map[string]string, error)
 	}); ok {
-		if runVersions, loadErr := versionLoader.ListRunInstalledVersions(ctx, run.ID); loadErr == nil {
-			for i := range rollups {
-				if ver := runVersions[rollups[i].ContenderSlug]; ver != "" {
-					v := ver
-					rollups[i].InstalledVersion = &v
-				}
+		runVersions, loadErr := versionLoader.ListRunInstalledVersions(ctx, run.ID)
+		if loadErr != nil {
+			return fmt.Errorf("runner snapshot: list run installed versions for %s: %w", run.ID, loadErr)
+		}
+		for i := range rollups {
+			if ver := runVersions[rollups[i].ContenderSlug]; ver != "" {
+				v := ver
+				rollups[i].InstalledVersion = &v
 			}
 		}
 	}
@@ -912,10 +923,6 @@ func buildDailySnapshot(
 	summaries := make([]snapshot.ContenderSummary, 0, len(rollups))
 	for _, r := range rollups {
 		c := metaBySlug[r.ContenderSlug]
-		if r.InstalledVersion == nil && c.InstalledVersion != nil && strings.TrimSpace(*c.InstalledVersion) != "" {
-			v := strings.TrimSpace(*c.InstalledVersion)
-			r.InstalledVersion = &v
-		}
 		summaries = append(summaries, snapshot.ContenderSummary{
 			ContenderRollup: r,
 			DisplayName:     c.DisplayName,

@@ -225,7 +225,9 @@ def select_latest_github_release(
         tag = str(rel.get("tag_name") or "").strip()
         if parse_stable_version_tuple(tag) is None:
             continue
-        published_at = parse_iso_utc(rel.get("published_at") or rel.get("created_at"))
+        # Strictly require `published_at` (never fall back to `created_at`, which
+        # reflects tag/commit creation time and can bypass the >=24h cooldown).
+        published_at = parse_iso_utc(rel.get("published_at"))
         if not is_cooldown_satisfied(published_at, now=now, cooldown_hours=cooldown_hours):
             continue
         assert published_at is not None
@@ -235,6 +237,63 @@ def select_latest_github_release(
             raw_tag=tag,
             published_at=published_at,
             source_url=html_url,
+        )
+        if best is None or compare_versions(cand.version, best.version) > 0:
+            best = cand
+    return best
+
+
+def select_latest_chrome_for_testing_release(
+    dash_releases: list[dict[str, Any]],
+    cft_milestones_payload: dict[str, Any],
+    *,
+    now: datetime,
+    cooldown_hours: float = DEFAULT_COOLDOWN_HOURS,
+    download_platform: str = "linux64",
+) -> CandidateRelease | None:
+    """Select the newest Stable Chrome for Testing build that has both:
+      1. A verified download URL for `download_platform` in Chrome for Testing, and
+      2. A Chromium Dash release publish timestamp (`time` ms) >= cooldown_hours old.
+    """
+    if not isinstance(dash_releases, list) or not isinstance(cft_milestones_payload, dict):
+        return None
+
+    available_downloads: dict[str, str] = {}
+    milestones = cft_milestones_payload.get("milestones")
+    if isinstance(milestones, dict):
+        for meta in milestones.values():
+            if not isinstance(meta, dict):
+                continue
+            ver = str(meta.get("version") or "").strip()
+            downloads = (meta.get("downloads") or {}).get("chrome")
+            if not ver or not isinstance(downloads, list):
+                continue
+            for item in downloads:
+                if isinstance(item, dict) and item.get("platform") == download_platform and item.get("url"):
+                    available_downloads[ver] = str(item["url"])
+                    break
+
+    best: CandidateRelease | None = None
+    for rel in dash_releases:
+        if not isinstance(rel, dict):
+            continue
+        ver = str(rel.get("version") or "").strip()
+        if parse_stable_version_tuple(ver) is None:
+            continue
+        download_url = available_downloads.get(ver)
+        if not download_url:
+            continue
+        raw_ms = rel.get("time")
+        if not isinstance(raw_ms, (int, float)) or raw_ms <= 0:
+            continue
+        published_at = datetime.fromtimestamp(float(raw_ms) / 1000.0, tz=timezone.utc)
+        if not is_cooldown_satisfied(published_at, now=now, cooldown_hours=cooldown_hours):
+            continue
+        cand = CandidateRelease(
+            version=ver,
+            raw_tag=ver,
+            published_at=published_at,
+            source_url=download_url,
         )
         if best is None or compare_versions(cand.version, best.version) > 0:
             best = cand
@@ -263,7 +322,10 @@ def read_current_pin(repo_root: Path, entry: dict[str, Any]) -> str | None:
         m = re.search(rf"^ARG\s+{arg}=(?P<ver>[^\s]+)", text, re.MULTILINE)
         return m.group("ver").strip().lstrip("vV") if m else None
     if utype == "compose_firecrawl_tag":
-        m = re.search(r"firecrawl\.git#v?(?P<ver>\d+\.\d+(?:\.\d+)*):apps/api", text)
+        m = re.search(
+            r"firecrawl\.git#(?:\$\{FIRECRAWL_VERSION:-)?v?(?P<ver>\d+\.\d+(?:\.\d+)*)\}?:apps/api",
+            text,
+        )
         return m.group("ver").strip() if m else None
     return None
 
@@ -298,18 +360,24 @@ def apply_update_spec(repo_root: Path, spec: dict[str, Any], new_version: str, t
     elif utype == "compose_firecrawl_tag":
         formatted = f"{tag_prefix}{new_version}"
         updated, img_count = re.subn(
-            r"(proxier-firecrawl-(?:nuq-postgres|playwright|api):)v?\d+\.\d+(?:\.\d+)*",
-            rf"\g<1>{formatted}",
+            r"(proxier-firecrawl-(?:nuq-postgres|playwright|api):(?:\$\{FIRECRAWL_VERSION:-)?)v?\d+\.\d+(?:\.\d+)*(\}?)",
+            rf"\g<1>{formatted}\g<2>",
             original,
         )
         updated, ctx_count = re.subn(
-            r"(https://github\.com/firecrawl/firecrawl\.git#)v?\d+\.\d+(?:\.\d+)*(:apps/)",
+            r"(https://github\.com/firecrawl/firecrawl\.git#(?:\$\{FIRECRAWL_VERSION:-)?)v?\d+\.\d+(?:\.\d+)*(\}?:apps/)",
             rf"\g<1>{formatted}\g<2>",
             updated,
         )
-        if img_count == 0 or ctx_count == 0:
+        updated, env_count = re.subn(
+            r"(FIRECRAWL_VERSION:\s*\"?\$\{FIRECRAWL_VERSION:-)v?\d+\.\d+(?:\.\d+)*(\}\"?)",
+            rf"\g<1>{formatted}\g<2>",
+            updated,
+        )
+        if img_count == 0 or ctx_count == 0 or env_count == 0:
             raise ValueError(
-                f"could not locate Firecrawl tags in {spec['file']} (images={img_count}, contexts={ctx_count})"
+                f"could not locate Firecrawl tags in {spec['file']} "
+                f"(images={img_count}, contexts={ctx_count}, env={env_count})"
             )
     else:
         raise ValueError(f"unsupported update type: {utype}")
@@ -345,9 +413,6 @@ def check_all_contenders(
         if entry.get("frozen", False):
             continue
         source = entry.get("source")
-        if source == "os_package":
-            continue
-
         current_ver = read_current_pin(repo_root, entry)
         if not current_ver:
             warnings.append(f"{slug}: could not read current pinned version")
@@ -367,6 +432,25 @@ def check_all_contenders(
                 repo = entry["repo"]
                 payload = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=15", gh_headers)
                 candidate = select_latest_github_release(repo, payload, now=now_utc, cooldown_hours=cooldown_hours)
+            elif source == "chrome_for_testing":
+                channel = urllib.parse.quote(str(entry.get("channel") or "Stable"))
+                platform = urllib.parse.quote(str(entry.get("platform") or "Linux"))
+                download_platform = str(entry.get("download_platform") or "linux64")
+                dash_payload = fetch_json(
+                    f"https://chromiumdash.appspot.com/fetch_releases?channel={channel}&platform={platform}&num=10",
+                    None,
+                )
+                cft_payload = fetch_json(
+                    "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone-with-downloads.json",
+                    None,
+                )
+                candidate = select_latest_chrome_for_testing_release(
+                    dash_payload,
+                    cft_payload,
+                    now=now_utc,
+                    cooldown_hours=cooldown_hours,
+                    download_platform=download_platform,
+                )
             else:
                 warnings.append(f"{slug}: unknown source {source!r}")
                 continue

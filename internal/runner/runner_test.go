@@ -40,18 +40,20 @@ func makeValidWebPBytes() []byte {
 }
 
 type memRunStore struct {
-	mu                sync.Mutex
-	runs              map[string]*db.Run
-	contenders        []db.Contender
-	targets           []db.Target
-	attempts          []db.Attempt
-	rollups           map[string][]metrics.ContenderRollup
-	enqueuedJobs      []*db.Job
-	stagedScreenshots map[string]bool
-	failInsertAfter   int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
-	failInsertOnce    bool
-	nextAttID         int64
-	nextJobID         int64
+	mu                    sync.Mutex
+	runs                  map[string]*db.Run
+	contenders            []db.Contender
+	targets               []db.Target
+	attempts              []db.Attempt
+	rollups               map[string][]metrics.ContenderRollup
+	enqueuedJobs          []*db.Job
+	stagedScreenshots     map[string]bool
+	failInsertAfter       int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
+	failInsertOnce        bool
+	failMarkCompletedOnce bool
+	listRunVersionsErr    error
+	nextAttID             int64
+	nextJobID             int64
 }
 
 func newMemRunStore() *memRunStore {
@@ -85,6 +87,10 @@ func (m *memRunStore) MarkRunRunning(_ context.Context, runID string, startedAt 
 func (m *memRunStore) MarkRunCompleted(_ context.Context, runID string, completedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failMarkCompletedOnce {
+		m.failMarkCompletedOnce = false
+		return errors.New("simulated transient mark completed failure")
+	}
 	r := m.runs[runID]
 	r.Status = "completed"
 	r.CompletedAt = &completedAt
@@ -210,8 +216,20 @@ func (m *memRunStore) InsertAttemptIdempotent(_ context.Context, a db.Attempt) (
 func (m *memRunStore) SaveRunRollups(_ context.Context, runID string, rollups []metrics.ContenderRollup) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	existingVers := make(map[string]*string)
+	for _, old := range m.rollups[runID] {
+		if old.InstalledVersion != nil {
+			v := *old.InstalledVersion
+			existingVers[old.ContenderSlug] = &v
+		}
+	}
 	cp := make([]metrics.ContenderRollup, len(rollups))
 	copy(cp, rollups)
+	for i := range cp {
+		if prev, ok := existingVers[cp[i].ContenderSlug]; ok {
+			cp[i].InstalledVersion = prev
+		}
+	}
 	m.rollups[runID] = cp
 	return nil
 }
@@ -235,6 +253,9 @@ func (m *memRunStore) UpdateContenderInstalledVersion(_ context.Context, slug, v
 func (m *memRunStore) ListRunInstalledVersions(_ context.Context, runID string) (map[string]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.listRunVersionsErr != nil {
+		return nil, m.listRunVersionsErr
+	}
 	out := make(map[string]string)
 	for _, r := range m.rollups[runID] {
 		if r.InstalledVersion != nil && strings.TrimSpace(*r.InstalledVersion) != "" {
@@ -1831,19 +1852,34 @@ func TestRunnerProbesAdapterInstalledVersionAndPublishesSnapshot(t *testing.T) {
 	if store.contenders[0].InstalledVersion == nil || *store.contenders[0].InstalledVersion != "1.65.2" {
 		t.Fatalf("playwright catalog InstalledVersion = %v, want 1.65.2", store.contenders[0].InstalledVersion)
 	}
-	// Rollups must capture probed "1.65.2" for playwright and fallback "0.5.2" for scrapling.
+	// Rollups must capture probed "1.65.2" for playwright and leave scrapling nil
+	// (never backfilling unknown run versions from the mutable catalog).
 	rollupVer := make(map[string]string)
 	for _, ro := range store.rollups[runID] {
 		if ro.InstalledVersion != nil {
 			rollupVer[ro.ContenderSlug] = *ro.InstalledVersion
 		}
 	}
-	if rollupVer["playwright"] != "1.65.2" || rollupVer["scrapling"] != "0.5.2" {
-		t.Fatalf("saved rollup installed_versions = %+v, want playwright=1.65.2 scrapling=0.5.2", rollupVer)
+	if rollupVer["playwright"] != "1.65.2" {
+		t.Fatalf("saved rollup playwright version = %q, want 1.65.2", rollupVer["playwright"])
+	}
+	if _, hasScrapling := rollupVer["scrapling"]; hasScrapling {
+		t.Fatalf("saved rollup scrapling version = %q, want absent when /healthz probe failed", rollupVer["scrapling"])
 	}
 
+	// If ListRunInstalledVersions fails during ExecuteSnapshot, snapshot publication
+	// must return an error so the worker retries instead of publishing incomplete versions.
+	store.listRunVersionsErr = errors.New("transient db timeout")
+	if err := r.ExecuteSnapshot(context.Background(), runID); err == nil {
+		t.Fatal("expected ExecuteSnapshot to fail and trigger retry when ListRunInstalledVersions errors")
+	}
+	if len(pub.snaps) != 0 {
+		t.Fatalf("published snapshots on lookup error = %d, want 0", len(pub.snaps))
+	}
+	store.listRunVersionsErr = nil
+
 	// Simulate a later catalog upgrade before snapshot publishing: ExecuteSnapshot must
-	// still emit this run's persisted version ("1.65.2"), not the newer catalog version.
+	// still emit this run's persisted version ("1.65.2") and omit scrapling's unknown version.
 	newerCatalog := "1.66.0"
 	store.contenders[0].InstalledVersion = &newerCatalog
 	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
@@ -1858,7 +1894,96 @@ func TestRunnerProbesAdapterInstalledVersionAndPublishesSnapshot(t *testing.T) {
 			snapVer[cs.ContenderSlug] = *cs.InstalledVersion
 		}
 	}
-	if snapVer["playwright"] != "1.65.2" || snapVer["scrapling"] != "0.5.2" {
-		t.Fatalf("snapshot installed_versions = %+v, want playwright=1.65.2 scrapling=0.5.2", snapVer)
+	if snapVer["playwright"] != "1.65.2" {
+		t.Fatalf("snapshot playwright version = %q, want 1.65.2", snapVer["playwright"])
+	}
+	if _, hasScrapling := snapVer["scrapling"]; hasScrapling {
+		t.Fatalf("snapshot scrapling version = %q, want absent (must not backfill from catalog)", snapVer["scrapling"])
+	}
+}
+
+func TestRunnerCompletionRetryPreservesSavedPerRunVersion(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		currentVersion = "1.65.1"
+		healthHits     atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			mu.Lock()
+			v := currentVersion
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": v,
+			})
+			return
+		}
+		mem := 110.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     80,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	store.failMarkCompletedOnce = true
+	runID := "66666666-6666-6666-6666-666666666666"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "a.example.org", URL: "https://a.example.org/", Enabled: true},
+	}
+
+	r, err := New(Options{
+		Store:           store,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Phase 1: attempts + SaveRunRollups succeed (recording 1.65.1), MarkRunCompleted fails transiently.
+	if err := r.ExecuteRun(context.Background(), runID); err == nil {
+		t.Fatal("expected phase 1 ExecuteRun to fail on transient MarkRunCompleted error")
+	}
+	if got := healthHits.Load(); got != 1 {
+		t.Fatalf("phase 1 /healthz hits = %d, want 1", got)
+	}
+
+	// Deploy a newer adapter version BEFORE the retry executes.
+	mu.Lock()
+	currentVersion = "1.65.2"
+	mu.Unlock()
+
+	// Phase 2 retry: skips already-persisted attempts, must NOT re-probe /healthz or overwrite 1.65.1.
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("phase 2 ExecuteRun retry: %v", err)
+	}
+	if got := healthHits.Load(); got != 1 {
+		t.Fatalf("total /healthz hits after zero-attempt completion retry = %d, want strictly 1", got)
+	}
+	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion == nil || *store.rollups[runID][0].InstalledVersion != "1.65.1" {
+		t.Fatalf("saved rollup version after retry = %+v, want strictly preserved 1.65.1", store.rollups[runID])
 	}
 }

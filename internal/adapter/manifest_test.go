@@ -606,7 +606,7 @@ func TestAdapterVersionsManifestIntegrity(t *testing.T) {
 		bySlug[e.Slug] = e
 
 		switch e.Source {
-		case "pypi", "npm", "os_package":
+		case "pypi", "npm":
 			if strings.TrimSpace(e.Package) == "" {
 				t.Errorf("%s (%s) missing package name", e.Slug, e.Source)
 			}
@@ -614,10 +614,17 @@ func TestAdapterVersionsManifestIntegrity(t *testing.T) {
 			if !strings.Contains(e.Repo, "/") {
 				t.Errorf("%s (github_release) invalid repo %q", e.Slug, e.Repo)
 			}
+		case "chrome_for_testing":
+			if len(e.Updates) == 0 {
+				t.Errorf("%s (chrome_for_testing) missing update specs", e.Slug)
+			}
 		default:
 			t.Errorf("%s has unsupported source %q", e.Slug, e.Source)
 		}
 
+		if len(e.Updates) == 0 {
+			t.Errorf("%s must declare at least one pinned file update spec", e.Slug)
+		}
 		for _, u := range e.Updates {
 			if !fileExists(filepath.Join(root, u.File)) {
 				t.Errorf("%s update target file does not exist: %s", e.Slug, u.File)

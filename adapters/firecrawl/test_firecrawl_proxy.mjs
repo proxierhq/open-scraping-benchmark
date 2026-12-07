@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { createFirecrawlScrapeFn } from "./app.mjs";
+import { createAdapterServer } from "../_shared/node_runtime.mjs";
+import { createFirecrawlScrapeFn, createFirecrawlVersionResolver } from "./app.mjs";
 import {
   createFirecrawlProxyGateway,
   parseUpstreamProxy,
@@ -1038,5 +1039,65 @@ test("rejected barrier HTTP 404 with stalled body aborts and closes response str
     await gw.close();
     await closeServer(stalledBarrierServer);
     await closeServer(upstreamProxy);
+  }
+});
+
+test("createFirecrawlVersionResolver queries running API sidecar dynamically and omits version when API is down", async () => {
+  let mode = "default";
+  const fakeApi = http.createServer((req, res) => {
+    if (mode === "header") {
+      res.writeHead(200, { "Content-Type": "application/json", "X-Firecrawl-Version": "v2.9.1" });
+      res.end(JSON.stringify({ message: "Firecrawl API", version: "1.0.0" }));
+      return;
+    }
+    if (mode === "json-version") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ message: "Firecrawl API", version: "v2.9.2" }));
+      return;
+    }
+    if (mode === "down") {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("service unavailable");
+      return;
+    }
+    // Upstream Firecrawl default root response (or placeholder 1.0.0) -> uses Compose runtime env.
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "Firecrawl API", version: "1.0.0" }));
+  });
+  const apiAddr = await listenServer(fakeApi);
+
+  const adapterSrv = createAdapterServer({
+    adapterSlug: "firecrawl",
+    scrapeFn: async () => ({ http_status: 200 }),
+    toolVersion: createFirecrawlVersionResolver({
+      apiUrl: apiAddr.url,
+      fallbackVersion: "v2.8.0",
+      timeoutMs: 1000,
+    }),
+  });
+  const adapterAddr = await listenServer(adapterSrv);
+
+  try {
+    // 1. Live API 200 with placeholder/no release version -> uses runtime Compose env ("2.8.0").
+    const r1 = await (await fetch(`${adapterAddr.url}/healthz`)).json();
+    assert.equal(r1.tool_version, "2.8.0");
+
+    // 2. Live API upgraded and emits X-Firecrawl-Version header -> reflects immediately without bridge rebuild.
+    mode = "header";
+    const r2 = await (await fetch(`${adapterAddr.url}/healthz`)).json();
+    assert.equal(r2.tool_version, "2.9.1");
+
+    // 3. Live API returns explicit JSON version -> reflects immediately.
+    mode = "json-version";
+    const r3 = await (await fetch(`${adapterAddr.url}/healthz`)).json();
+    assert.equal(r3.tool_version, "2.9.2");
+
+    // 4. Live API down (503) -> omits tool_version rather than reporting stale value.
+    mode = "down";
+    const r4 = await (await fetch(`${adapterAddr.url}/healthz`)).json();
+    assert.equal("tool_version" in r4, false);
+  } finally {
+    await closeServer(adapterSrv);
+    await closeServer(fakeApi);
   }
 });

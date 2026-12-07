@@ -139,11 +139,14 @@
   },
   {
     "slug": "chrome-cdp",
-    "source": "os_package",
-    "package": "chromium",
+    "source": "chrome_for_testing",
+    "channel": "Stable",
+    "platform": "Linux",
+    "download_platform": "linux64",
     "frozen": false,
-    "note": "Tracks Debian slim chromium package version; reported dynamically via chromium --version on /healthz.",
-    "updates": []
+    "updates": [
+      { "type": "dockerfile_arg", "file": "adapters/chrome-cdp/Dockerfile", "arg": "CHROMIUM_VERSION" }
+    ]
   },
   {
     "slug": "firecrawl",
@@ -152,7 +155,6 @@
     "tag_prefix": "v",
     "frozen": false,
     "updates": [
-      { "type": "dockerfile_arg", "file": "adapters/firecrawl/Dockerfile", "arg": "FIRECRAWL_VERSION" },
       { "type": "compose_firecrawl_tag", "file": "compose.adapters.yaml" }
     ]
   },

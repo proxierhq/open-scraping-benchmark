@@ -79,6 +79,7 @@ services:
     environment:
       ADAPTER_BIND_ADDR: ":8090"
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
+      FIRECRAWL_VERSION: "${FIRECRAWL_VERSION:-v2.8.0}"
       FIRECRAWL_PLAYWRIGHT_URL: "${FIRECRAWL_PLAYWRIGHT_URL:-http://firecrawl-playwright:3000/scrape}"
       FIRECRAWL_PROXY_GATEWAY_BIND_ADDR: "${FIRECRAWL_PROXY_GATEWAY_BIND_ADDR:-:8091}"
       FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL: "${FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL:-}"
@@ -127,10 +128,10 @@ services:
       - proxier-firecrawl-internal
 
   firecrawl-nuq-postgres:
-    image: proxier-firecrawl-nuq-postgres:v2.8.0
+    image: proxier-firecrawl-nuq-postgres:${FIRECRAWL_VERSION:-v2.8.0}
     container_name: proxier-firecrawl-nuq-postgres
     build:
-      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/nuq-postgres
+      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.8.0}:apps/nuq-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: "${FIRECRAWL_POSTGRES_USER:-postgres}"
@@ -149,10 +150,10 @@ services:
       - proxier-firecrawl-internal
 
   firecrawl-playwright:
-    image: proxier-firecrawl-playwright:v2.8.0
+    image: proxier-firecrawl-playwright:${FIRECRAWL_VERSION:-v2.8.0}
     container_name: proxier-firecrawl-playwright
     build:
-      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/playwright-service-ts
+      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.8.0}:apps/playwright-service-ts
     restart: unless-stopped
     environment:
       PORT: "3000"
@@ -172,10 +173,10 @@ services:
       - proxier-firecrawl-internal
 
   firecrawl-api:
-    image: proxier-firecrawl-api:v2.8.0
+    image: proxier-firecrawl-api:${FIRECRAWL_VERSION:-v2.8.0}
     container_name: proxier-firecrawl-api
     build:
-      context: https://github.com/firecrawl/firecrawl.git#v2.8.0:apps/api
+      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.8.0}:apps/api
     restart: unless-stopped
     environment:
       HOST: "0.0.0.0"

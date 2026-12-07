@@ -773,24 +773,24 @@ export function createAdapterServer({
   sharpLoader,
 }) {
   const mutex = new AsyncMutex();
-  let resolvedToolVersion = "";
-  if (typeof toolVersion === "function") {
-    try {
-      resolvedToolVersion = normalizeToolVersion(toolVersion());
-    } catch {
-      resolvedToolVersion = "";
-    }
-  } else {
-    resolvedToolVersion = normalizeToolVersion(toolVersion);
-  }
+  const staticToolVersion =
+    typeof toolVersion === "function" ? "" : normalizeToolVersion(toolVersion);
 
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url || "/").split("?")[0];
 
     if (req.method === "GET" && pathname === "/healthz") {
       const payload = { status: "ok", adapter: adapterSlug };
-      if (resolvedToolVersion) {
-        payload.tool_version = resolvedToolVersion;
+      let currentVersion = staticToolVersion;
+      if (typeof toolVersion === "function") {
+        try {
+          currentVersion = normalizeToolVersion(await toolVersion());
+        } catch {
+          currentVersion = "";
+        }
+      }
+      if (currentVersion) {
+        payload.tool_version = currentVersion;
       }
       writeJson(res, 200, payload);
       return;

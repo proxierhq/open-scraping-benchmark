@@ -180,7 +180,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			c.license,
 			c.repo_url,
 			c.version_pin,
-			COALESCE(r.installed_version, c.installed_version) AS installed_version,
+			r.installed_version,
 			c.notes,
 			c.enabled,
 			c.live_test_enabled
@@ -303,7 +303,7 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 				c.license,
 				c.repo_url,
 				c.version_pin,
-				COALESCE(r.installed_version, c.installed_version) AS installed_version,
+				r.installed_version,
 				c.notes,
 				c.enabled,
 				c.live_test_enabled,
@@ -386,13 +386,12 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			c.license,
 			c.repo_url,
 			c.version_pin,
-			COALESCE(r.installed_version, c.installed_version) AS installed_version,
+			r.installed_version,
 			c.notes,
 			c.enabled,
 			c.live_test_enabled
 		FROM bench.attempts a
 		JOIN bench.targets t ON t.id = a.target_id
-		JOIN bench.contenders c ON c.slug = a.contender_slug
 		LEFT JOIN bench.run_contender_rollups r ON r.run_id = a.run_id AND r.contender_slug = a.contender_slug
 		WHERE a.run_id = $1::uuid
 		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
@@ -570,13 +569,12 @@ func (s *Store) DailyHistory(ctx context.Context, days int, category, antiBot st
 		SELECT
 			a.run_id::text,
 			a.contender_slug,
-			COALESCE(r.installed_version, c.installed_version) AS installed_version,
+			r.installed_version,
 			a.verdict,
 			a.timing_ms,
 			a.peak_memory_mb
 		FROM bench.attempts a
 		JOIN bench.targets t ON t.id = a.target_id
-		JOIN bench.contenders c ON c.slug = a.contender_slug
 		LEFT JOIN bench.run_contender_rollups r ON r.run_id = a.run_id AND r.contender_slug = a.contender_slug
 		WHERE a.run_id = ANY($1::uuid[])
 		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))

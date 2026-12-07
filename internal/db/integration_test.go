@@ -1313,9 +1313,25 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 	if err := store.SaveRunRollups(ctx, dailyRun.ID, rollups); err != nil {
 		t.Fatalf("SaveRunRollups: %v", err)
 	}
-	// Update catalog version AFTER saving rollups to confirm per-run version takes precedence.
+	// Re-saving rollups with a different version must preserve the already-recorded per-run version.
+	differentVer := "9.9.9"
+	retryRollups := append([]metrics.ContenderRollup(nil), rollups...)
+	for i := range retryRollups {
+		if retryRollups[i].ContenderSlug == cTopSuccess {
+			retryRollups[i].InstalledVersion = &differentVer
+		}
+	}
+	if err := store.SaveRunRollups(ctx, dailyRun.ID, retryRollups); err != nil {
+		t.Fatalf("SaveRunRollups retry: %v", err)
+	}
+	// Update catalog versions AFTER saving rollups:
+	// - cTopSuccess must keep its recorded per-run version (1.65.2), not 1.66.0 or 9.9.9.
+	// - cFastLowMem had NULL per-run version and must stay nil on historical run views (no catalog backfill).
 	if err := store.UpdateContenderInstalledVersion(ctx, cTopSuccess, "1.66.0"); err != nil {
 		t.Fatalf("UpdateContenderInstalledVersion(%s): %v", cTopSuccess, err)
+	}
+	if err := store.UpdateContenderInstalledVersion(ctx, cFastLowMem, "2.0.0"); err != nil {
+		t.Fatalf("UpdateContenderInstalledVersion(%s): %v", cFastLowMem, err)
 	}
 	runVersions, err := store.ListRunInstalledVersions(ctx, dailyRun.ID)
 	if err != nil || runVersions[cTopSuccess] != runVerTop {
@@ -1374,12 +1390,18 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 	if fullMat.Contenders[0].InstalledVersion == nil || *fullMat.Contenders[0].InstalledVersion != runVerTop {
 		t.Fatalf("cTopSuccess matrix installed_version = %v, want %q", fullMat.Contenders[0].InstalledVersion, runVerTop)
 	}
+	if fullMat.Contenders[1].InstalledVersion != nil {
+		t.Fatalf("cFastLowMem matrix installed_version = %v, want nil (no catalog backfill onto historical run)", fullMat.Contenders[1].InstalledVersion)
+	}
 	board, err := store.LatestDailyLeaderboard(ctx, "", "")
-	if err != nil || board == nil || len(board.Rows) == 0 {
+	if err != nil || board == nil || len(board.Rows) < 2 {
 		t.Fatalf("LatestDailyLeaderboard = (%+v, %v)", board, err)
 	}
 	if board.Rows[0].ContenderSlug != cTopSuccess || board.Rows[0].InstalledVersion == nil || *board.Rows[0].InstalledVersion != runVerTop {
 		t.Fatalf("LatestDailyLeaderboard top row installed_version = %v, want %q", board.Rows[0].InstalledVersion, runVerTop)
+	}
+	if board.Rows[1].ContenderSlug == cFastLowMem && board.Rows[1].InstalledVersion != nil {
+		t.Fatalf("LatestDailyLeaderboard cFastLowMem installed_version = %v, want nil", board.Rows[1].InstalledVersion)
 	}
 	if len(fullMat.Domains) != 2 || len(fullMat.Cells) != 6 {
 		t.Fatalf("domains=%d cells=%d, want 2 and 6", len(fullMat.Domains), len(fullMat.Cells))
