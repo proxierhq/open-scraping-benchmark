@@ -357,8 +357,15 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 			lowerLine := strings.ToLower(codeLine)
 			for _, forbidden := range []string{
 				"docker push",
+				"docker compose push",
+				"docker buildx",
 				"docker/build-push-action",
 				"push: true",
+				"--push",
+				"type=registry",
+				"podman push",
+				"skopeo copy",
+				"crane push",
 				"ghcr.io/",
 				"docker.io/",
 			} {
