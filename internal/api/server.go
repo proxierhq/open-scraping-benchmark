@@ -129,13 +129,13 @@ type ServerOptions struct {
 
 // LeaderboardResponse is the JSON payload returned by GET /api/v1/leaderboard.
 type LeaderboardResponse struct {
-	RunID           *string            `json:"run_id"`
-	RunType         string             `json:"run_type"`
-	Category        string             `json:"category,omitempty"`
-	AntiBot         string             `json:"anti_bot,omitempty"`
-	CompletedAt     *time.Time         `json:"completed_at"`
-	RunnerLocation  string             `json:"runner_location"`
-	JudgeMode       string             `json:"judge_mode"`
+	RunID              *string                `json:"run_id"`
+	RunType            string                 `json:"run_type"`
+	Category           string                 `json:"category,omitempty"`
+	AntiBot            string                 `json:"anti_bot,omitempty"`
+	CompletedAt        *time.Time             `json:"completed_at"`
+	RunnerLocation     string                 `json:"runner_location"`
+	JudgeMode          string                 `json:"judge_mode"`
 	RankingCriteria    []string               `json:"ranking_criteria"`
 	Contenders         []LeaderboardEntry     `json:"contenders"`
 	LiveTestContenders *[]LiveTestRosterEntry `json:"live_test_contenders,omitempty"`

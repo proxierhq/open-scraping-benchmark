@@ -220,11 +220,41 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		return nil, fmt.Errorf("acquire live test admission lock: %w", err)
 	}
 
-	// 1. 24h normalized-host cache lookup inside TX.
+	// 0. Resolve the exact active live-test contender roster atomically inside TX.
+	rosterRows, err := tx.Query(ctx, `
+		SELECT slug
+		FROM bench.contenders
+		WHERE enabled = TRUE
+		  AND live_test_enabled = TRUE
+		ORDER BY slug ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("admit live test list roster: %w", err)
+	}
+	rosterSlugs := make([]string, 0)
+	for rosterRows.Next() {
+		var slug string
+		if scanErr := rosterRows.Scan(&slug); scanErr != nil {
+			rosterRows.Close()
+			return nil, fmt.Errorf("admit live test scan roster slug: %w", scanErr)
+		}
+		rosterSlugs = append(rosterSlugs, slug)
+	}
+	if err := rosterRows.Err(); err != nil {
+		rosterRows.Close()
+		return nil, fmt.Errorf("admit live test iterate roster: %w", err)
+	}
+	rosterRows.Close()
+	if len(rosterSlugs) == 0 {
+		return nil, ErrLiveTestUnavailable
+	}
+
+	// 1. 24h normalized-host cache lookup inside TX, matching the exact active roster_slugs
+	// so pre-migration or pre-toggle runs are never served as stale cache hits.
 	var cachedRun Run
 	err = tx.QueryRow(ctx, `
 		SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
-		       r.target_url, r.normalized_host,
+		       r.target_url, r.normalized_host, r.roster_slugs,
 		       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
 		       r.started_at, r.completed_at, r.created_at
 		FROM bench.runs r
@@ -232,9 +262,10 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		  AND r.normalized_host = $1
 		  AND r.status IN ('queued', 'running', 'completed')
 		  AND r.created_at >= $2
+		  AND r.roster_slugs = $3::text[]
 		ORDER BY r.created_at DESC
 		LIMIT 1
-	`, host, params.CacheSince.UTC()).Scan(
+	`, host, params.CacheSince.UTC(), rosterSlugs).Scan(
 		&cachedRun.ID,
 		&cachedRun.RunType,
 		&cachedRun.Status,
@@ -242,6 +273,7 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		&cachedRun.JudgeMode,
 		&cachedRun.TargetURL,
 		&cachedRun.NormalizedHost,
+		&cachedRun.RosterSlugs,
 		&cachedRun.AttemptCount,
 		&cachedRun.StartedAt,
 		&cachedRun.CompletedAt,
@@ -274,16 +306,16 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		return nil, ErrLiveTestCapacityExceeded
 	}
 
-	// 3. Insert bench.runs + bench.jobs atomically.
+	// 3. Insert bench.runs + bench.jobs atomically with the persisted roster_slugs.
 	var outRun Run
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO bench.runs (
-			id, run_type, status, runner_location, judge_mode, target_url, normalized_host
+			id, run_type, status, runner_location, judge_mode, target_url, normalized_host, roster_slugs
 		) VALUES (
-			$1::uuid, $2, $3, $4, $5, $6, $7
+			$1::uuid, $2, $3, $4, $5, $6, $7, $8::text[]
 		)
 		RETURNING id::text, run_type, status, runner_location, judge_mode,
-		          target_url, normalized_host, started_at, completed_at, created_at
+		          target_url, normalized_host, roster_slugs, started_at, completed_at, created_at
 	`,
 		run.ID,
 		run.RunType,
@@ -292,6 +324,7 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		run.JudgeMode,
 		run.TargetURL,
 		run.NormalizedHost,
+		rosterSlugs,
 	).Scan(
 		&outRun.ID,
 		&outRun.RunType,
@@ -300,6 +333,7 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		&outRun.JudgeMode,
 		&outRun.TargetURL,
 		&outRun.NormalizedHost,
+		&outRun.RosterSlugs,
 		&outRun.StartedAt,
 		&outRun.CompletedAt,
 		&outRun.CreatedAt,
@@ -356,7 +390,7 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 	var out Run
 	err := s.pool.QueryRow(ctx, `
 		SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
-		       r.target_url, r.normalized_host,
+		       r.target_url, r.normalized_host, r.roster_slugs,
 		       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
 		       r.started_at, r.completed_at, r.created_at
 		FROM bench.runs r
@@ -369,6 +403,7 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 		&out.JudgeMode,
 		&out.TargetURL,
 		&out.NormalizedHost,
+		&out.RosterSlugs,
 		&out.AttemptCount,
 		&out.StartedAt,
 		&out.CompletedAt,

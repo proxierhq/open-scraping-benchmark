@@ -34,10 +34,10 @@ var disallowedIPv4Prefixes = mustParsePrefixes([]string{
 // allowedIPv6Exceptions lists more-specific IANA IPv6 Special-Purpose Address
 // Registry entries inside 2001::/23 that IANA explicitly marks Globally Reachable.
 var allowedIPv6Exceptions = mustParsePrefixes([]string{
-	"2001:1::1/128",  // Port Control Protocol Anycast (RFC 7723)
-	"2001:1::2/128",  // Traversal Using Relays around NAT Anycast (RFC 8155)
-	"2001:1::3/128",  // DNS-SD Anycast (RFC 8775)
-	"2001:3::/32",    // AMT (RFC 7450)
+	"2001:1::1/128",   // Port Control Protocol Anycast (RFC 7723)
+	"2001:1::2/128",   // Traversal Using Relays around NAT Anycast (RFC 8155)
+	"2001:1::3/128",   // DNS-SD Anycast (RFC 8775)
+	"2001:3::/32",     // AMT (RFC 7450)
 	"2001:4:112::/48", // AS112-v6 (RFC 7535)
 })
 

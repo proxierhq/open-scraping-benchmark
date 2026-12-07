@@ -164,6 +164,57 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || revertedCloak.LiveTestEnabled || !revertedCloak.Enabled {
 		t.Fatalf("UpdateContender(cloakbrowser, live_test_enabled=false) = (%+v, %v)", revertedCloak, err)
 	}
+
+	// Verify AdmitLiveTest persists roster_slugs and scopes 24h host cache by exact roster.
+	cacheSince := time.Now().UTC().Add(-24 * time.Hour)
+	rosterHost := "roster-cache.example"
+	rosterURL := "https://roster-cache.example/"
+	admit1, err := store.AdmitLiveTest(ctx, db.AdmitLiveTestParams{
+		Run:            db.Run{RunnerLocation: "EU (Helsinki)", JudgeMode: "none", TargetURL: &rosterURL},
+		NormalizedHost: rosterHost,
+		CacheSince:     cacheSince,
+		MaxConcurrent:  5,
+		Payload:        map[string]any{"target_url": rosterURL},
+	})
+	if err != nil || admit1.Cached || len(admit1.Run.RosterSlugs) != 18 {
+		t.Fatalf("AdmitLiveTest #1 = (%+v, %v), want fresh run with 18 roster_slugs", admit1, err)
+	}
+	// Same roster within 24h -> cache hit.
+	admit2, err := store.AdmitLiveTest(ctx, db.AdmitLiveTestParams{
+		Run:            db.Run{RunnerLocation: "EU (Helsinki)", JudgeMode: "none", TargetURL: &rosterURL},
+		NormalizedHost: rosterHost,
+		CacheSince:     cacheSince,
+		MaxConcurrent:  5,
+		Payload:        map[string]any{"target_url": rosterURL},
+	})
+	if err != nil || !admit2.Cached || admit2.Run.ID != admit1.Run.ID {
+		t.Fatalf("AdmitLiveTest #2 (same roster) = (%+v, %v), want cache hit on %s", admit2, err, admit1.Run.ID)
+	}
+	// Admin enables CloakBrowser for Live Test -> roster changes (19) -> cache miss, new run admitted,
+	// while old run remains accessible by ID via GetRun.
+	if _, err := store.UpdateContender(ctx, "cloakbrowser", db.ContenderPatch{LiveTestEnabled: &enableLive}); err != nil {
+		t.Fatalf("enable cloakbrowser live test: %v", err)
+	}
+	admit3, err := store.AdmitLiveTest(ctx, db.AdmitLiveTestParams{
+		Run:            db.Run{RunnerLocation: "EU (Helsinki)", JudgeMode: "none", TargetURL: &rosterURL},
+		NormalizedHost: rosterHost,
+		CacheSince:     cacheSince,
+		MaxConcurrent:  5,
+		Payload:        map[string]any{"target_url": rosterURL},
+	})
+	if err != nil || admit3.Cached || admit3.Run.ID == admit1.Run.ID || len(admit3.Run.RosterSlugs) != 19 {
+		t.Fatalf("AdmitLiveTest #3 (changed roster) = (%+v, %v), want cache miss with 19 roster_slugs", admit3, err)
+	}
+	if oldRun, err := store.GetRun(ctx, admit1.Run.ID); err != nil || len(oldRun.RosterSlugs) != 18 {
+		t.Fatalf("GetRun(old run) = (%+v, %v), want accessible with 18 roster_slugs", oldRun, err)
+	}
+	// Clean up test runs & revert cloakbrowser so subsequent integration assertions start clean.
+	if _, err := pool.Exec(ctx, `DELETE FROM bench.runs WHERE id IN ($1::uuid, $2::uuid)`, admit1.Run.ID, admit3.Run.ID); err != nil {
+		t.Fatalf("cleanup roster cache test runs: %v", err)
+	}
+	if _, err := store.UpdateContender(ctx, "cloakbrowser", db.ContenderPatch{LiveTestEnabled: &disableLive}); err != nil {
+		t.Fatalf("revert cloakbrowser live test: %v", err)
+	}
 	listedTargets, err := store.ListTargets(ctx, true)
 	if err != nil || len(listedTargets) == 0 {
 		t.Fatalf("ListTargets = (%d, %v), want > 0", len(listedTargets), err)

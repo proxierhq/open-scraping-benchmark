@@ -300,18 +300,56 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		return fmt.Errorf("runner: mark run %s running: %w", run.ID, err)
 	}
 
-	contenders, err := r.store.ListContenders(ctx, true)
-	if err != nil {
-		return fmt.Errorf("runner: list enabled contenders: %w", err)
-	}
-	if run.RunType == "live" {
-		liveContenders := make([]db.Contender, 0, len(contenders))
-		for _, c := range contenders {
-			if c.LiveTestEnabled {
-				liveContenders = append(liveContenders, c)
+	var contenders []db.Contender
+	if run.RunType == "live" && len(run.RosterSlugs) > 0 {
+		// Resume/execute strictly against the persisted roster captured at admission so
+		// retries never combine two different rosters if an admin toggles flags mid-run.
+		allContenders, listErr := r.store.ListContenders(ctx, false)
+		if listErr != nil {
+			return fmt.Errorf("runner: list contenders for persisted roster: %w", listErr)
+		}
+		bySlug := make(map[string]db.Contender, len(allContenders))
+		for _, c := range allContenders {
+			bySlug[c.Slug] = c
+		}
+		contenders = make([]db.Contender, 0, len(run.RosterSlugs))
+		for _, slug := range run.RosterSlugs {
+			if c, ok := bySlug[slug]; ok {
+				contenders = append(contenders, c)
 			}
 		}
-		contenders = liveContenders
+	} else {
+		var listErr error
+		contenders, listErr = r.store.ListContenders(ctx, true)
+		if listErr != nil {
+			return fmt.Errorf("runner: list enabled contenders: %w", listErr)
+		}
+		if run.RunType == "live" {
+			liveContenders := make([]db.Contender, 0, len(contenders))
+			for _, c := range contenders {
+				if c.LiveTestEnabled {
+					liveContenders = append(liveContenders, c)
+				}
+			}
+			contenders = liveContenders
+		}
+	}
+
+	if run.RunType == "live" && len(contenders) == 0 {
+		failedAt := r.now().UTC()
+		_ = r.store.MarkRunFailed(ctx, run.ID, failedAt)
+		if r.events != nil {
+			r.events.Publish(run.ID, Event{
+				Type:  EventTypeDone,
+				RunID: run.ID,
+				Done: &DonePayload{
+					RunID:       run.ID,
+					Status:      "failed",
+					CompletedAt: &failedAt,
+				},
+			})
+		}
+		return fmt.Errorf("runner: live test %s has no eligible contenders", run.ID)
 	}
 
 	targets, err := r.resolveTargets(ctx, run)

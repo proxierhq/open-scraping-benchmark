@@ -384,6 +384,10 @@ func (s *server) handleCreateLiveTest(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if err != nil {
+		if errors.Is(err, db.ErrLiveTestUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "live test temporarily unavailable: no engines enabled")
+			return
+		}
 		if errors.Is(err, db.ErrLiveTestCapacityExceeded) {
 			writeError(w, http.StatusTooManyRequests, "live test capacity reached; please retry shortly")
 			return

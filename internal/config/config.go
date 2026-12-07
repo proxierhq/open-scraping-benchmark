@@ -44,10 +44,10 @@ type Config struct {
 
 	ProxyURLTemplate string
 
-	RunnerLocation         string
-	RunnerMode             string
-	AdapterMockURL         string
-	AdapterURLTemplate     string
+	RunnerLocation           string
+	RunnerMode               string
+	AdapterMockURL           string
+	AdapterURLTemplate       string
 	DailyScheduleUTCHour     int
 	DailyScheduleUTCMinute   int
 	TrustedProxyCIDRs        []netip.Prefix
@@ -174,38 +174,38 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 
 	cfg := Config{
-		DatabaseURL:            getStr("DATABASE_URL", ""),
-		APIBindAddr:            getStr("API_BIND_ADDR", DefaultAPIBindAddr),
-		InternalAPISecret:      getStr("INTERNAL_API_SECRET", ""),
-		ProxyURLTemplate:       getStr("PROXY_URL_TEMPLATE", ""),
-		RunnerLocation:         getStr("RUNNER_LOCATION", DefaultRunnerLocation),
-		RunnerMode:             strings.ToLower(getStr("RUNNER_MODE", DefaultRunnerMode)),
-		AdapterMockURL:         getStr("ADAPTER_MOCK_URL", DefaultAdapterMockURL),
-		AdapterURLTemplate:     getStr("ADAPTER_URL_TEMPLATE", DefaultAdapterURLTemplate),
+		DatabaseURL:              getStr("DATABASE_URL", ""),
+		APIBindAddr:              getStr("API_BIND_ADDR", DefaultAPIBindAddr),
+		InternalAPISecret:        getStr("INTERNAL_API_SECRET", ""),
+		ProxyURLTemplate:         getStr("PROXY_URL_TEMPLATE", ""),
+		RunnerLocation:           getStr("RUNNER_LOCATION", DefaultRunnerLocation),
+		RunnerMode:               strings.ToLower(getStr("RUNNER_MODE", DefaultRunnerMode)),
+		AdapterMockURL:           getStr("ADAPTER_MOCK_URL", DefaultAdapterMockURL),
+		AdapterURLTemplate:       getStr("ADAPTER_URL_TEMPLATE", DefaultAdapterURLTemplate),
 		DailyScheduleUTCHour:     dailyUTCHour,
 		DailyScheduleUTCMinute:   dailyUTCMinute,
 		TrustedProxyCIDRs:        trustedProxyCIDRs,
 		TrustCloudflareHeader:    trustCloudflareHeader,
 		EgressProxyBindAddr:      getStr("EGRESS_PROXY_BIND_ADDR", DefaultEgressProxyBindAddr),
 		EgressProxyAdvertiseAddr: getStr("EGRESS_PROXY_ADVERTISE_ADDR", ""),
-		VerdictJudge:           strings.ToLower(getStr("VERDICT_JUDGE", DefaultVerdictJudge)),
-		TypesafeAPIKey:         getStr("TYPESAFE_API_KEY", ""),
-		JevModel:               jevModel,
-		JevTimeoutMS:           jevTimeoutMS,
-		JevDailyCallCap:        jevDailyCallCap,
-		ScreenshotStorageDir:   getStr("SCREENSHOT_STORAGE_DIR", DefaultScreenshotStorageDir),
-		ScreenshotDailyTTL:     screenshotDailyTTL,
-		ScreenshotLiveTTL:      screenshotLiveTTL,
-		TurnstileSecretKey:     getStr("TURNSTILE_SECRET_KEY", ""),
-		LiveTestHostCacheHours: liveHostCacheHours,
-		LiveTestIPLimitPerHour: liveIPLimit,
-		LiveTestMaxConcurrent:  liveMaxConcurrent,
-		SnapshotGitEnabled:     snapshotEnabled,
-		SnapshotGitRepoURL:     getStr("SNAPSHOT_GIT_REPO_URL", ""),
-		SnapshotGitBranch:      getStr("SNAPSHOT_GIT_BRANCH", DefaultSnapshotGitBranch),
-		SnapshotGitBotName:     getStr("SNAPSHOT_GIT_BOT_NAME", ""),
-		SnapshotGitBotEmail:    getStr("SNAPSHOT_GIT_BOT_EMAIL", ""),
-		SnapshotGitToken:       getStr("SNAPSHOT_GIT_TOKEN", ""),
+		VerdictJudge:             strings.ToLower(getStr("VERDICT_JUDGE", DefaultVerdictJudge)),
+		TypesafeAPIKey:           getStr("TYPESAFE_API_KEY", ""),
+		JevModel:                 jevModel,
+		JevTimeoutMS:             jevTimeoutMS,
+		JevDailyCallCap:          jevDailyCallCap,
+		ScreenshotStorageDir:     getStr("SCREENSHOT_STORAGE_DIR", DefaultScreenshotStorageDir),
+		ScreenshotDailyTTL:       screenshotDailyTTL,
+		ScreenshotLiveTTL:        screenshotLiveTTL,
+		TurnstileSecretKey:       getStr("TURNSTILE_SECRET_KEY", ""),
+		LiveTestHostCacheHours:   liveHostCacheHours,
+		LiveTestIPLimitPerHour:   liveIPLimit,
+		LiveTestMaxConcurrent:    liveMaxConcurrent,
+		SnapshotGitEnabled:       snapshotEnabled,
+		SnapshotGitRepoURL:       getStr("SNAPSHOT_GIT_REPO_URL", ""),
+		SnapshotGitBranch:        getStr("SNAPSHOT_GIT_BRANCH", DefaultSnapshotGitBranch),
+		SnapshotGitBotName:       getStr("SNAPSHOT_GIT_BOT_NAME", ""),
+		SnapshotGitBotEmail:      getStr("SNAPSHOT_GIT_BOT_EMAIL", ""),
+		SnapshotGitToken:         getStr("SNAPSHOT_GIT_TOKEN", ""),
 	}
 
 	if err := cfg.Validate(); err != nil {

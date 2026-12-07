@@ -196,6 +196,17 @@ func (f *fakeBenchStore) CountActiveLiveRuns(_ context.Context) (int, error) {
 func (f *fakeBenchStore) AdmitLiveTest(_ context.Context, params db.AdmitLiveTestParams) (*db.AdmitLiveTestResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.contenders) > 0 {
+		roster := make([]string, 0, len(f.contenders))
+		for _, c := range f.contenders {
+			if c.Enabled && c.LiveTestEnabled {
+				roster = append(roster, c.Slug)
+			}
+		}
+		if len(roster) == 0 {
+			return nil, db.ErrLiveTestUnavailable
+		}
+	}
 	host := strings.ToLower(strings.TrimSpace(params.NormalizedHost))
 	if r, ok := f.recentLiveByHost[host]; ok && !r.CreatedAt.Before(params.CacheSince) {
 		cp := *r
@@ -1944,5 +1955,30 @@ func TestLeaderboardLiveTestContendersAndAdminToggle(t *testing.T) {
 	handler.ServeHTTP(emptyRec, httptest.NewRequest(http.MethodGet, "/api/v1/leaderboard", nil))
 	if !strings.Contains(emptyRec.Body.String(), `"live_test_contenders":[]`) {
 		t.Fatalf("expected explicit empty live_test_contenders array, got: %s", emptyRec.Body.String())
+	}
+
+	// 4. POST /api/v1/live-tests returns 503 when zero contenders are live-test enabled.
+	liveHandler := NewHandler(ServerOptions{
+		BenchStore:              store,
+		InternalAPISecret:       secret,
+		LiveTestEgressProtected: true,
+		Turnstile:               stubTurnstile{allow: true},
+		Validator: ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: staticResolver{
+				ips: map[string][]net.IPAddr{
+					"example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+			},
+		}),
+	})
+	zeroLiveReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/live-tests",
+		strings.NewReader(`{"url":"https://example.com","turnstile_token":"ok-token"}`),
+	)
+	zeroLiveRec := httptest.NewRecorder()
+	liveHandler.ServeHTTP(zeroLiveRec, zeroLiveReq)
+	if zeroLiveRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/v1/live-tests with 0 live contenders status = %d, want 503 (body=%s)", zeroLiveRec.Code, zeroLiveRec.Body.String())
 	}
 }
