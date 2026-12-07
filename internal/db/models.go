@@ -315,6 +315,38 @@ type DomainMatrixResult struct {
 	Attempts    []PublicAttempt `json:"attempts"`
 }
 
+// PublicDomain is the public-safe projection of an active target in `bench.targets`.
+type PublicDomain struct {
+	Domain   string `json:"domain"`
+	URL      string `json:"url"`
+	Category string `json:"category"`
+	AntiBot  string `json:"anti_bot"`
+}
+
+// PublicDomainsCatalog holds active target domains and their sorted distinct filter facets.
+type PublicDomainsCatalog struct {
+	Domains        []PublicDomain `json:"domains"`
+	Categories     []string       `json:"categories"`
+	AntiBotVendors []string       `json:"anti_bot_vendors"`
+}
+
+// MatrixCell is a compact public-safe domain x contender cell for the latest completed daily run.
+// It intentionally omits `visible_text_sample`, raw HTML, credentials, and `error_message`.
+type MatrixCell struct {
+	AttemptID     int64    `json:"attempt_id"`
+	Domain        string   `json:"domain"`
+	ContenderSlug string   `json:"contender_slug"`
+	Verdict       string   `json:"verdict"`
+	VerdictSource string   `json:"verdict_source"`
+	VerdictReason string   `json:"verdict_reason,omitempty"`
+	HTTPStatus    *int     `json:"http_status,omitempty"`
+	TimingMS      int      `json:"timing_ms"`
+	PeakMemoryMB  *float64 `json:"peak_memory_mb,omitempty"`
+	MemoryScope   string   `json:"memory_scope"`
+	ScreenshotID  *string  `json:"-"`
+	ScreenshotURL *string  `json:"screenshot_url,omitempty"`
+}
+
 // ScreenshotPath formats the canonical public API path for a non-empty screenshot ID.
 func ScreenshotPath(id *string) *string {
 	if id == nil || strings.TrimSpace(*id) == "" {

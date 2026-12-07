@@ -58,6 +58,8 @@ type LeaderboardStore interface {
 type BenchStore interface {
 	LatestDailyLeaderboard(ctx context.Context, category, antiBot string) (*db.DailyLeaderboard, error)
 	DailyHistory(ctx context.Context, days int, category, antiBot string) ([]db.DailyHistoryRun, error)
+	ListPublicDomains(ctx context.Context) (*db.PublicDomainsCatalog, error)
+	LatestDailyMatrix(ctx context.Context, category, antiBot string) (*db.DailyMatrix, error)
 	DomainMatrix(ctx context.Context, domain string) (*db.DomainMatrixResult, error)
 
 	FindRecentLiveRun(ctx context.Context, normalizedHost string, since time.Time) (*db.Run, error)
@@ -129,6 +131,26 @@ type LeaderboardResponse struct {
 	Contenders      []LeaderboardEntry `json:"contenders"`
 }
 
+// DomainsResponse is the JSON payload returned by GET /api/v1/domains.
+type DomainsResponse struct {
+	Domains        []db.PublicDomain `json:"domains"`
+	Categories     []string          `json:"categories"`
+	AntiBotVendors []string          `json:"anti_bot_vendors"`
+}
+
+// MatrixResponse is the JSON payload returned by GET /api/v1/matrix.
+type MatrixResponse struct {
+	RunID          *string            `json:"run_id"`
+	CompletedAt    *time.Time         `json:"completed_at"`
+	RunnerLocation string             `json:"runner_location"`
+	JudgeMode      string             `json:"judge_mode"`
+	Category       string             `json:"category,omitempty"`
+	AntiBot        string             `json:"anti_bot,omitempty"`
+	Contenders     []LeaderboardEntry `json:"contenders"`
+	Domains        []db.PublicDomain  `json:"domains"`
+	Cells          []db.MatrixCell    `json:"cells"`
+}
+
 type server struct {
 	opts ServerOptions
 	now  func() time.Time
@@ -164,7 +186,9 @@ func NewHandler(opts ServerOptions) http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /api/v1/leaderboard", s.handleLeaderboard)
 	mux.HandleFunc("GET /api/v1/history", s.handleHistory)
+	mux.HandleFunc("GET /api/v1/domains", s.handleDomains)
 	mux.HandleFunc("GET /api/v1/domains/{domain}", s.handleDomainMatrix)
+	mux.HandleFunc("GET /api/v1/matrix", s.handleMatrix)
 	mux.HandleFunc("POST /api/v1/live-tests", s.handleCreateLiveTest)
 	mux.HandleFunc("GET /api/v1/live-tests/{id}", s.handleGetLiveTest)
 	mux.HandleFunc("GET /api/v1/live-tests/{id}/events", s.handleLiveTestEvents)

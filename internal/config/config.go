@@ -16,7 +16,7 @@ const (
 	DefaultRunnerLocation         = "EU (Helsinki)"
 	DefaultRunnerMode             = "mock"
 	DefaultVerdictJudge           = "none"
-	DefaultJevModel               = "jev-1.14"
+	DefaultJevModel               = "jev-1.14.0"
 	DefaultJevTimeoutMS           = 3000
 	DefaultJevDailyCallCap        = 5000
 	DefaultScreenshotStorageDir   = "/data/screenshots"

@@ -39,7 +39,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 	mem95 := 310.0
 	status200 := 200
 	conf := 0.94
-	model := "jev-1.14"
+	model := "jev-1.14.0"
 
 	snapDate := time.Date(2026, 5, 31, 3, 15, 0, 0, time.UTC)
 	snap := DailySnapshot{
@@ -127,7 +127,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 	if len(decoded.Contenders) != 1 || decoded.Contenders[0].SuccessRate != 100.0 {
 		t.Errorf("unexpected contenders: %+v", decoded.Contenders)
 	}
-	if len(decoded.Attempts) != 1 || decoded.Attempts[0].JudgeModel == nil || *decoded.Attempts[0].JudgeModel != "jev-1.14" {
+	if len(decoded.Attempts) != 1 || decoded.Attempts[0].JudgeModel == nil || *decoded.Attempts[0].JudgeModel != "jev-1.14.0" {
 		t.Errorf("unexpected attempts: %+v", decoded.Attempts)
 	}
 }

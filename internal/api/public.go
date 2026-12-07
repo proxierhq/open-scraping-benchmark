@@ -54,27 +54,7 @@ func (s *server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if board.JudgeMode != "" {
 				resp.JudgeMode = board.JudgeMode
 			}
-			entries := make([]LeaderboardEntry, 0, len(board.Rows))
-			for _, row := range board.Rows {
-				entries = append(entries, LeaderboardEntry{
-					ContenderRollup:     row.ContenderRollup,
-					DisplayName:         row.DisplayName,
-					Kind:                row.Kind,
-					Language:            row.Language,
-					DefaultMode:         row.DefaultMode,
-					Headed:              row.Headed,
-					SupportsScreenshots: row.SupportsScreenshots,
-					MemoryScope:         row.MemoryScope,
-					License:             row.License,
-					RepoURL:             row.RepoURL,
-					VersionPin:          row.VersionPin,
-					Notes:               row.Notes,
-				})
-			}
-			slices.SortFunc(entries, func(a, b LeaderboardEntry) int {
-				return metrics.CompareRollups(a.ContenderRollup, b.ContenderRollup)
-			})
-			resp.Contenders = entries
+			resp.Contenders = leaderboardEntriesFromRows(board.Rows)
 		}
 
 	case s.opts.Store != nil:
@@ -139,6 +119,121 @@ func (s *server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		"anti_bot": antiBot,
 		"runs":     runs,
 	})
+}
+
+func (s *server) handleDomains(w http.ResponseWriter, r *http.Request) {
+	resp := DomainsResponse{
+		Domains:        []db.PublicDomain{},
+		Categories:     []string{},
+		AntiBotVendors: []string{},
+	}
+
+	if s.opts.BenchStore != nil {
+		catalog, err := s.opts.BenchStore.ListPublicDomains(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load domains")
+			return
+		}
+		if catalog != nil {
+			if len(catalog.Domains) > 0 {
+				resp.Domains = make([]db.PublicDomain, len(catalog.Domains))
+				copy(resp.Domains, catalog.Domains)
+				for i := range resp.Domains {
+					resp.Domains[i].URL = db.SanitizePublicTargetURL(resp.Domains[i].URL)
+				}
+			}
+			if len(catalog.Categories) > 0 {
+				resp.Categories = make([]string, len(catalog.Categories))
+				copy(resp.Categories, catalog.Categories)
+			}
+			if len(catalog.AntiBotVendors) > 0 {
+				resp.AntiBotVendors = make([]string, len(catalog.AntiBotVendors))
+				copy(resp.AntiBotVendors, catalog.AntiBotVendors)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) handleMatrix(w http.ResponseWriter, r *http.Request) {
+	category := strings.TrimSpace(r.URL.Query().Get("category"))
+	antiBot := strings.TrimSpace(r.URL.Query().Get("anti_bot"))
+
+	resp := MatrixResponse{
+		RunnerLocation: s.opts.RunnerLocation,
+		JudgeMode:      s.opts.JudgeMode,
+		Category:       category,
+		AntiBot:        antiBot,
+		Contenders:     []LeaderboardEntry{},
+		Domains:        []db.PublicDomain{},
+		Cells:          []db.MatrixCell{},
+	}
+
+	if s.opts.BenchStore != nil {
+		matrix, err := s.opts.BenchStore.LatestDailyMatrix(r.Context(), category, antiBot)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load matrix")
+			return
+		}
+		if matrix != nil {
+			if matrix.RunID != nil && strings.TrimSpace(*matrix.RunID) != "" {
+				runID := strings.TrimSpace(*matrix.RunID)
+				resp.RunID = &runID
+			}
+			resp.CompletedAt = matrix.CompletedAt
+			if matrix.RunnerLocation != "" {
+				resp.RunnerLocation = matrix.RunnerLocation
+			}
+			if matrix.JudgeMode != "" {
+				resp.JudgeMode = matrix.JudgeMode
+			}
+			resp.Contenders = leaderboardEntriesFromRows(matrix.Contenders)
+			if len(matrix.Domains) > 0 {
+				resp.Domains = make([]db.PublicDomain, len(matrix.Domains))
+				copy(resp.Domains, matrix.Domains)
+				for i := range resp.Domains {
+					resp.Domains[i].URL = db.SanitizePublicTargetURL(resp.Domains[i].URL)
+				}
+			}
+			if len(matrix.Cells) > 0 {
+				cells := make([]db.MatrixCell, len(matrix.Cells))
+				copy(cells, matrix.Cells)
+				for i := range cells {
+					if cells[i].ScreenshotURL == nil && cells[i].ScreenshotID != nil {
+						cells[i].ScreenshotURL = db.ScreenshotPath(cells[i].ScreenshotID)
+					}
+				}
+				resp.Cells = cells
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func leaderboardEntriesFromRows(rows []db.DailyLeaderboardRow) []LeaderboardEntry {
+	entries := make([]LeaderboardEntry, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, LeaderboardEntry{
+			ContenderRollup:     row.ContenderRollup,
+			DisplayName:         row.DisplayName,
+			Kind:                row.Kind,
+			Language:            row.Language,
+			DefaultMode:         row.DefaultMode,
+			Headed:              row.Headed,
+			SupportsScreenshots: row.SupportsScreenshots,
+			MemoryScope:         row.MemoryScope,
+			License:             row.License,
+			RepoURL:             row.RepoURL,
+			VersionPin:          row.VersionPin,
+			Notes:               row.Notes,
+		})
+	}
+	slices.SortFunc(entries, func(a, b LeaderboardEntry) int {
+		return metrics.CompareRollups(a.ContenderRollup, b.ContenderRollup)
+	})
+	return entries
 }
 
 func (s *server) handleDomainMatrix(w http.ResponseWriter, r *http.Request) {

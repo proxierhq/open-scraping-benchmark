@@ -26,8 +26,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.VerdictJudge != "none" {
 		t.Errorf("VerdictJudge = %q, want %q", cfg.VerdictJudge, "none")
 	}
-	if cfg.JevModel != "jev-1.14" {
-		t.Errorf("JevModel = %q, want %q", cfg.JevModel, "jev-1.14")
+	if cfg.JevModel != "jev-1.14.0" {
+		t.Errorf("JevModel = %q, want %q", cfg.JevModel, "jev-1.14.0")
 	}
 	if cfg.RunnerLocation != "EU (Helsinki)" {
 		t.Errorf("RunnerLocation = %q, want %q", cfg.RunnerLocation, "EU (Helsinki)")
@@ -51,7 +51,7 @@ func TestVerdictJudgeValidation(t *testing.T) {
 			name: "jev requires api key",
 			env: map[string]string{
 				"VERDICT_JUDGE": "jev",
-				"JEV_MODEL":     "jev-1.14",
+				"JEV_MODEL":     "jev-1.14.0",
 			},
 			wantErr: "TYPESAFE_API_KEY is required",
 		},
@@ -87,7 +87,15 @@ func TestVerdictJudgeValidation(t *testing.T) {
 			env: map[string]string{
 				"VERDICT_JUDGE":    "jev",
 				"TYPESAFE_API_KEY": "ts_test_key",
-				"JEV_MODEL":        "jev-1.14",
+				"JEV_MODEL":        "jev-1.14.0",
+			},
+			wantErr: "",
+		},
+		{
+			name: "jev uses default pinned model when JEV_MODEL unset",
+			env: map[string]string{
+				"VERDICT_JUDGE":    "jev",
+				"TYPESAFE_API_KEY": "ts_test_key",
 			},
 			wantErr: "",
 		},
