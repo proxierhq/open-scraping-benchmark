@@ -24,6 +24,7 @@ type contenderSeed struct {
 type composeService struct {
 	Name          string
 	Image         string
+	PullPolicy    string
 	ContainerName string
 	BuildContext  string
 	Dockerfile    string
@@ -136,6 +137,8 @@ func parseComposeManifest(t *testing.T, path string) *composeManifest {
 				switch key {
 				case "image":
 					curSvc.Image = val
+				case "pull_policy":
+					curSvc.PullPolicy = val
 				case "container_name":
 					curSvc.ContainerName = val
 				case "cpus":
@@ -288,7 +291,8 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		})
 	}
 
-	// Verify cloakbrowser is strictly pinned to 0.6.5 (last keyless open-source release).
+	// Verify cloakbrowser is strictly pinned to 0.6.5 (last keyless release;
+	// MIT wrapper + proprietary Chromium binary under CloakBrowser Binary License v1.3).
 	cloakReqBytes, err := os.ReadFile(filepath.Join(root, "adapters", "cloakbrowser", "requirements.txt"))
 	if err != nil {
 		t.Fatalf("read adapters/cloakbrowser/requirements.txt: %v", err)
@@ -302,6 +306,77 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 	}
 	if !foundCloakPin {
 		t.Errorf("adapters/cloakbrowser/requirements.txt must strictly pin cloakbrowser==0.6.5")
+	}
+
+	// Verify proprietary-binary adapters (cloakbrowser, shardbrowser) enforce local builds
+	// (pull_policy: build, no external registry prefix) so prebuilt images are never pulled or redistributed.
+	for _, slug := range []string{"cloakbrowser", "shardbrowser"} {
+		svc := compose.Services["adapter-"+slug]
+		if svc == nil {
+			t.Fatalf("compose.adapters.yaml missing service adapter-%s", slug)
+		}
+		if strings.Contains(svc.Image, "/") {
+			t.Errorf("adapter-%s image %q must stay a local build-only tag (never push/redistribute prebuilt binary images)", slug, svc.Image)
+		}
+		if svc.PullPolicy != "build" {
+			t.Errorf("adapter-%s pull_policy = %q, want \"build\" (must always build locally)", slug, svc.PullPolicy)
+		}
+		if svc.Dockerfile != slug+"/Dockerfile" {
+			t.Errorf("adapter-%s must build locally from %s/Dockerfile, got %q", slug, slug, svc.Dockerfile)
+		}
+	}
+
+	// Verify no GitHub Actions workflow publishes or pushes prebuilt container images.
+	workflowsDir := filepath.Join(root, ".github", "workflows")
+	workflowEntries, err := os.ReadDir(workflowsDir)
+	if err != nil {
+		t.Fatalf("read .github/workflows: %v", err)
+	}
+	checkedWorkflows := 0
+	for _, entry := range workflowEntries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml") {
+			continue
+		}
+		checkedWorkflows++
+		wfBytes, err := os.ReadFile(filepath.Join(workflowsDir, name))
+		if err != nil {
+			t.Fatalf("read workflow %s: %v", name, err)
+		}
+		for lineNo, rawLine := range strings.Split(string(wfBytes), "\n") {
+			codeLine := strings.TrimSpace(rawLine)
+			if codeLine == "" || strings.HasPrefix(codeLine, "#") {
+				continue
+			}
+			if idx := strings.Index(codeLine, " #"); idx >= 0 {
+				codeLine = strings.TrimSpace(codeLine[:idx])
+			}
+			lowerLine := strings.ToLower(codeLine)
+			for _, forbidden := range []string{
+				"docker push",
+				"docker compose push",
+				"docker buildx",
+				"docker/build-push-action",
+				"push: true",
+				"--push",
+				"type=registry",
+				"podman push",
+				"skopeo copy",
+				"crane push",
+				"ghcr.io/",
+				"docker.io/",
+			} {
+				if strings.Contains(lowerLine, forbidden) {
+					t.Errorf(".github/workflows/%s:%d must not publish/push container images (matched %q)", name, lineNo+1, forbidden)
+				}
+			}
+		}
+	}
+	if checkedWorkflows == 0 {
+		t.Errorf("expected at least one workflow file in .github/workflows")
 	}
 
 	// Verify all required self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names

@@ -30,6 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
+# ShardBrowser uses an MIT launcher with a closed-source Chromium binary fetched
+# from upstream at build/runtime. Never publish or redistribute prebuilt images.
 COPY shardbrowser/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 

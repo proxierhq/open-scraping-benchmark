@@ -1,4 +1,4 @@
-"""CloakBrowser (0.6.5 keyless open-source release) stealth Chromium adapter (headed via Xvfb)."""
+"""CloakBrowser (0.6.5 keyless release; MIT wrapper, proprietary binary) stealth Chromium adapter (headed via Xvfb)."""
 
 from __future__ import annotations
 

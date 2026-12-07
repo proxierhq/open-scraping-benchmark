@@ -26,20 +26,48 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	}
 
 	foundCloak := false
+	foundShard := false
+	foundInvisible := false
 	for _, c := range contenders {
 		wantScreenshot := !noScreenshot[c.Slug]
 		if c.SupportsScreenshots != wantScreenshot {
 			t.Errorf("contender %q supports_screenshots = %v, want %v", c.Slug, c.SupportsScreenshots, wantScreenshot)
 		}
-		if c.Slug == "cloakbrowser" {
+		switch c.Slug {
+		case "cloakbrowser":
 			foundCloak = true
 			if c.VersionPin == nil || *c.VersionPin != "0.6.5" {
 				t.Errorf("cloakbrowser version_pin = %v, want \"0.6.5\"", c.VersionPin)
+			}
+			if c.License != "Proprietary (MIT wrapper)" {
+				t.Errorf("cloakbrowser license = %q, want %q", c.License, "Proprietary (MIT wrapper)")
+			}
+			if c.Notes == nil || !strings.Contains(strings.ToLower(*c.Notes), "proprietary") {
+				t.Errorf("cloakbrowser notes must explain proprietary binary / MIT wrapper, got %v", c.Notes)
+			}
+		case "shardbrowser":
+			foundShard = true
+			if c.License != "Proprietary (MIT launcher)" {
+				t.Errorf("shardbrowser license = %q, want %q", c.License, "Proprietary (MIT launcher)")
+			}
+			if c.Notes == nil || !strings.Contains(strings.ToLower(*c.Notes), "proprietary") {
+				t.Errorf("shardbrowser notes must explain closed-source/proprietary binary, got %v", c.Notes)
+			}
+		case "invisible-playwright":
+			foundInvisible = true
+			if c.License != "MIT / MPL-2.0" {
+				t.Errorf("invisible-playwright license = %q, want %q", c.License, "MIT / MPL-2.0")
 			}
 		}
 	}
 	if !foundCloak {
 		t.Error("expected cloakbrowser contender in seeds/contenders.json")
+	}
+	if !foundShard {
+		t.Error("expected shardbrowser contender in seeds/contenders.json")
+	}
+	if !foundInvisible {
+		t.Error("expected invisible-playwright contender in seeds/contenders.json")
 	}
 
 	targets, err := LoadTargetsFile(targetsPath)
