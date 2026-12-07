@@ -69,7 +69,7 @@ func (s *Store) CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64,
 	err = tx.QueryRow(ctx, `
 		INSERT INTO bench.flagged_verdicts (attempt_id, reason, note, status)
 		VALUES ($1, $2, $3, 'open')
-		RETURNING id, attempt_id, reason, note, status, override_verdict, resolved_by, resolved_at, created_at
+		RETURNING id, attempt_id, reason, note, status, override_verdict, reviewer_note, resolved_by, resolved_at, created_at
 	`, attemptID, reason, cleanNote).Scan(
 		&flag.ID,
 		&flag.AttemptID,
@@ -77,6 +77,7 @@ func (s *Store) CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64,
 		&flag.Note,
 		&flag.Status,
 		&flag.OverrideVerdict,
+		&flag.ReviewerNote,
 		&flag.ResolvedBy,
 		&flag.ResolvedAt,
 		&flag.CreatedAt,
@@ -99,6 +100,83 @@ func (s *Store) CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64,
 	return &flag, nil
 }
 
+const adminFlagItemSelect = `
+		SELECT
+			f.id,
+			f.attempt_id,
+			f.reason,
+			f.note,
+			f.status,
+			f.override_verdict,
+			f.reviewer_note,
+			f.resolved_by,
+			f.resolved_at,
+			f.created_at,
+			a.run_id::text,
+			r.run_type,
+			a.contender_slug,
+			a.target_url,
+			a.verdict,
+			a.verdict_source,
+			a.verdict_reason,
+			a.visible_text_sample,
+			a.judge_model,
+			a.confidence,
+			a.final_url,
+			a.title,
+			a.http_status,
+			a.timing_ms,
+			a.peak_memory_mb,
+			a.memory_scope,
+			a.error_kind,
+			a.error_message,
+			a.screenshot_id,
+			a.screenshot_pinned
+		FROM bench.flagged_verdicts f
+		JOIN bench.attempts a ON a.id = f.attempt_id
+		JOIN bench.runs r ON r.id = a.run_id
+`
+
+func scanAdminFlagItem(row pgx.Row) (AdminFlagItem, error) {
+	var item AdminFlagItem
+	if err := row.Scan(
+		&item.ID,
+		&item.AttemptID,
+		&item.Reason,
+		&item.Note,
+		&item.Status,
+		&item.OverrideVerdict,
+		&item.ReviewerNote,
+		&item.ResolvedBy,
+		&item.ResolvedAt,
+		&item.CreatedAt,
+		&item.RunID,
+		&item.RunType,
+		&item.ContenderSlug,
+		&item.TargetURL,
+		&item.Verdict,
+		&item.VerdictSource,
+		&item.VerdictReason,
+		&item.VisibleTextSample,
+		&item.JudgeModel,
+		&item.Confidence,
+		&item.FinalURL,
+		&item.Title,
+		&item.HTTPStatus,
+		&item.TimingMS,
+		&item.PeakMemoryMB,
+		&item.MemoryScope,
+		&item.ErrorKind,
+		&item.ErrorMessage,
+		&item.ScreenshotID,
+		&item.ScreenshotPinned,
+	); err != nil {
+		return AdminFlagItem{}, err
+	}
+	item.ScreenshotURL = ScreenshotPath(item.ScreenshotID)
+	return item, nil
+}
+
 // ListFlagsForAdmin returns flagged verdicts with full internal attempt evidence
 // (including `visible_text_sample`, `verdict_reason`, `final_url`, `title`,
 // `http_status`, and `screenshot_id`) strictly for authenticated admin review.
@@ -117,35 +195,7 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 		return nil, fmt.Errorf("%w: invalid flag status %q", ErrInvalidInput, status)
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT
-			f.id,
-			f.attempt_id,
-			f.reason,
-			f.note,
-			f.status,
-			f.override_verdict,
-			f.resolved_by,
-			f.resolved_at,
-			f.created_at,
-			a.run_id::text,
-			r.run_type,
-			a.contender_slug,
-			a.target_url,
-			a.verdict,
-			a.verdict_source,
-			a.verdict_reason,
-			a.visible_text_sample,
-			a.final_url,
-			a.title,
-			a.http_status,
-			a.error_kind,
-			a.error_message,
-			a.screenshot_id,
-			a.screenshot_pinned
-		FROM bench.flagged_verdicts f
-		JOIN bench.attempts a ON a.id = f.attempt_id
-		JOIN bench.runs r ON r.id = a.run_id
+	rows, err := s.pool.Query(ctx, adminFlagItemSelect+`
 		WHERE ($1 = '' OR f.status = $1)
 		ORDER BY f.created_at DESC, f.id DESC
 		LIMIT $2
@@ -157,36 +207,10 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 
 	out := make([]AdminFlagItem, 0)
 	for rows.Next() {
-		var item AdminFlagItem
-		if err := rows.Scan(
-			&item.ID,
-			&item.AttemptID,
-			&item.Reason,
-			&item.Note,
-			&item.Status,
-			&item.OverrideVerdict,
-			&item.ResolvedBy,
-			&item.ResolvedAt,
-			&item.CreatedAt,
-			&item.RunID,
-			&item.RunType,
-			&item.ContenderSlug,
-			&item.TargetURL,
-			&item.Verdict,
-			&item.VerdictSource,
-			&item.VerdictReason,
-			&item.VisibleTextSample,
-			&item.FinalURL,
-			&item.Title,
-			&item.HTTPStatus,
-			&item.ErrorKind,
-			&item.ErrorMessage,
-			&item.ScreenshotID,
-			&item.ScreenshotPinned,
-		); err != nil {
+		item, err := scanAdminFlagItem(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan admin flag item: %w", err)
 		}
-		item.ScreenshotURL = ScreenshotPath(item.ScreenshotID)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -196,9 +220,10 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 }
 
 // ResolveFlag atomically resolves or dismisses a flagged verdict, optionally
-// overrides the attempt verdict (`verdict_source = 'admin_override'`), and unpins
-// `screenshot_pinned` only when no other open flags remain for that attempt.
-func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlagInput) (*FlaggedVerdict, error) {
+// overrides the attempt verdict (`verdict_source = 'admin_override'`), unpins
+// `screenshot_pinned` only when no other open flags remain for that attempt,
+// and returns the full AdminFlagItem evidence projection from the same transaction.
+func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlagInput) (*AdminFlagItem, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
 	}
@@ -222,6 +247,18 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 				return nil, fmt.Errorf("%w: override_verdict cannot be set when dismissing a flag", ErrInvalidInput)
 			}
 			overridePtr = &ov
+		}
+	}
+
+	setReviewerNote := input.SetReviewerNote || input.ReviewerNote != nil
+	var reviewerNotePtr *string
+	if input.ReviewerNote != nil {
+		trimmed := strings.TrimSpace(*input.ReviewerNote)
+		if trimmed != "" {
+			if utf8.RuneCountInString(trimmed) > MaxFlagNoteRunes {
+				return nil, fmt.Errorf("%w: reviewer_note exceeds %d characters", ErrInvalidInput, MaxFlagNoteRunes)
+			}
+			reviewerNotePtr = &trimmed
 		}
 	}
 
@@ -262,31 +299,20 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 		return nil, fmt.Errorf("lock attempt %d: %w", attemptID, err)
 	}
 
-	var updated FlaggedVerdict
-	err = tx.QueryRow(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE bench.flagged_verdicts
 		SET status           = $2,
 		    override_verdict = $3,
-		    resolved_by      = COALESCE($4, resolved_by),
+		    reviewer_note    = CASE WHEN $4::boolean THEN $5::text ELSE reviewer_note END,
+		    resolved_by      = COALESCE($6, resolved_by),
 		    resolved_at      = NOW()
 		WHERE id = $1
-		RETURNING id, attempt_id, reason, note, status, override_verdict, resolved_by, resolved_at, created_at
-	`, flagID, status, overridePtr, resolvedByPtr).Scan(
-		&updated.ID,
-		&updated.AttemptID,
-		&updated.Reason,
-		&updated.Note,
-		&updated.Status,
-		&updated.OverrideVerdict,
-		&updated.ResolvedBy,
-		&updated.ResolvedAt,
-		&updated.CreatedAt,
-	)
+	`, flagID, status, overridePtr, setReviewerNote, reviewerNotePtr, resolvedByPtr)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
 		return nil, fmt.Errorf("update flag %d: %w", flagID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
 	}
 
 	if overridePtr != nil {
@@ -400,6 +426,16 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 		WHERE a.id = $1
 	`, attemptID); err != nil {
 		return nil, fmt.Errorf("recompute screenshot pin for attempt %d: %w", attemptID, err)
+	}
+
+	updated, err := scanAdminFlagItem(tx.QueryRow(ctx, adminFlagItemSelect+`
+		WHERE f.id = $1
+	`, flagID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("load updated admin flag %d: %w", flagID, err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

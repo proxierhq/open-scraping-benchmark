@@ -118,6 +118,7 @@ type Run struct {
 	JudgeMode      string     `json:"judge_mode"`
 	TargetURL      *string    `json:"target_url,omitempty"`
 	NormalizedHost *string    `json:"normalized_host,omitempty"`
+	AttemptCount   int        `json:"attempt_count"`
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
@@ -215,29 +216,29 @@ type Attempt struct {
 // PublicAttempt is the public-safe projection of a `bench.attempts` row.
 // It intentionally omits `visible_text_sample` and raw HTML.
 type PublicAttempt struct {
-	ID             int64     `json:"attempt_id"`
-	RunID          string    `json:"run_id"`
-	ContenderSlug  string    `json:"contender_slug"`
-	ContenderName  string    `json:"contender_name,omitempty"`
-	ContenderKind  string    `json:"contender_kind,omitempty"`
-	TargetURL      string    `json:"target_url"`
-	Verdict        string    `json:"verdict"`
-	VerdictSource  string    `json:"verdict_source"`
-	VerdictReason  string    `json:"verdict_reason,omitempty"`
-	JudgeModel     *string   `json:"judge_model,omitempty"`
-	Confidence     *float64  `json:"confidence,omitempty"`
-	HTTPStatus     *int      `json:"http_status,omitempty"`
-	FinalURL       *string   `json:"final_url,omitempty"`
-	Title          *string   `json:"title,omitempty"`
-	ContentType    *string   `json:"content_type,omitempty"`
-	BodyBytes      *int64    `json:"body_bytes,omitempty"`
-	TimingMS       int       `json:"timing_ms"`
-	PeakMemoryMB   *float64  `json:"peak_memory_mb,omitempty"`
-	MemoryScope    string    `json:"memory_scope"`
-	ErrorKind      *string   `json:"error_kind,omitempty"`
-	ScreenshotID   *string   `json:"-"`
-	ScreenshotURL  *string   `json:"screenshot_url,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID            int64     `json:"attempt_id"`
+	RunID         string    `json:"run_id"`
+	ContenderSlug string    `json:"contender_slug"`
+	ContenderName string    `json:"contender_name,omitempty"`
+	ContenderKind string    `json:"contender_kind,omitempty"`
+	TargetURL     string    `json:"target_url"`
+	Verdict       string    `json:"verdict"`
+	VerdictSource string    `json:"verdict_source"`
+	VerdictReason string    `json:"verdict_reason,omitempty"`
+	JudgeModel    *string   `json:"judge_model,omitempty"`
+	Confidence    *float64  `json:"confidence,omitempty"`
+	HTTPStatus    *int      `json:"http_status,omitempty"`
+	FinalURL      *string   `json:"final_url,omitempty"`
+	Title         *string   `json:"title,omitempty"`
+	ContentType   *string   `json:"content_type,omitempty"`
+	BodyBytes     *int64    `json:"body_bytes,omitempty"`
+	TimingMS      int       `json:"timing_ms"`
+	PeakMemoryMB  *float64  `json:"peak_memory_mb,omitempty"`
+	MemoryScope   string    `json:"memory_scope"`
+	ErrorKind     *string   `json:"error_kind,omitempty"`
+	ScreenshotID  *string   `json:"-"`
+	ScreenshotURL *string   `json:"screenshot_url,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // SnapshotAttempt is the compact public snapshot projection of a daily run attempt.
@@ -264,6 +265,7 @@ type FlaggedVerdict struct {
 	Note            *string    `json:"note,omitempty"`
 	Status          string     `json:"status"`
 	OverrideVerdict *string    `json:"override_verdict,omitempty"`
+	ReviewerNote    *string    `json:"reviewer_note"`
 	ResolvedBy      *string    `json:"resolved_by,omitempty"`
 	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
@@ -281,9 +283,14 @@ type AdminFlagItem struct {
 	VerdictSource     string   `json:"verdict_source"`
 	VerdictReason     *string  `json:"verdict_reason,omitempty"`
 	VisibleTextSample *string  `json:"visible_text_sample,omitempty"`
+	JudgeModel        *string  `json:"judge_model"`
+	Confidence        *float64 `json:"confidence"`
 	FinalURL          *string  `json:"final_url,omitempty"`
 	Title             *string  `json:"title,omitempty"`
 	HTTPStatus        *int     `json:"http_status,omitempty"`
+	TimingMS          int      `json:"timing_ms"`
+	PeakMemoryMB      *float64 `json:"peak_memory_mb"`
+	MemoryScope       string   `json:"memory_scope"`
 	ErrorKind         *string  `json:"error_kind,omitempty"`
 	ErrorMessage      *string  `json:"error_message,omitempty"`
 	ScreenshotID      *string  `json:"screenshot_id,omitempty"`
@@ -293,9 +300,11 @@ type AdminFlagItem struct {
 
 // ResolveFlagInput specifies an admin resolution for a flagged verdict.
 type ResolveFlagInput struct {
-	Status          string
-	OverrideVerdict *string
-	ResolvedBy      string
+	Status          string  `json:"status"`
+	OverrideVerdict *string `json:"override_verdict"`
+	SetReviewerNote bool    `json:"-"`
+	ReviewerNote    *string `json:"reviewer_note"`
+	ResolvedBy      string  `json:"resolved_by"`
 }
 
 // DailyHistoryRun represents one completed daily run's rollups in history views.

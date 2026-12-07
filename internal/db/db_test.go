@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"strings"
 	"testing"
@@ -15,11 +16,12 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listSQLFiles(migrations.FS) error: %v", err)
 	}
-	if len(files) < 3 ||
+	if len(files) < 4 ||
 		files[0] != "0001_init_bench.sql" ||
 		files[1] != "0002_attempt_verdict_evidence.sql" ||
-		files[2] != "0003_queue_and_pending_deletions.sql" {
-		t.Fatalf("embedded SQL files = %v, want 0001, 0002, 0003 in order", files)
+		files[2] != "0003_queue_and_pending_deletions.sql" ||
+		files[3] != "0004_flag_reviewer_note.sql" {
+		t.Fatalf("embedded SQL files = %v, want 0001, 0002, 0003, 0004 in order", files)
 	}
 
 	raw, err := fs.ReadFile(migrations.FS, "0001_init_bench.sql")
@@ -79,6 +81,23 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 	for _, tok := range required0003Tokens {
 		if !strings.Contains(sql0003, tok) {
 			t.Errorf("0003_queue_and_pending_deletions.sql missing expected token %q", tok)
+		}
+	}
+
+	raw0004, err := fs.ReadFile(migrations.FS, "0004_flag_reviewer_note.sql")
+	if err != nil {
+		t.Fatalf("read 0004_flag_reviewer_note.sql: %v", err)
+	}
+	sql0004 := string(raw0004)
+
+	required0004Tokens := []string{
+		"ALTER TABLE bench.flagged_verdicts",
+		"reviewer_note",
+		"char_length(reviewer_note) <= 1000",
+	}
+	for _, tok := range required0004Tokens {
+		if !strings.Contains(sql0004, tok) {
+			t.Errorf("0004_flag_reviewer_note.sql missing expected token %q", tok)
 		}
 	}
 
@@ -160,5 +179,61 @@ func TestValidateAndSanitizeTargetURL(t *testing.T) {
 	wantSanitized := "https://shop.example.com/item?intl=nosplash&lang=en-us"
 	if gotSanitized != wantSanitized {
 		t.Errorf("SanitizePublicTargetURL = %q, want %q", gotSanitized, wantSanitized)
+	}
+}
+
+func TestAdminModelsJSONFields(t *testing.T) {
+	run := Run{
+		ID:             "11111111-1111-1111-1111-111111111111",
+		RunType:        "daily",
+		Status:         "completed",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		AttemptCount:   42,
+	}
+	rawRun, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("marshal Run: %v", err)
+	}
+	if !strings.Contains(string(rawRun), `"attempt_count":42`) {
+		t.Fatalf("Run JSON missing attempt_count: %s", string(rawRun))
+	}
+
+	// Verify zero attempt_count still serializes explicitly.
+	run.AttemptCount = 0
+	rawRunZero, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("marshal zero Run: %v", err)
+	}
+	if !strings.Contains(string(rawRunZero), `"attempt_count":0`) {
+		t.Fatalf("zero Run JSON missing attempt_count:0: %s", string(rawRunZero))
+	}
+
+	// Verify AdminFlagItem includes all evidence fields and reviewer_note even when nil.
+	emptyFlag := AdminFlagItem{
+		FlaggedVerdict: FlaggedVerdict{
+			ID:        1,
+			AttemptID: 10,
+			Reason:    "false_positive",
+			Status:    "open",
+		},
+		TimingMS:    320,
+		MemoryScope: "container_cgroup",
+	}
+	rawFlag, err := json.Marshal(emptyFlag)
+	if err != nil {
+		t.Fatalf("marshal AdminFlagItem: %v", err)
+	}
+	for _, want := range []string{
+		`"judge_model":null`,
+		`"confidence":null`,
+		`"timing_ms":320`,
+		`"peak_memory_mb":null`,
+		`"memory_scope":"container_cgroup"`,
+		`"reviewer_note":null`,
+	} {
+		if !strings.Contains(string(rawFlag), want) {
+			t.Errorf("AdminFlagItem JSON missing %s: %s", want, string(rawFlag))
+		}
 	}
 }

@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
-	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -159,27 +158,14 @@ func main() {
 		Blocklist: blocklist,
 	})
 
-	var (
-		egressProxyServer *egressproxy.Server
-		liveEgressProxy   runner.LiveEgressProxy
-	)
-	if strings.TrimSpace(cfg.EgressProxyBindAddr) != "" {
-		ep, err := egressproxy.NewServer(egressproxy.Options{
-			Validator:          validator,
-			RequireSessionAuth: true,
-			AdvertiseAddr:      cfg.EgressProxyAdvertiseAddr,
-			Logger:             logger,
-		})
-		if err != nil {
-			log.Fatalf("initialize live egress SSRF proxy: %v", err)
-		}
-		advAddr, err := ep.Start(cfg.EgressProxyBindAddr)
-		if err != nil {
-			log.Fatalf("start live egress SSRF proxy: %v", err)
-		}
-		egressProxyServer = ep
-		liveEgressProxy = ep
-		logger.Printf("live egress SSRF proxy listening on %s (advertised=%s)", ep.Addr(), advAddr)
+	egressProxyServer, err := startEgressProxy(cfg, validator, logger)
+	if err != nil {
+		log.Fatalf("initialize egress SSRF proxy: %v", err)
+	}
+	var liveEgressProxy runner.LiveEgressProxy
+	if egressProxyServer != nil {
+		liveEgressProxy = egressProxyServer
+		logger.Printf("egress SSRF proxy listening on %s (advertised=%s)", cfg.EgressProxyBindAddr, egressProxyServer.Addr())
 	}
 
 	rateLimiter := api.NewIPRateLimiter(cfg.LiveTestIPLimitPerHour, time.Hour, 0, nil)
@@ -212,6 +198,7 @@ func main() {
 			adapter.NewClient(nil),
 			proxySessions,
 			liveEgressProxy,
+			validator,
 			verdictEngine,
 			blobsIface,
 			eventHub,
@@ -336,6 +323,39 @@ func main() {
 	}
 }
 
+func startEgressProxy(cfg config.Config, validator *ssrf.Validator, logger *log.Logger) (*egressproxy.Server, error) {
+	bindAddr := strings.TrimSpace(cfg.EgressProxyBindAddr)
+	if cfg.RunnerMode == "live" {
+		if bindAddr == "" {
+			return nil, errors.New("EGRESS_PROXY_BIND_ADDR is required in live mode")
+		}
+		if err := runner.ValidateLiveEgressAddr(cfg.EgressProxyAdvertiseAddr); err != nil {
+			return nil, fmt.Errorf("invalid EGRESS_PROXY_ADVERTISE_ADDR in live mode: %w", err)
+		}
+	}
+	if bindAddr == "" {
+		return nil, nil
+	}
+
+	ep, err := egressproxy.NewServer(egressproxy.Options{
+		Validator:          validator,
+		RequireSessionAuth: true,
+		AdvertiseAddr:      cfg.EgressProxyAdvertiseAddr,
+		Logger:             logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ep.Start(bindAddr); err != nil {
+		return nil, err
+	}
+	if cfg.RunnerMode == "live" && !isLiveEgressProtected(cfg, ep) {
+		_ = ep.Close(context.Background())
+		return nil, errors.New("egress SSRF proxy is not properly configured for live mode")
+	}
+	return ep, nil
+}
+
 func isLiveEgressProtected(cfg config.Config, ep *egressproxy.Server) bool {
 	if ep == nil {
 		return false
@@ -343,25 +363,7 @@ func isLiveEgressProtected(cfg config.Config, ep *egressproxy.Server) bool {
 	if cfg.RunnerMode != "live" {
 		return true
 	}
-	adv := strings.TrimSpace(cfg.EgressProxyAdvertiseAddr)
-	if adv == "" {
-		return false
-	}
-	host, port, err := net.SplitHostPort(adv)
-	if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
-		return false
-	}
-	host = strings.TrimSpace(host)
-	if strings.EqualFold(host, "localhost") {
-		return false
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		unmapped := addr.Unmap()
-		if unmapped.IsLoopback() || unmapped.IsUnspecified() {
-			return false
-		}
-	}
-	return true
+	return runner.ValidateLiveEgressAddr(cfg.EgressProxyAdvertiseAddr) == nil
 }
 
 func buildProxySessions(cfg config.Config) (runner.ProxySessionProvider, error) {
@@ -381,6 +383,7 @@ func buildRunnerOptions(
 	adapterClient runner.AdapterClient,
 	proxySessions runner.ProxySessionProvider,
 	liveEgressProxy runner.LiveEgressProxy,
+	validator *ssrf.Validator,
 	verdictEngine *verdict.Engine,
 	blobs blobstore.BlobStore,
 	events *runner.EventHub,
@@ -391,6 +394,7 @@ func buildRunnerOptions(
 		Store:             store,
 		AdapterClient:     adapterClient,
 		AdapterURL:        runner.DefaultAdapterURLResolver(cfg.RunnerMode, cfg.AdapterMockURL, cfg.AdapterURLTemplate),
+		Validator:         validator,
 		VerdictEngine:     verdictEngine,
 		Blobs:             blobs,
 		Events:            events,

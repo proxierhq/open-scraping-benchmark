@@ -72,7 +72,7 @@ type BenchStore interface {
 
 	CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64, reason string, note *string) (*db.FlaggedVerdict, error)
 	ListFlagsForAdmin(ctx context.Context, status string, limit int) ([]db.AdminFlagItem, error)
-	ResolveFlag(ctx context.Context, flagID int64, input db.ResolveFlagInput) (*db.FlaggedVerdict, error)
+	ResolveFlag(ctx context.Context, flagID int64, input db.ResolveFlagInput) (*db.AdminFlagItem, error)
 
 	ListContenders(ctx context.Context, enabledOnly bool) ([]db.Contender, error)
 	UpdateContender(ctx context.Context, slug string, patch db.ContenderPatch) (*db.Contender, error)

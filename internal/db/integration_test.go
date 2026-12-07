@@ -103,13 +103,13 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	pool := openDisposableTestPool(t, dsn)
 
-	// 1. Migrations 0001-0003 + idempotency.
+	// 1. Migrations 0001-0004 + idempotency.
 	applied, err := db.Migrate(ctx, pool)
 	if err != nil {
 		t.Fatalf("db.Migrate #1: %v", err)
 	}
-	if applied < 3 {
-		t.Fatalf("applied migrations = %d, want >= 3", applied)
+	if applied < 4 {
+		t.Fatalf("applied migrations = %d, want >= 4", applied)
 	}
 	applied2, err := db.Migrate(ctx, pool)
 	if err != nil {
@@ -374,15 +374,19 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	}
 
 	pastExpiry := time.Now().UTC().Add(-2 * time.Hour)
+	judgeModel := "jev-1.14.0"
+	confidence := 0.87
 	att1ID, inserted1, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
 		RunID:               dailyRun1.ID,
 		ContenderSlug:       firstContender.Slug,
 		TargetID:            &firstTarget.ID,
 		TargetURL:           firstTarget.URL,
 		Verdict:             "blocked",
-		VerdictSource:       "tier1",
+		VerdictSource:       "tier2_jev",
 		VerdictReason:       "tier1_waf_test",
 		VisibleTextSample:   longVisible,
+		JudgeModel:          &judgeModel,
+		Confidence:          &confidence,
 		HTTPStatus:          &status200,
 		TimingMS:            350,
 		PeakMemoryMB:        &memVal,
@@ -456,6 +460,64 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("MarkRunCompleted: %v", err)
 	}
 
+	// Verify GetRun and ListRuns populate persisted attempt_count accurately for daily and live runs.
+	gotDailyRun1, err := store.GetRun(ctx, dailyRun1.ID)
+	if err != nil || gotDailyRun1.AttemptCount != 2 {
+		t.Fatalf("GetRun(dailyRun1) attempt_count = (%+v, %v), want 2", gotDailyRun1, err)
+	}
+	listedDailyRuns, err := store.ListRuns(ctx, "daily", 20)
+	if err != nil {
+		t.Fatalf("ListRuns(daily): %v", err)
+	}
+	foundDailyCount := false
+	for _, r := range listedDailyRuns {
+		if r.ID == dailyRun1.ID {
+			if r.AttemptCount != 2 {
+				t.Fatalf("ListRuns(daily) dailyRun1.AttemptCount = %d, want 2", r.AttemptCount)
+			}
+			foundDailyCount = true
+		}
+		if r.ID == dailyRun2.ID && r.AttemptCount != 0 {
+			t.Fatalf("ListRuns(daily) dailyRun2.AttemptCount = %d, want 0", r.AttemptCount)
+		}
+	}
+	if !foundDailyCount {
+		t.Fatalf("ListRuns(daily) did not include dailyRun1 %s", dailyRun1.ID)
+	}
+
+	liveTargetURL := "https://live-count.example.com/"
+	liveHost := "live-count.example.com"
+	liveCountRun, err := store.CreateRun(ctx, db.Run{
+		RunType:        "live",
+		Status:         "running",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		TargetURL:      &liveTargetURL,
+		NormalizedHost: &liveHost,
+	})
+	if err != nil {
+		t.Fatalf("CreateRun(live): %v", err)
+	}
+	if _, err := store.InsertAttempt(ctx, db.Attempt{
+		RunID:         liveCountRun.ID,
+		ContenderSlug: firstContender.Slug,
+		TargetURL:     liveTargetURL,
+		Verdict:       "pass",
+		VerdictSource: "tier1",
+		TimingMS:      180,
+		MemoryScope:   "container_cgroup",
+	}); err != nil {
+		t.Fatalf("InsertAttempt(live): %v", err)
+	}
+	gotLiveRun, err := store.GetRun(ctx, liveCountRun.ID)
+	if err != nil || gotLiveRun.AttemptCount != 1 {
+		t.Fatalf("GetRun(live) attempt_count = (%+v, %v), want 1", gotLiveRun, err)
+	}
+	listedLiveRuns, err := store.ListRuns(ctx, "live", 20)
+	if err != nil || len(listedLiveRuns) == 0 || listedLiveRuns[0].ID != liveCountRun.ID || listedLiveRuns[0].AttemptCount != 1 {
+		t.Fatalf("ListRuns(live) = (%+v, %v), want liveCountRun with AttemptCount=1", listedLiveRuns, err)
+	}
+
 	board, err := store.LatestDailyLeaderboard(ctx, firstTarget.Category, firstTarget.AntiBot)
 	if err != nil || board == nil || len(board.Rows) != 2 {
 		t.Fatalf("filtered LatestDailyLeaderboard = (%+v, %v), want 2 rows", board, err)
@@ -500,6 +562,24 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if adminFlags[0].VisibleTextSample == nil || len(*adminFlags[0].VisibleTextSample) != 500 {
 		t.Fatalf("expected admin flag visible_text_sample capped at 500 runes, got %v", adminFlags[0].VisibleTextSample)
 	}
+	if adminFlags[0].JudgeModel == nil || *adminFlags[0].JudgeModel != judgeModel {
+		t.Fatalf("admin flag judge_model = %v, want %q", adminFlags[0].JudgeModel, judgeModel)
+	}
+	if adminFlags[0].Confidence == nil || *adminFlags[0].Confidence != confidence {
+		t.Fatalf("admin flag confidence = %v, want %v", adminFlags[0].Confidence, confidence)
+	}
+	if adminFlags[0].TimingMS != 350 {
+		t.Fatalf("admin flag timing_ms = %d, want 350", adminFlags[0].TimingMS)
+	}
+	if adminFlags[0].PeakMemoryMB == nil || *adminFlags[0].PeakMemoryMB != memVal {
+		t.Fatalf("admin flag peak_memory_mb = %v, want %v", adminFlags[0].PeakMemoryMB, memVal)
+	}
+	if adminFlags[0].MemoryScope != "container_cgroup" {
+		t.Fatalf("admin flag memory_scope = %q, want container_cgroup", adminFlags[0].MemoryScope)
+	}
+	if adminFlags[0].ReviewerNote != nil {
+		t.Fatalf("open admin flag reviewer_note = %v, want nil", adminFlags[0].ReviewerNote)
+	}
 
 	// 7. Two-phase janitor:
 	// - Freshly staged orphanedBlobID stays protected during its 5-minute grace window so
@@ -542,15 +622,94 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("orphaned blob GetWebP after grace expiry = %v, want ErrNotFound", err)
 	}
 
-	// Resolve flag1 with admin override ("blocked" -> "pass") -> att1 stays pinned because flag2 is open,
-	// AND bench.run_contender_rollups updates atomically so unfiltered and filtered leaderboard + history agree!
-	overridePass := "pass"
+	// Reject reviewer_note > 1000 runes cleanly before mutating state.
+	tooLongReviewerNote := strings.Repeat("x", db.MaxFlagNoteRunes+1)
 	if _, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
+		Status:       "resolved",
+		ReviewerNote: &tooLongReviewerNote,
+		ResolvedBy:   "admin@proxier.com",
+	}); !errors.Is(err, db.ErrInvalidInput) {
+		t.Fatalf("ResolveFlag(overlong reviewer_note) = %v, want ErrInvalidInput", err)
+	}
+
+	// Resolve flag1 with admin override ("blocked" -> "pass") and reviewer_note -> att1 stays pinned because flag2 is open,
+	// AND bench.run_contender_rollups updates atomically so unfiltered and filtered leaderboard + history agree,
+	// AND ResolveFlag returns the full AdminFlagItem evidence projection!
+	overridePass := "pass"
+	rawReviewerNote := "  Verified screenshot shows full article content.  "
+	resolvedFlag1, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
 		Status:          "resolved",
 		OverrideVerdict: &overridePass,
+		SetReviewerNote: true,
+		ReviewerNote:    &rawReviewerNote,
 		ResolvedBy:      "admin@proxier.com",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("ResolveFlag #1: %v", err)
+	}
+	if resolvedFlag1.ReviewerNote == nil || *resolvedFlag1.ReviewerNote != "Verified screenshot shows full article content." {
+		t.Fatalf("ResolveFlag #1 reviewer_note = %v, want trimmed note", resolvedFlag1.ReviewerNote)
+	}
+	if resolvedFlag1.JudgeModel == nil || *resolvedFlag1.JudgeModel != judgeModel {
+		t.Fatalf("ResolveFlag #1 judge_model = %v, want %q", resolvedFlag1.JudgeModel, judgeModel)
+	}
+	if resolvedFlag1.Confidence == nil || *resolvedFlag1.Confidence != confidence {
+		t.Fatalf("ResolveFlag #1 confidence = %v, want %v", resolvedFlag1.Confidence, confidence)
+	}
+	if resolvedFlag1.TimingMS != 350 {
+		t.Fatalf("ResolveFlag #1 timing_ms = %d, want 350", resolvedFlag1.TimingMS)
+	}
+	if resolvedFlag1.PeakMemoryMB == nil || *resolvedFlag1.PeakMemoryMB != memVal {
+		t.Fatalf("ResolveFlag #1 peak_memory_mb = %v, want %v", resolvedFlag1.PeakMemoryMB, memVal)
+	}
+	if resolvedFlag1.MemoryScope != "container_cgroup" {
+		t.Fatalf("ResolveFlag #1 memory_scope = %q, want container_cgroup", resolvedFlag1.MemoryScope)
+	}
+	if resolvedFlag1.VisibleTextSample == nil || len(*resolvedFlag1.VisibleTextSample) != 500 {
+		t.Fatalf("ResolveFlag #1 visible_text_sample = %v, want 500-rune sample", resolvedFlag1.VisibleTextSample)
+	}
+	if resolvedFlag1.Verdict != "pass" || resolvedFlag1.VerdictSource != "admin_override" || !resolvedFlag1.ScreenshotPinned {
+		t.Fatalf("ResolveFlag #1 verdict/source/pinned = (%q, %q, %v), want (pass, admin_override, true)",
+			resolvedFlag1.Verdict, resolvedFlag1.VerdictSource, resolvedFlag1.ScreenshotPinned)
+	}
+	if resolvedFlag1.ScreenshotURL == nil || !strings.HasSuffix(*resolvedFlag1.ScreenshotURL, pinnedBlobID+".webp") {
+		t.Fatalf("ResolveFlag #1 screenshot_url = %v, want path ending with %s.webp", resolvedFlag1.ScreenshotURL, pinnedBlobID)
+	}
+
+	// Second ResolveFlag omitting reviewer_note (SetReviewerNote == false, ReviewerNote == nil) MUST preserve existing reviewer_note!
+	preservedFlag1, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
+		Status:          "resolved",
+		OverrideVerdict: &overridePass,
+		SetReviewerNote: false,
+		ReviewerNote:    nil,
+		ResolvedBy:      "admin@proxier.com",
+	})
+	if err != nil {
+		t.Fatalf("ResolveFlag #1 omit reviewer_note: %v", err)
+	}
+	if preservedFlag1.ReviewerNote == nil || *preservedFlag1.ReviewerNote != "Verified screenshot shows full article content." {
+		t.Fatalf("ResolveFlag omitting reviewer_note changed note to %v", preservedFlag1.ReviewerNote)
+	}
+
+	resolvedAdminFlags, err := store.ListFlagsForAdmin(ctx, "resolved", 10)
+	if err != nil || len(resolvedAdminFlags) != 1 || resolvedAdminFlags[0].ReviewerNote == nil ||
+		*resolvedAdminFlags[0].ReviewerNote != "Verified screenshot shows full article content." {
+		t.Fatalf("ListFlagsForAdmin(resolved) reviewer_note mismatch: (%+v, %v)", resolvedAdminFlags, err)
+	}
+
+	// Explicit null clear (SetReviewerNote == true, ReviewerNote == nil) clears reviewer_note to NULL.
+	clearedNullFlag1, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
+		Status:          "resolved",
+		OverrideVerdict: &overridePass,
+		SetReviewerNote: true,
+		ReviewerNote:    nil,
+		ResolvedBy:      "admin@proxier.com",
+	})
+	if err != nil {
+		t.Fatalf("ResolveFlag #1 explicit null clear: %v", err)
+	}
+	if clearedNullFlag1.ReviewerNote != nil {
+		t.Fatalf("ResolveFlag explicit null clear reviewer_note = %v, want nil", clearedNullFlag1.ReviewerNote)
 	}
 	var verdictAfter, sourceAfter string
 	var pinnedAfterFirst bool
@@ -609,12 +768,23 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("history mismatch after verdict override: unfiltered=%+v filtered=%+v", uHist, fHist)
 	}
 
-	// Dismiss flag2 (last open flag) -> att1 unpins and janitor sweep #2 deletes pinnedBlobID!
-	if _, err := store.ResolveFlag(ctx, flag2.ID, db.ResolveFlagInput{
-		Status:     "dismissed",
-		ResolvedBy: "admin@proxier.com",
-	}); err != nil {
+	// Dismiss flag2 (last open flag) with explicit whitespace-only reviewer_note -> stores NULL,
+	// att1 unpins (reflected directly on returned AdminFlagItem) and janitor sweep #2 deletes pinnedBlobID!
+	blankReviewerNote := "   \t\n  "
+	dismissedFlag2, err := store.ResolveFlag(ctx, flag2.ID, db.ResolveFlagInput{
+		Status:          "dismissed",
+		SetReviewerNote: true,
+		ReviewerNote:    &blankReviewerNote,
+		ResolvedBy:      "admin@proxier.com",
+	})
+	if err != nil {
 		t.Fatalf("ResolveFlag #2: %v", err)
+	}
+	if dismissedFlag2.ReviewerNote != nil {
+		t.Fatalf("ResolveFlag #2 whitespace reviewer_note = %v, want nil", dismissedFlag2.ReviewerNote)
+	}
+	if dismissedFlag2.ScreenshotPinned {
+		t.Fatal("ResolveFlag #2 returned ScreenshotPinned=true, want false once all open flags are closed")
 	}
 	var pinnedAfterAll bool
 	if err := pool.QueryRow(ctx, `SELECT screenshot_pinned FROM bench.attempts WHERE id = $1`, att1ID).Scan(&pinnedAfterAll); err != nil {

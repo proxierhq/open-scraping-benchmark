@@ -608,7 +608,7 @@ func (v *Validator) ValidateHost(ctx context.Context, host string) ([]netip.Addr
 
 	ipAddrs, err := v.resolver.LookupIPAddr(ctx, normalized)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDNSResolutionFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrDNSResolutionFailed, err)
 	}
 	if len(ipAddrs) == 0 {
 		return nil, fmt.Errorf("%w: no IP addresses returned for %q", ErrDNSResolutionFailed, normalized)

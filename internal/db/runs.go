@@ -223,14 +223,16 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 	// 1. 24h normalized-host cache lookup inside TX.
 	var cachedRun Run
 	err = tx.QueryRow(ctx, `
-		SELECT id::text, run_type, status, runner_location, judge_mode,
-		       target_url, normalized_host, started_at, completed_at, created_at
-		FROM bench.runs
-		WHERE run_type = 'live'
-		  AND normalized_host = $1
-		  AND status IN ('queued', 'running', 'completed')
-		  AND created_at >= $2
-		ORDER BY created_at DESC
+		SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
+		       r.target_url, r.normalized_host,
+		       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
+		       r.started_at, r.completed_at, r.created_at
+		FROM bench.runs r
+		WHERE r.run_type = 'live'
+		  AND r.normalized_host = $1
+		  AND r.status IN ('queued', 'running', 'completed')
+		  AND r.created_at >= $2
+		ORDER BY r.created_at DESC
 		LIMIT 1
 	`, host, params.CacheSince.UTC()).Scan(
 		&cachedRun.ID,
@@ -240,6 +242,7 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		&cachedRun.JudgeMode,
 		&cachedRun.TargetURL,
 		&cachedRun.NormalizedHost,
+		&cachedRun.AttemptCount,
 		&cachedRun.StartedAt,
 		&cachedRun.CompletedAt,
 		&cachedRun.CreatedAt,
@@ -341,7 +344,7 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 	}, nil
 }
 
-// GetRun retrieves a single run by UUID.
+// GetRun retrieves a single run by UUID, including its persisted attempt count.
 func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
@@ -352,10 +355,12 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 
 	var out Run
 	err := s.pool.QueryRow(ctx, `
-		SELECT id::text, run_type, status, runner_location, judge_mode,
-		       target_url, normalized_host, started_at, completed_at, created_at
-		FROM bench.runs
-		WHERE id = $1::uuid
+		SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
+		       r.target_url, r.normalized_host,
+		       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
+		       r.started_at, r.completed_at, r.created_at
+		FROM bench.runs r
+		WHERE r.id = $1::uuid
 	`, runID).Scan(
 		&out.ID,
 		&out.RunType,
@@ -364,6 +369,7 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 		&out.JudgeMode,
 		&out.TargetURL,
 		&out.NormalizedHost,
+		&out.AttemptCount,
 		&out.StartedAt,
 		&out.CompletedAt,
 		&out.CreatedAt,
@@ -377,7 +383,8 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 	return &out, nil
 }
 
-// ListRuns returns recent runs, optionally filtered by run_type ('daily' or 'live').
+// ListRuns returns recent runs, optionally filtered by run_type ('daily' or 'live'),
+// including each run's persisted attempt count.
 func (s *Store) ListRuns(ctx context.Context, runType string, limit int) ([]Run, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
@@ -395,19 +402,23 @@ func (s *Store) ListRuns(ctx context.Context, runType string, limit int) ([]Run,
 	)
 	if runType != "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id::text, run_type, status, runner_location, judge_mode,
-			       target_url, normalized_host, started_at, completed_at, created_at
-			FROM bench.runs
-			WHERE run_type = $1
-			ORDER BY created_at DESC
+			SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
+			       r.target_url, r.normalized_host,
+			       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
+			       r.started_at, r.completed_at, r.created_at
+			FROM bench.runs r
+			WHERE r.run_type = $1
+			ORDER BY r.created_at DESC
 			LIMIT $2
 		`, runType, limit)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id::text, run_type, status, runner_location, judge_mode,
-			       target_url, normalized_host, started_at, completed_at, created_at
-			FROM bench.runs
-			ORDER BY created_at DESC
+			SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
+			       r.target_url, r.normalized_host,
+			       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
+			       r.started_at, r.completed_at, r.created_at
+			FROM bench.runs r
+			ORDER BY r.created_at DESC
 			LIMIT $1
 		`, limit)
 	}
@@ -427,6 +438,7 @@ func (s *Store) ListRuns(ctx context.Context, runType string, limit int) ([]Run,
 			&r.JudgeMode,
 			&r.TargetURL,
 			&r.NormalizedHost,
+			&r.AttemptCount,
 			&r.StartedAt,
 			&r.CompletedAt,
 			&r.CreatedAt,
@@ -541,14 +553,16 @@ func (s *Store) FindRecentLiveRun(ctx context.Context, normalizedHost string, si
 
 	var out Run
 	err := s.pool.QueryRow(ctx, `
-		SELECT id::text, run_type, status, runner_location, judge_mode,
-		       target_url, normalized_host, started_at, completed_at, created_at
-		FROM bench.runs
-		WHERE run_type = 'live'
-		  AND normalized_host = $1
-		  AND status IN ('queued', 'running', 'completed')
-		  AND created_at >= $2
-		ORDER BY created_at DESC
+		SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
+		       r.target_url, r.normalized_host,
+		       (SELECT COUNT(*)::int FROM bench.attempts a WHERE a.run_id = r.id) AS attempt_count,
+		       r.started_at, r.completed_at, r.created_at
+		FROM bench.runs r
+		WHERE r.run_type = 'live'
+		  AND r.normalized_host = $1
+		  AND r.status IN ('queued', 'running', 'completed')
+		  AND r.created_at >= $2
+		ORDER BY r.created_at DESC
 		LIMIT 1
 	`, host, since.UTC()).Scan(
 		&out.ID,
@@ -558,6 +572,7 @@ func (s *Store) FindRecentLiveRun(ctx context.Context, normalizedHost string, si
 		&out.JudgeMode,
 		&out.TargetURL,
 		&out.NormalizedHost,
+		&out.AttemptCount,
 		&out.StartedAt,
 		&out.CompletedAt,
 		&out.CreatedAt,
