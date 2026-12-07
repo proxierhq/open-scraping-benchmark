@@ -386,7 +386,50 @@ test("pending CONNECT dials are destroyed immediately on session teardown and re
     s1.end();
     await Promise.all([upClosed, cliClosed]);
 
-    // 2. Slow trickle upstream still fails at hard wall-clock deadline (150ms).
+    // 2. Client disconnect during pending CONNECT destroys upstream socket promptly
+    //    (well before the handshake deadline, independent of session.end()).
+    let discSock = null;
+    let discResolve;
+    const discAccepted = new Promise((r) => {
+      discResolve = r;
+    });
+    hangingUpstream.removeAllListeners("connection");
+    hangingUpstream.on("connection", (sock) => {
+      discSock = sock;
+      hangingSockets.add(sock);
+      sock.on("error", () => {});
+      sock.once("close", () => hangingSockets.delete(sock));
+      sock.resume();
+      discResolve();
+    });
+
+    const slowGw = createFirecrawlProxyGateway({
+      bindAddr: "127.0.0.1:0",
+      connectTimeoutMs: 2000,
+    });
+    const slowAddr = await slowGw.start();
+    try {
+      const sDisc = slowGw.beginSession(`http://u:p@127.0.0.1:${hangAddr.port}`);
+      try {
+        const cli = net.connect({ host: slowAddr.host, port: slowAddr.port }, () => {
+          cli.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+        });
+        cli.on("error", () => {});
+        await discAccepted;
+        const tDisc = Date.now();
+        const upClosedOnDisc = new Promise((resolve) => discSock.once("close", resolve));
+        cli.end();
+        await upClosedOnDisc;
+        const discMs = Date.now() - tDisc;
+        assert.ok(discMs < 500, `expected upstream socket teardown <500ms on client disconnect, got ${discMs}ms`);
+      } finally {
+        sDisc.end();
+      }
+    } finally {
+      await slowGw.close();
+    }
+
+    // 3. Slow trickle upstream still fails at hard wall-clock deadline (150ms).
     let trickleTimer = null;
     hangingUpstream.removeAllListeners("connection");
     hangingUpstream.on("connection", (sock) => {
@@ -493,6 +536,14 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
   const upstreamTokensSeen = [];
   const upstreamProxy = http.createServer((req, res) => {
     upstreamTokensSeen.push(req.headers["proxy-authorization"] || "");
+    if (req.url === "http://169.254.169.254/latest/meta-data/") {
+      res.writeHead(403, {
+        "Content-Type": "text/plain",
+        "X-Proxier-SSRF-Blocked": "true",
+      });
+      res.end("destination blocked by SSRF policy\n");
+      return;
+    }
     res.writeHead(200, { "Content-Type": "text/html" });
     res.end("<html><head><title>Proxied Origin</title></head><body>OK</body></html>");
   });
@@ -527,6 +578,29 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
       });
       assert.equal(denied.statusCode, 403);
       denied.socket.destroy();
+    } else if (mode === "http-ssrf-denied-only") {
+      // Simulate plain HTTP SSRF 403 marked with X-Proxier-SSRF-Blocked: true.
+      const denied = await sendProxyHttpGet({
+        proxyHost: gwAddr.host,
+        proxyPort: gwAddr.port,
+        targetUrl: "http://169.254.169.254/latest/meta-data/",
+      });
+      assert.equal(denied.statusCode, 403);
+    } else if (mode === "complete-with-straggler") {
+      const egress = await sendProxyHttpGet({
+        proxyHost: gwAddr.host,
+        proxyPort: gwAddr.port,
+        targetUrl: body.url,
+      });
+      assert.equal(egress.statusCode, 200);
+      // Late teardown beacon arrives 30ms after res.json() returns.
+      setTimeout(() => {
+        sendProxyHttpGet({
+          proxyHost: gwAddr.host,
+          proxyPort: gwAddr.port,
+          targetUrl: "http://example.com/teardown-beacon",
+        }).catch(() => {});
+      }, 30);
     } else if (mode === "abort-with-straggler") {
       // Firecrawl returns 500 while a late Playwright request arrives 40ms later.
       setTimeout(() => {
@@ -568,6 +642,7 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
       proxyEnforcedGatewayUrl: "",
       proxyGateway: gw,
       fetchImpl: fakeFirecrawlFetch,
+      postCompleteQuietMs: 60,
       abortDrainQuietMs: 120,
       abortDrainMaxWaitMs: 600,
     });
@@ -594,6 +669,30 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
     assert.equal(deniedRes.http_status, 0);
     assert.equal(deniedRes.error_kind, "proxy_error");
 
+    // 2b. Plain HTTP SSRF-denied 403 (X-Proxier-SSRF-Blocked: true) MUST ALSO fail closed!
+    mode = "http-ssrf-denied-only";
+    const httpDeniedRes = await scrape({
+      url: "http://169.254.169.254/latest/meta-data/",
+      proxy_url: `http://user-session-b2:secretB2@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    assert.equal(httpDeniedRes.http_status, 0);
+    assert.equal(httpDeniedRes.error_kind, "proxy_error");
+
+    // 2c. Even on HTTP 200 completion, post-complete quiet drain rejects late teardown beacon!
+    mode = "complete-with-straggler";
+    const tComplete = Date.now();
+    const stragglerOk = await scrape({
+      url: "http://example.com/item-with-beacon",
+      proxy_url: `http://user-session-b3:secretB3@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    const completeDrainElapsed = Date.now() - tComplete;
+    assert.equal(stragglerOk.http_status, 200);
+    assert.ok(completeDrainElapsed >= 80, `expected post-complete quiet drain >=80ms, got ${completeDrainElapsed}ms`);
+
     // 3. Bypass (zero gateway hits) -> fails closed!
     mode = "bypass";
     const bypassRes = await scrape({
@@ -617,9 +716,11 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
     const drainElapsed = Date.now() - t0;
     assert.equal(errRes.error_kind, "scrape_error");
     assert.ok(drainElapsed >= 140, `expected quiet drain after late straggler (>=140ms), got ${drainElapsed}ms`);
-    // Straggler NEVER reached upstreamProxy (only session-a reached upstream HTTP).
+    // Straggler NEVER reached upstreamProxy (only session-a, session-b2's SSRF check, and session-b3's scrape reached upstream HTTP).
     assert.deepEqual(upstreamTokensSeen, [
       `Basic ${Buffer.from("user-session-a:secretA").toString("base64")}`,
+      `Basic ${Buffer.from("user-session-b2:secretB2").toString("base64")}`,
+      `Basic ${Buffer.from("user-session-b3:secretB3").toString("base64")}`,
     ]);
 
     // 5. Malformed proxy URL fails closed with zero Firecrawl calls and scrubs credentials.
@@ -637,5 +738,23 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
   } finally {
     await gw.close();
     await closeServer(upstreamProxy);
+  }
+});
+
+test("allowedUpstreamHosts restricts upstream proxy host to pinned go-engine", async () => {
+  const gw = createFirecrawlProxyGateway({
+    bindAddr: "127.0.0.1:0",
+    allowedUpstreamHosts: "go-engine,172.28.1.2",
+  });
+  await gw.start();
+  try {
+    assert.throws(
+      () => gw.beginSession("http://u:p@evil-proxy.example:8080"),
+      /FIRECRAWL_ALLOWED_UPSTREAM_HOSTS/,
+    );
+    const s = gw.beginSession("http://u:p@go-engine:8081");
+    s.end();
+  } finally {
+    await gw.close();
   }
 });

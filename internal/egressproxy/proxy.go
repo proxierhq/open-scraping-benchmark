@@ -28,6 +28,11 @@ const (
 	defaultDialTimeout       = 15 * time.Second
 	defaultReadHeaderTimeout = 10 * time.Second
 	sessionTokenBytes        = 16
+
+	// SSRFBlockedHeader is emitted strictly on proxy-generated 403 SSRF/policy
+	// denials and stripped from forwarded origin responses so downstream
+	// gateways can distinguish SSRF rejections from origin HTTP 403 responses.
+	SSRFBlockedHeader = "X-Proxier-SSRF-Blocked"
 )
 
 var hopByHopHeaders = []string{
@@ -344,13 +349,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionTo
 	}
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil || host == "" || (port != "80" && port != "443") {
-		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+		writeSSRFForbidden(w, "destination blocked by SSRF policy")
 		return
 	}
 
 	normalizedHost, err := ssrf.NormalizeHostname(host)
 	if err != nil {
-		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+		writeSSRFForbidden(w, "destination blocked by SSRF policy")
 		return
 	}
 
@@ -361,7 +366,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionTo
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+		writeSSRFForbidden(w, "destination blocked by SSRF policy")
 		return
 	}
 
@@ -429,7 +434,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionTo
 
 func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken, upstreamProxyURL string) {
 	if r.URL == nil || (r.URL.Scheme != "http" && r.URL.Scheme != "https") {
-		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+		writeSSRFForbidden(w, "destination blocked by SSRF policy")
 		return
 	}
 
@@ -440,13 +445,13 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+		writeSSRFForbidden(w, "destination blocked by SSRF policy")
 		return
 	}
 
 	parsedTarget, err := url.Parse(target.URL)
 	if err != nil {
-		http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+		writeSSRFForbidden(w, "destination blocked by SSRF policy")
 		return
 	}
 
@@ -522,7 +527,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 	if isRedirectStatus(resp.StatusCode) {
 		locs := resp.Header.Values("Location")
 		if len(locs) > 1 {
-			http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
+			writeSSRFForbidden(w, "redirect destination blocked by SSRF policy")
 			return
 		}
 		if len(locs) == 1 {
@@ -534,7 +539,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 						http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 						return
 					}
-					http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
+					writeSSRFForbidden(w, "redirect destination blocked by SSRF policy")
 					return
 				}
 				resp.Header.Set("Location", validated.URL)
@@ -549,8 +554,14 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 		}
 	}
 	stripHopByHopHeaders(dstHeaders)
+	dstHeaders.Del(SSRFBlockedHeader)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func writeSSRFForbidden(w http.ResponseWriter, msg string) {
+	w.Header().Set(SSRFBlockedHeader, "true")
+	http.Error(w, msg, http.StatusForbidden)
 }
 
 func (s *Server) dialPinned(ctx context.Context, network string, addrs []netip.Addr, port string) (net.Conn, error) {

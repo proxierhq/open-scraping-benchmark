@@ -94,6 +94,7 @@ export function createFirecrawlScrapeFn({
   proxyEnforcedGatewayUrl = process.env.FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL || "",
   proxyGateway = null,
   fetchImpl = fetch,
+  postCompleteQuietMs = 150,
   abortDrainQuietMs = 300,
   abortDrainMaxWaitMs = 2000,
 } = {}) {
@@ -228,11 +229,20 @@ export function createFirecrawlScrapeFn({
     } finally {
       if (gatewaySession) {
         gatewaySession.end();
-        if (!cleanSidecarCompletion && proxyGateway && typeof proxyGateway.waitForQuiet === "function") {
-          await proxyGateway.waitForQuiet({
-            quietMs: abortDrainQuietMs,
-            maxWaitMs: abortDrainMaxWaitMs,
-          });
+        if (proxyGateway && typeof proxyGateway.waitForQuiet === "function") {
+          // Even on HTTP 200, Firecrawl Playwright sends res.json() right before
+          // closing its page/BrowserContext in `finally`. Keeping the gateway closed
+          // (403) during a brief quiet window ensures any teardown beacons/subrequests
+          // fail closed before the concurrency-1 mutex allows the next attempt.
+          const quietMs = cleanSidecarCompletion ? postCompleteQuietMs : abortDrainQuietMs;
+          if (quietMs > 0) {
+            await proxyGateway.waitForQuiet({
+              quietMs,
+              maxWaitMs: cleanSidecarCompletion
+                ? Math.max(quietMs * 4, abortDrainMaxWaitMs)
+                : abortDrainMaxWaitMs,
+            });
+          }
         }
       }
     }
@@ -243,12 +253,14 @@ async function main() {
   const gatewayBindAddr = (process.env.FIRECRAWL_PROXY_GATEWAY_BIND_ADDR || "").trim();
   const externalGatewayUrl = (process.env.FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL || "").trim();
   const gatewayToken = (process.env.FIRECRAWL_PROXY_GATEWAY_TOKEN || "").trim();
+  const allowedUpstreamHosts = (process.env.FIRECRAWL_ALLOWED_UPSTREAM_HOSTS || "").trim();
 
   let proxyGateway = null;
   if (gatewayBindAddr && !externalGatewayUrl) {
     proxyGateway = createFirecrawlProxyGateway({
       bindAddr: gatewayBindAddr,
       authToken: gatewayToken,
+      allowedUpstreamHosts,
     });
     const bound = await proxyGateway.start();
     process.stderr.write(

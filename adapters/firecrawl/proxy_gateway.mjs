@@ -241,6 +241,9 @@ function connectViaUpstreamProxy({
   return new Promise((resolve, reject) => {
     let settled = false;
     let deadlineTimer = null;
+    const earlyClientChunks = [];
+    let earlyClientBytes = 0;
+    const MAX_EARLY_CLIENT_BYTES = 64 * 1024;
 
     const cleanupTimer = () => {
       if (deadlineTimer !== null) {
@@ -265,30 +268,49 @@ function connectViaUpstreamProxy({
       onSocket(socket);
     }
 
+    const detachClientListeners = () => {
+      if (clientSocket) {
+        clientSocket.pause();
+        clientSocket.off("data", onClientEarlyData);
+        clientSocket.off("end", onClientClosedEarly);
+        clientSocket.off("close", onClientClosedEarly);
+      }
+    };
+
     const finishErr = (err) => {
       if (settled) {
         return;
       }
       settled = true;
       cleanupTimer();
-      if (clientSocket) {
-        clientSocket.off("close", onClientClosedEarly);
-      }
+      detachClientListeners();
       if (!socket.destroyed) {
         socket.destroy();
       }
       reject(err);
     };
 
+    const onClientEarlyData = (chunk) => {
+      earlyClientBytes += chunk.length;
+      if (earlyClientBytes > MAX_EARLY_CLIENT_BYTES) {
+        finishErr(new Error("client buffered bytes exceeded limit during CONNECT handshake"));
+        return;
+      }
+      earlyClientChunks.push(chunk);
+    };
+
     const onClientClosedEarly = () => {
       finishErr(new Error("client closed connection during upstream CONNECT handshake"));
     };
     if (clientSocket) {
-      if (clientSocket.destroyed) {
+      if (clientSocket.destroyed || clientSocket.readableEnded) {
         onClientClosedEarly();
         return;
       }
+      clientSocket.on("data", onClientEarlyData);
+      clientSocket.once("end", onClientClosedEarly);
       clientSocket.once("close", onClientClosedEarly);
+      clientSocket.resume();
     }
 
     // Hard wall-clock deadline covering TCP connect, TLS handshake, and CONNECT response headers.
@@ -332,9 +354,7 @@ function connectViaUpstreamProxy({
       socket.pause();
       socket.off("data", onData);
       cleanupTimer();
-      if (clientSocket) {
-        clientSocket.off("close", onClientClosedEarly);
-      }
+      detachClientListeners();
 
       const headerText = headerBuf.subarray(0, headerEnd).toString("latin1");
       const remainder = headerBuf.subarray(headerEnd + 4);
@@ -347,7 +367,12 @@ function connectViaUpstreamProxy({
       const statusCode = Number.parseInt(match[1], 10);
 
       settled = true;
-      resolve({ socket, statusCode, remainder });
+      resolve({
+        socket,
+        statusCode,
+        remainder,
+        earlyClientData: earlyClientChunks.length > 0 ? Buffer.concat(earlyClientChunks) : null,
+      });
     };
 
     socket.on("data", onData);
@@ -363,10 +388,16 @@ function connectViaUpstreamProxy({
 export function createFirecrawlProxyGateway({
   bindAddr = "127.0.0.1:0",
   authToken = "",
+  allowedUpstreamHosts = [],
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
   upstreamTlsOptions = undefined,
 } = {}) {
   const normalizedToken = String(authToken || "").trim();
+  const normalizedAllowedHosts = new Set(
+    (Array.isArray(allowedUpstreamHosts) ? allowedUpstreamHosts : String(allowedUpstreamHosts || "").split(","))
+      .map((h) => stripIPv6Brackets(String(h || "").trim().toLowerCase()))
+      .filter(Boolean),
+  );
   let activeSession = null;
   let sessionSeq = 0;
   let running = false;
@@ -524,7 +555,7 @@ export function createFirecrawlProxyGateway({
     trackSocket(session, clientSocket);
 
     try {
-      const { socket: upSocket, statusCode, remainder } = await connectViaUpstreamProxy({
+      const { socket: upSocket, statusCode, remainder, earlyClientData } = await connectViaUpstreamProxy({
         upstream: session.parsedUpstream,
         authority,
         timeoutMs: connectTimeoutMs,
@@ -552,6 +583,9 @@ export function createFirecrawlProxyGateway({
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head && head.length > 0) {
         upSocket.write(head);
+      }
+      if (earlyClientData && earlyClientData.length > 0) {
+        upSocket.write(earlyClientData);
       }
       if (remainder && remainder.length > 0) {
         clientSocket.write(remainder);
@@ -651,6 +685,12 @@ export function createFirecrawlProxyGateway({
         throw new Error("firecrawl proxy gateway is not running");
       }
       const parsedUpstream = parseUpstreamProxy(upstreamProxyUrl);
+      if (
+        normalizedAllowedHosts.size > 0 &&
+        !normalizedAllowedHosts.has(parsedUpstream.dialHost.toLowerCase())
+      ) {
+        throw new Error("upstream proxy host is not in FIRECRAWL_ALLOWED_UPSTREAM_HOSTS");
+      }
       const session = {
         id: ++sessionSeq,
         parsedUpstream,

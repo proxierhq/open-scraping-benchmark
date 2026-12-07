@@ -466,8 +466,14 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		if clientSvc.Environment["PROXY_SERVER"] != wantProxy {
 			t.Errorf("%s PROXY_SERVER = %q, want %q", clientSvcName, clientSvc.Environment["PROXY_SERVER"], wantProxy)
 		}
-		if !strings.Contains(clientSvc.Environment["PROXY_PASSWORD"], "FIRECRAWL_PROXY_GATEWAY_TOKEN") {
-			t.Errorf("%s PROXY_PASSWORD = %q must pair with FIRECRAWL_PROXY_GATEWAY_TOKEN", clientSvcName, clientSvc.Environment["PROXY_PASSWORD"])
+		wantPassword := "${FIRECRAWL_PROXY_GATEWAY_TOKEN:-}"
+		if clientSvc.Environment["PROXY_PASSWORD"] != wantPassword {
+			t.Errorf("%s PROXY_PASSWORD = %q, want exact %q (no conflicting legacy override)", clientSvcName, clientSvc.Environment["PROXY_PASSWORD"], wantPassword)
+		}
+	}
+	if fcPW := compose.Services["firecrawl-playwright"]; fcPW != nil {
+		if fcPW.Environment["MAX_CONCURRENT_PAGES"] != "1" {
+			t.Errorf("firecrawl-playwright MAX_CONCURRENT_PAGES = %q, want \"1\"", fcPW.Environment["MAX_CONCURRENT_PAGES"])
 		}
 	}
 	if fcAPI := compose.Services["firecrawl-api"]; fcAPI != nil {
