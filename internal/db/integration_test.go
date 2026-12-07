@@ -141,6 +141,29 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || len(listedContenders) != len(contenders) {
 		t.Fatalf("ListContenders = (%d, %v), want %d", len(listedContenders), err, len(contenders))
 	}
+	liveEnabledCount := 0
+	for _, c := range listedContenders {
+		if c.LiveTestEnabled {
+			liveEnabledCount++
+		}
+		if (c.Slug == "cloakbrowser" || c.Slug == "shardbrowser") && c.LiveTestEnabled {
+			t.Fatalf("seeded contender %q has live_test_enabled=true, want false", c.Slug)
+		}
+	}
+	if liveEnabledCount != 18 {
+		t.Fatalf("seeded live_test_enabled count = %d, want 18", liveEnabledCount)
+	}
+	// Verify UpdateContender toggles live_test_enabled independently of enabled.
+	enableLive := true
+	updatedCloak, err := store.UpdateContender(ctx, "cloakbrowser", db.ContenderPatch{LiveTestEnabled: &enableLive})
+	if err != nil || !updatedCloak.LiveTestEnabled || !updatedCloak.Enabled {
+		t.Fatalf("UpdateContender(cloakbrowser, live_test_enabled=true) = (%+v, %v)", updatedCloak, err)
+	}
+	disableLive := false
+	revertedCloak, err := store.UpdateContender(ctx, "cloakbrowser", db.ContenderPatch{LiveTestEnabled: &disableLive})
+	if err != nil || revertedCloak.LiveTestEnabled || !revertedCloak.Enabled {
+		t.Fatalf("UpdateContender(cloakbrowser, live_test_enabled=false) = (%+v, %v)", revertedCloak, err)
+	}
 	listedTargets, err := store.ListTargets(ctx, true)
 	if err != nil || len(listedTargets) == 0 {
 		t.Fatalf("ListTargets = (%d, %v), want > 0", len(listedTargets), err)

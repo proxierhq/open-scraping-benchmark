@@ -28,6 +28,8 @@ type DailyLeaderboardRow struct {
 	RepoURL             string  `json:"repo_url"`
 	VersionPin          *string `json:"version_pin"`
 	Notes               *string `json:"notes"`
+	Enabled             bool    `json:"enabled"`
+	LiveTestEnabled     bool    `json:"live_test_enabled"`
 }
 
 // DailyLeaderboard represents the latest completed daily benchmark run and its rollups.
@@ -178,7 +180,9 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			c.license,
 			c.repo_url,
 			c.version_pin,
-			c.notes
+			c.notes,
+			c.enabled,
+			c.live_test_enabled
 		FROM (
 			SELECT DISTINCT ON (t.domain, a.contender_slug)
 				a.id,
@@ -239,6 +243,8 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			&meta.RepoURL,
 			&meta.VersionPin,
 			&meta.Notes,
+			&meta.Enabled,
+			&meta.LiveTestEnabled,
 		); err != nil {
 			return nil, fmt.Errorf("scan latest daily matrix cell: %w", err)
 		}
@@ -293,6 +299,8 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 				c.repo_url,
 				c.version_pin,
 				c.notes,
+				c.enabled,
+				c.live_test_enabled,
 				r.total_attempts,
 				r.pass_count,
 				r.blocked_count,
@@ -332,6 +340,8 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 				&row.RepoURL,
 				&row.VersionPin,
 				&row.Notes,
+				&row.Enabled,
+				&row.LiveTestEnabled,
 				&row.TotalAttempts,
 				&row.PassCount,
 				&row.BlockedCount,
@@ -369,7 +379,9 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			c.license,
 			c.repo_url,
 			c.version_pin,
-			c.notes
+			c.notes,
+			c.enabled,
+			c.live_test_enabled
 		FROM bench.attempts a
 		JOIN bench.targets t ON t.id = a.target_id
 		JOIN bench.contenders c ON c.slug = a.contender_slug
@@ -405,6 +417,8 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			&meta.RepoURL,
 			&meta.VersionPin,
 			&meta.Notes,
+			&meta.Enabled,
+			&meta.LiveTestEnabled,
 		); err != nil {
 			return nil, fmt.Errorf("scan filtered leaderboard attempt: %w", err)
 		}

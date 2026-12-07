@@ -28,10 +28,14 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	foundCloak := false
 	foundShard := false
 	foundInvisible := false
+	liveEnabledCount := 0
 	for _, c := range contenders {
 		wantScreenshot := !noScreenshot[c.Slug]
 		if c.SupportsScreenshots != wantScreenshot {
 			t.Errorf("contender %q supports_screenshots = %v, want %v", c.Slug, c.SupportsScreenshots, wantScreenshot)
+		}
+		if c.LiveTestEnabled {
+			liveEnabledCount++
 		}
 		switch c.Slug {
 		case "cloakbrowser":
@@ -45,6 +49,9 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			if c.Notes == nil || !strings.Contains(strings.ToLower(*c.Notes), "proprietary") {
 				t.Errorf("cloakbrowser notes must explain proprietary binary / MIT wrapper, got %v", c.Notes)
 			}
+			if c.LiveTestEnabled {
+				t.Errorf("cloakbrowser live_test_enabled = true, want false")
+			}
 		case "shardbrowser":
 			foundShard = true
 			if c.License != "Proprietary (MIT launcher)" {
@@ -53,12 +60,25 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			if c.Notes == nil || !strings.Contains(strings.ToLower(*c.Notes), "proprietary") {
 				t.Errorf("shardbrowser notes must explain closed-source/proprietary binary, got %v", c.Notes)
 			}
+			if c.LiveTestEnabled {
+				t.Errorf("shardbrowser live_test_enabled = true, want false")
+			}
 		case "invisible-playwright":
 			foundInvisible = true
 			if c.License != "MIT / MPL-2.0" {
 				t.Errorf("invisible-playwright license = %q, want %q", c.License, "MIT / MPL-2.0")
 			}
+			if !c.LiveTestEnabled {
+				t.Errorf("invisible-playwright live_test_enabled = false, want true")
+			}
+		default:
+			if !c.LiveTestEnabled {
+				t.Errorf("contender %q live_test_enabled = false, want true", c.Slug)
+			}
 		}
+	}
+	if liveEnabledCount != 18 {
+		t.Errorf("live_test_enabled count = %d, want 18", liveEnabledCount)
 	}
 	if !foundCloak {
 		t.Error("expected cloakbrowser contender in seeds/contenders.json")
@@ -93,7 +113,8 @@ func TestParseValidationErrors(t *testing.T) {
 			"repo_url": "https://github.com/example/test-tool",
 			"version_pin": null,
 			"notes": null,
-			"enabled": true
+			"enabled": true,
+			"live_test_enabled": true
 		}]`
 		_, err := ParseContenders(strings.NewReader(raw))
 		if err == nil || !strings.Contains(err.Error(), "supports_screenshots") {

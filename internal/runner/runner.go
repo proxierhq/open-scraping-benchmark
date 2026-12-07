@@ -304,6 +304,15 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 	if err != nil {
 		return fmt.Errorf("runner: list enabled contenders: %w", err)
 	}
+	if run.RunType == "live" {
+		liveContenders := make([]db.Contender, 0, len(contenders))
+		for _, c := range contenders {
+			if c.LiveTestEnabled {
+				liveContenders = append(liveContenders, c)
+			}
+		}
+		contenders = liveContenders
+	}
 
 	targets, err := r.resolveTargets(ctx, run)
 	if err != nil {

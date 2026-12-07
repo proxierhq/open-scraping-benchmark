@@ -139,6 +139,7 @@ type Contender struct {
 	VersionPin          *string   `json:"version_pin"`
 	Notes               *string   `json:"notes"`
 	Enabled             bool      `json:"enabled"`
+	LiveTestEnabled     bool      `json:"live_test_enabled"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }
@@ -153,6 +154,7 @@ type ContenderPatch struct {
 	VersionPin          *string `json:"version_pin"`
 	Notes               *string `json:"notes"`
 	Enabled             *bool   `json:"enabled"`
+	LiveTestEnabled     *bool   `json:"live_test_enabled"`
 }
 
 // Target represents a row in `bench.targets`.

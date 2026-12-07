@@ -601,7 +601,8 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 		NormalizedHost: &host,
 	}
 	store.contenders = []db.Contender{
-		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", SupportsScreenshots: true, Enabled: true},
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", SupportsScreenshots: true, Enabled: true, LiveTestEnabled: true},
+		{Slug: "cloakbrowser", DisplayName: "CloakBrowser (0.6.5)", Kind: "browser", SupportsScreenshots: true, Enabled: true, LiveTestEnabled: false},
 	}
 
 	blobs, err := blobstore.NewLocalNVMeStore(t.TempDir())
@@ -641,6 +642,10 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 	}
 	if egressStub.cleanedUp != 1 {
 		t.Fatalf("egress session cleanups = %d, want 1", egressStub.cleanedUp)
+	}
+	// Verify live_test_enabled=false contender (cloakbrowser) was excluded from Live Test.
+	if len(store.attempts) != 1 || store.attempts[0].ContenderSlug != "playwright" {
+		t.Fatalf("live test attempts = %+v, want strictly 1 attempt for playwright (excluding cloakbrowser)", store.attempts)
 	}
 
 	// Expect 1 attempt event + 1 done event.
