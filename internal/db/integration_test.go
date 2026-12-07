@@ -424,10 +424,20 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("InsertAttemptIdempotent #2 = (%d, %v, %v), want inserted=true", att2ID, inserted2, err)
 	}
 
-	// Verify only orphanedBlobID remains in pending deletions (pinned & expired were atomically unstaged by InsertAttempt).
+	// Verify only orphanedBlobID remains in bench.pending_screenshot_deletions
+	// (pinned & expired were atomically unstaged by InsertAttemptIdempotent),
+	// AND ListPendingDeletions returns empty while its 5-minute grace window is active.
+	var stagedCount int
+	var stagedID string
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(MIN(screenshot_id), '') FROM bench.pending_screenshot_deletions`).Scan(&stagedCount, &stagedID); err != nil {
+		t.Fatalf("query pending_screenshot_deletions rows: %v", err)
+	}
+	if stagedCount != 1 || stagedID != orphanedBlobID {
+		t.Fatalf("pending_screenshot_deletions = (%d, %q), want (1, %q)", stagedCount, stagedID, orphanedBlobID)
+	}
 	pendingBeforeSweep, err := store.ListPendingDeletions(ctx, 10)
-	if err != nil || len(pendingBeforeSweep) != 1 || pendingBeforeSweep[0] != orphanedBlobID {
-		t.Fatalf("pendingBeforeSweep = (%v, %v), want [%s]", pendingBeforeSweep, err, orphanedBlobID)
+	if err != nil || len(pendingBeforeSweep) != 0 {
+		t.Fatalf("pendingBeforeSweep during grace window = (%v, %v), want []", pendingBeforeSweep, err)
 	}
 
 	rollups := metrics.ComputeRollups([]metrics.AttemptSample{
