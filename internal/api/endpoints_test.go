@@ -900,7 +900,7 @@ func TestExtractClientIPTrustedProxyCIDRs(t *testing.T) {
 		req.Header.Set("CF-Connecting-IP", "1.2.3.4")
 		req.Header.Set("X-Forwarded-For", "5.6.7.8, 9.10.11.12")
 
-		if got := ExtractClientIP(req, trusted); got != "203.0.113.77" {
+		if got := ExtractClientIP(req, trusted, true); got != "203.0.113.77" {
 			t.Fatalf("ExtractClientIP(untrusted peer) = %q, want 203.0.113.77", got)
 		}
 	})
@@ -910,18 +910,29 @@ func TestExtractClientIPTrustedProxyCIDRs(t *testing.T) {
 		req.RemoteAddr = "10.0.0.1:44321"
 		req.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.50, 10.0.0.2")
 
-		if got := ExtractClientIP(req, trusted); got != "203.0.113.50" {
+		if got := ExtractClientIP(req, trusted, false); got != "203.0.113.50" {
 			t.Fatalf("ExtractClientIP(multi-hop XFF) = %q, want 203.0.113.50 (must ignore spoofed leftmost)", got)
 		}
 	})
 
-	t.Run("trusted peer honors CF-Connecting-IP", func(t *testing.T) {
+	t.Run("trusted non-Cloudflare peer ignores spoofed CF-Connecting-IP when TrustCloudflareHeader is false", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", nil)
 		req.RemoteAddr = "127.0.0.1:44321"
 		req.Header.Set("CF-Connecting-IP", "203.0.113.88")
 		req.Header.Set("X-Forwarded-For", "198.51.100.1")
 
-		if got := ExtractClientIP(req, trusted); got != "203.0.113.88" {
+		if got := ExtractClientIP(req, trusted, false); got != "198.51.100.1" {
+			t.Fatalf("ExtractClientIP(trustCF=false) = %q, want 198.51.100.1 from XFF", got)
+		}
+	})
+
+	t.Run("trusted peer honors CF-Connecting-IP when TrustCloudflareHeader is true", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", nil)
+		req.RemoteAddr = "127.0.0.1:44321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.88")
+		req.Header.Set("X-Forwarded-For", "198.51.100.1")
+
+		if got := ExtractClientIP(req, trusted, true); got != "203.0.113.88" {
 			t.Fatalf("ExtractClientIP(CF-Connecting-IP) = %q, want 203.0.113.88", got)
 		}
 	})
@@ -932,10 +943,29 @@ func TestExtractClientIPTrustedProxyCIDRs(t *testing.T) {
 		req.Header.Set("CF-Connecting-IP", "203.0.113.88")
 		req.Header.Set("X-Forwarded-For", "203.0.113.88")
 
-		if got := ExtractClientIP(req, nil); got != "127.0.0.1" {
+		if got := ExtractClientIP(req, nil, true); got != "127.0.0.1" {
 			t.Fatalf("ExtractClientIP(no trusted CIDRs) = %q, want 127.0.0.1", got)
 		}
 	})
+}
+
+func TestCreateLiveTestRejectsOverlongURL(t *testing.T) {
+	store := newFakeBenchStore()
+	handler := NewHandler(ServerOptions{
+		BenchStore:              store,
+		Turnstile:               stubTurnstile{allow: true},
+		LiveTestEgressProtected: true,
+	})
+	overlong := "https://example.com/" + strings.Repeat("a", maxLiveTestURLBytes)
+	body, _ := json.Marshal(map[string]string{
+		"url":             overlong,
+		"turnstile_token": "ok",
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("overlong URL status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
 }
 
 func TestLiveTestOriginOnlyPrivacyAcrossPostCacheGetAndSSE(t *testing.T) {

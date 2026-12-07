@@ -95,9 +95,10 @@ func (s *Store) ClaimExpiredUnpinned(ctx context.Context, attemptID int64, scree
 
 	if screenshotID != "" {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO bench.pending_screenshot_deletions (screenshot_id)
-			VALUES ($1)
-			ON CONFLICT (screenshot_id) DO NOTHING
+			INSERT INTO bench.pending_screenshot_deletions (screenshot_id, delete_after)
+			VALUES ($1, NOW())
+			ON CONFLICT (screenshot_id) DO UPDATE
+			SET delete_after = LEAST(bench.pending_screenshot_deletions.delete_after, NOW())
 		`, screenshotID); err != nil {
 			return false, fmt.Errorf("enqueue pending screenshot deletion %q: %w", screenshotID, err)
 		}
@@ -110,10 +111,11 @@ func (s *Store) ClaimExpiredUnpinned(ctx context.Context, attemptID int64, scree
 }
 
 // StagePendingScreenshotDeletion durably records a newly stored screenshot ID
-// in `bench.pending_screenshot_deletions` BEFORE `InsertAttempt`. If the attempt
-// insert succeeds, `InsertAttempt` deletes this row atomically in the same
-// transaction; if it fails or crashes in between, the janitor's Phase 1 retires
-// the unreferenced blob automatically.
+// in `bench.pending_screenshot_deletions` BEFORE `InsertAttempt` with a 5-minute
+// grace window so the janitor never deletes a blob mid-insert while orphaned
+// blobs from failed/crashed inserts are automatically retired once the grace
+// window elapses. If the attempt insert succeeds, `InsertAttempt` deletes this
+// row atomically in the same transaction.
 func (s *Store) StagePendingScreenshotDeletion(ctx context.Context, screenshotID string) error {
 	if s == nil || s.pool == nil {
 		return errors.New("db store pool is nil")
@@ -122,8 +124,8 @@ func (s *Store) StagePendingScreenshotDeletion(ctx context.Context, screenshotID
 		return nil
 	}
 	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO bench.pending_screenshot_deletions (screenshot_id)
-		VALUES ($1)
+		INSERT INTO bench.pending_screenshot_deletions (screenshot_id, delete_after)
+		VALUES ($1, NOW() + INTERVAL '5 minutes')
 		ON CONFLICT (screenshot_id) DO NOTHING
 	`, screenshotID); err != nil {
 		return fmt.Errorf("stage pending screenshot deletion %q: %w", screenshotID, err)
@@ -131,7 +133,8 @@ func (s *Store) StagePendingScreenshotDeletion(ctx context.Context, screenshotID
 	return nil
 }
 
-// ListPendingDeletions returns up to limit unreferenced screenshot IDs awaiting disk blob deletion.
+// ListPendingDeletions returns up to limit unreferenced screenshot IDs whose
+// delete_after grace window has elapsed, awaiting disk blob deletion.
 func (s *Store) ListPendingDeletions(ctx context.Context, limit int) ([]string, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
@@ -143,12 +146,13 @@ func (s *Store) ListPendingDeletions(ctx context.Context, limit int) ([]string, 
 	rows, err := s.pool.Query(ctx, `
 		SELECT p.screenshot_id
 		FROM bench.pending_screenshot_deletions p
-		WHERE NOT EXISTS (
+		WHERE p.delete_after <= NOW()
+		  AND NOT EXISTS (
 			SELECT 1
 			FROM bench.attempts a
 			WHERE a.screenshot_id = p.screenshot_id
 		)
-		ORDER BY p.created_at ASC, p.screenshot_id ASC
+		ORDER BY p.delete_after ASC, p.created_at ASC, p.screenshot_id ASC
 		LIMIT $1
 	`, limit)
 	if err != nil {

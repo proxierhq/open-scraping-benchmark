@@ -199,12 +199,11 @@ func (p *GitPublisher) runGit(ctx context.Context, dir string, extraEnv []string
 }
 
 func sanitizedGitEnv(baseEnv, extraEnv []string) []string {
-	out := make([]string, 0, len(baseEnv)+len(extraEnv)+7)
+	out := make([]string, 0, len(baseEnv)+len(extraEnv)+10)
 	for _, kv := range baseEnv {
 		key, _, _ := strings.Cut(kv, "=")
 		upper := strings.ToUpper(key)
-		if upper == "GIT_TRACE" ||
-			strings.HasPrefix(upper, "GIT_TRACE_") ||
+		if strings.HasPrefix(upper, "GIT_TRACE") ||
 			upper == "GIT_CURL_VERBOSE" ||
 			upper == "GIT_TERMINAL_PROMPT" ||
 			upper == "GIT_ASKPASS" ||
@@ -215,6 +214,9 @@ func sanitizedGitEnv(baseEnv, extraEnv []string) []string {
 	}
 	out = append(out,
 		"GIT_TRACE=0",
+		"GIT_TRACE2=0",
+		"GIT_TRACE2_EVENT=0",
+		"GIT_TRACE2_PERF=0",
 		"GIT_CURL_VERBOSE=0",
 		"GIT_TRACE_CURL=0",
 		"GIT_TRACE_PACKET=0",

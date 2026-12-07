@@ -144,11 +144,13 @@ func pruneStamps(stamps []time.Time, cutoff time.Time) []time.Time {
 }
 
 // ExtractClientIP extracts the normalized client IP address from r.
-// Forwarding headers (CF-Connecting-IP, X-Forwarded-For) are ONLY inspected
-// when the immediate socket peer IP (r.RemoteAddr) falls inside trustedProxyCIDRs.
-// When reading X-Forwarded-For, hops are walked from the rightmost (trusted) end
-// skipping configured trusted proxy CIDRs and selecting the first untrusted client IP.
-func ExtractClientIP(r *http.Request, trustedProxyCIDRs []netip.Prefix) string {
+// Forwarding headers are ONLY inspected when the immediate socket peer IP
+// (r.RemoteAddr) falls inside trustedProxyCIDRs. CF-Connecting-IP is honored
+// only when trustCloudflareHeader is explicitly enabled (for Cloudflare-fronted
+// deployments); otherwise hops in X-Forwarded-For are walked from the rightmost
+// (trusted) end, skipping configured trusted proxy CIDRs and selecting the
+// first untrusted client IP.
+func ExtractClientIP(r *http.Request, trustedProxyCIDRs []netip.Prefix, trustCloudflareHeader bool) string {
 	remote := strings.TrimSpace(r.RemoteAddr)
 	if host, _, err := net.SplitHostPort(remote); err == nil {
 		remote = host
@@ -163,9 +165,11 @@ func ExtractClientIP(r *http.Request, trustedProxyCIDRs []netip.Prefix) string {
 		return peerAddr.String()
 	}
 
-	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-		if addr, err := netip.ParseAddr(cfIP); err == nil {
-			return addr.Unmap().String()
+	if trustCloudflareHeader {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+			if addr, err := netip.ParseAddr(cfIP); err == nil {
+				return addr.Unmap().String()
+			}
 		}
 	}
 

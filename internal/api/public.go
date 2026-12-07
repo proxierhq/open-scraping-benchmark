@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -164,6 +165,8 @@ func (s *server) handleDomainMatrix(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, matrix)
 }
 
+const maxLiveTestURLBytes = 2048
+
 type createLiveTestRequest struct {
 	URL            string `json:"url"`
 	TurnstileToken string `json:"turnstile_token"`
@@ -194,12 +197,17 @@ func (s *server) handleCreateLiveTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.URL) == "" {
+	trimmedURL := strings.TrimSpace(req.URL)
+	if trimmedURL == "" {
 		writeError(w, http.StatusBadRequest, "url is required")
 		return
 	}
+	if len(trimmedURL) > maxLiveTestURLBytes {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("url must be at most %d bytes", maxLiveTestURLBytes))
+		return
+	}
 
-	clientIP := ExtractClientIP(r, s.opts.TrustedProxyCIDRs)
+	clientIP := ExtractClientIP(r, s.opts.TrustedProxyCIDRs, s.opts.TrustCloudflareHeader)
 
 	// 1. Cloudflare Turnstile verification (fail closed).
 	if s.opts.Turnstile == nil {
@@ -294,8 +302,15 @@ func (s *server) handleGetLiveTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "benchmark store unavailable")
 		return
 	}
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	if s.opts.ShutdownCtx != nil {
+		stop := context.AfterFunc(s.opts.ShutdownCtx, cancelStream)
+		defer stop()
+	}
+
 	runID := strings.TrimSpace(r.PathValue("id"))
-	run, err := s.opts.BenchStore.GetRun(r.Context(), runID)
+	run, err := s.opts.BenchStore.GetRun(streamCtx, runID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "live test not found")
@@ -352,8 +367,15 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "benchmark store unavailable")
 		return
 	}
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	if s.opts.ShutdownCtx != nil {
+		stop := context.AfterFunc(s.opts.ShutdownCtx, cancelStream)
+		defer stop()
+	}
+
 	runID := strings.TrimSpace(r.PathValue("id"))
-	run, err := s.opts.BenchStore.GetRun(r.Context(), runID)
+	run, err := s.opts.BenchStore.GetRun(streamCtx, runID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "live test not found")
@@ -411,13 +433,13 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		defer unsubscribe()
 	}
 
-	initialAttempts, err := s.opts.BenchStore.ListPublicAttemptsByRun(r.Context(), run.ID)
+	initialAttempts, err := s.opts.BenchStore.ListPublicAttemptsByRun(streamCtx, run.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load live test attempts")
 		return
 	}
 	// Re-fetch run state after subscribing to avoid missing a terminal transition.
-	if latestRun, latestErr := s.opts.BenchStore.GetRun(r.Context(), run.ID); latestErr == nil && latestRun != nil {
+	if latestRun, latestErr := s.opts.BenchStore.GetRun(streamCtx, run.ID); latestErr == nil && latestRun != nil {
 		run = latestRun
 	}
 
@@ -441,7 +463,7 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reconcileFromDB := func() error {
-		latest, listErr := s.opts.BenchStore.ListPublicAttemptsByRun(r.Context(), run.ID)
+		latest, listErr := s.opts.BenchStore.ListPublicAttemptsByRun(streamCtx, run.ID)
 		if listErr != nil {
 			return listErr
 		}
@@ -482,19 +504,12 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var shutdownDone <-chan struct{}
-	if s.opts.ShutdownCtx != nil {
-		shutdownDone = s.opts.ShutdownCtx.Done()
-	}
-
 	heartbeat := time.NewTicker(s.opts.SSEHeartbeatInterval)
 	defer heartbeat.Stop()
 
 	for {
 		select {
-		case <-r.Context().Done():
-			return
-		case <-shutdownDone:
+		case <-streamCtx.Done():
 			return
 		case <-heartbeat.C:
 			if err := writeAndFlush(func() error {
@@ -505,7 +520,7 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			// Periodic reconciliation against DB so a missed done event or dropped
 			// buffered attempt still completes cleanly.
-			if latestRun, latestErr := s.opts.BenchStore.GetRun(r.Context(), run.ID); latestErr == nil && latestRun != nil {
+			if latestRun, latestErr := s.opts.BenchStore.GetRun(streamCtx, run.ID); latestErr == nil && latestRun != nil {
 				if latestRun.Status == "completed" || latestRun.Status == "failed" {
 					_ = emitTerminalDone(runner.DonePayload{
 						RunID:       latestRun.ID,
@@ -564,7 +579,7 @@ func (s *server) handleCreateFlag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r, s.opts.TrustedProxyCIDRs)
+	clientIP := ExtractClientIP(r, s.opts.TrustedProxyCIDRs, s.opts.TrustCloudflareHeader)
 	if s.opts.Turnstile == nil {
 		writeError(w, http.StatusServiceUnavailable, "turnstile verification is not configured")
 		return

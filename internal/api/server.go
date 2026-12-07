@@ -109,6 +109,7 @@ type ServerOptions struct {
 	LiveTestMaxConcurrent   int
 	LiveTestEgressProtected bool
 	TrustedProxyCIDRs       []netip.Prefix
+	TrustCloudflareHeader   bool
 	ShutdownCtx             context.Context
 	SSEHeartbeatInterval    time.Duration
 	SSEWriteTimeout         time.Duration

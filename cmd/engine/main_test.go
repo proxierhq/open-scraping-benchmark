@@ -12,8 +12,10 @@ import (
 	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/config"
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/egressproxy"
 	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
 	"github.com/proxierhq/open-scraping-benchmark/internal/runner"
+	"github.com/proxierhq/open-scraping-benchmark/internal/ssrf"
 )
 
 type mockRunStore struct {
@@ -162,5 +164,39 @@ func TestDefaultMockModeWiringHasNilProxySessionsAndSucceeds(t *testing.T) {
 	if store.run.Status != "completed" || len(store.attempts) != 1 || len(store.rollups) != 1 {
 		t.Fatalf("unexpected run state after mock ExecuteRun: status=%q attempts=%d rollups=%d",
 			store.run.Status, len(store.attempts), len(store.rollups))
+	}
+}
+
+func TestIsLiveEgressProtected(t *testing.T) {
+	ep, err := egressproxy.NewServer(egressproxy.Options{
+		Validator: ssrf.NewValidator(ssrf.ValidatorOptions{}),
+	})
+	if err != nil {
+		t.Fatalf("egressproxy.NewServer: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		cfg  config.Config
+		ep   *egressproxy.Server
+		want bool
+	}{
+		{name: "nil server fails closed", cfg: config.Config{RunnerMode: "mock"}, ep: nil, want: false},
+		{name: "mock mode allows loopback server", cfg: config.Config{RunnerMode: "mock"}, ep: ep, want: true},
+		{name: "live mode rejects empty advertise addr", cfg: config.Config{RunnerMode: "live"}, ep: ep, want: false},
+		{name: "live mode rejects loopback IPv4", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "127.0.0.1:9090"}, ep: ep, want: false},
+		{name: "live mode rejects loopback IPv6", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "[::1]:9090"}, ep: ep, want: false},
+		{name: "live mode rejects localhost", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "localhost:9090"}, ep: ep, want: false},
+		{name: "live mode rejects unspecified bind", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "0.0.0.0:9090"}, ep: ep, want: false},
+		{name: "live mode accepts internal container DNS addr", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "engine:9090"}, ep: ep, want: true},
+		{name: "live mode accepts private bridge IP", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "172.20.0.2:9090"}, ep: ep, want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLiveEgressProtected(tc.cfg, tc.ep); got != tc.want {
+				t.Fatalf("isLiveEgressProtected(%+v) = %v, want %v", tc.cfg, got, tc.want)
+			}
+		})
 	}
 }

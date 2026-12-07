@@ -598,7 +598,7 @@ func (s *Store) InsertAttempt(ctx context.Context, a Attempt) (int64, error) {
 }
 
 // InsertAttemptIdempotent persists a single scrape attempt into `bench.attempts`
-// using ON CONFLICT DO NOTHING on (run_id, contender_slug, COALESCE(target_id, 0), target_url).
+// using ON CONFLICT DO NOTHING on (run_id, contender_slug, COALESCE(target_id, 0), md5(target_url)).
 // When inserted == true, any matching staged row in bench.pending_screenshot_deletions
 // is deleted atomically in the same transaction. When inserted == false (duplicate retry),
 // any newly staged unused screenshot remains in bench.pending_screenshot_deletions for
@@ -647,7 +647,7 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 			$19, $20,
 			$21, $22, $23
 		)
-		ON CONFLICT (run_id, contender_slug, COALESCE(target_id, 0), target_url) DO NOTHING
+		ON CONFLICT (run_id, contender_slug, COALESCE(target_id, 0), md5(target_url)) DO NOTHING
 		RETURNING id
 	`,
 		a.RunID,
@@ -689,6 +689,7 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 			WHERE run_id = $1::uuid
 			  AND contender_slug = $2
 			  AND COALESCE(target_id, 0) = $3
+			  AND md5(target_url) = md5($4)
 			  AND target_url = $4
 			LIMIT 1
 		`, a.RunID, a.ContenderSlug, targetIDKey, a.TargetURL).Scan(&id); err != nil {
@@ -944,6 +945,11 @@ func (s *Store) SaveRunRollups(ctx context.Context, runID string, rollups []metr
 		return fmt.Errorf("begin save rollups tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize rollup writes for runID with concurrent ResolveFlag verdict overrides.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('proxier-rollup:' || $1))`, runID); err != nil {
+		return fmt.Errorf("acquire rollup lock for run %s: %w", runID, err)
+	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM bench.run_contender_rollups WHERE run_id = $1::uuid`, runID); err != nil {
 		return fmt.Errorf("clear existing rollups: %w", err)

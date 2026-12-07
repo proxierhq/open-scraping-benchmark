@@ -220,6 +220,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     if proxy_cfg:
         proxy_server = proxy_cfg["server"]
         cmd.append(f"--proxy-server={proxy_server}")
+        # Disable Chromium's implicit loopback bypass so Live Test egress SSRF proxy
+        # inspects loopback/internal destinations too.
+        cmd.append("--proxy-bypass-list=<-loopback>")
         if "username" in proxy_cfg or "password" in proxy_cfg:
             proxy_auth = (proxy_cfg.get("username", ""), proxy_cfg.get("password", ""))
 

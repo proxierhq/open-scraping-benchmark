@@ -269,10 +269,14 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("dailyRun2 after terminal job failure = (%+v, %v), want status=failed", gotRun2, err)
 	}
 
-	// Snapshot job type is supported by EnqueueJob.
+	// Snapshot job type is supported and idempotent per run_id in EnqueueJob.
 	snapJob, err := store.EnqueueJob(ctx, "snapshot", dailyRun1.ID, map[string]any{"date": "2026-06-01"}, 3)
 	if err != nil || snapJob.JobType != "snapshot" {
 		t.Fatalf("EnqueueJob(snapshot) = (%+v, %v)", snapJob, err)
+	}
+	dupSnapJob, err := store.EnqueueJob(ctx, "snapshot", dailyRun1.ID, map[string]any{"date": "2026-06-01"}, 3)
+	if err != nil || dupSnapJob.ID != snapJob.ID {
+		t.Fatalf("duplicate EnqueueJob(snapshot) = (%+v, %v), want existing ID %d", dupSnapJob, err, snapJob.ID)
 	}
 	claimedSnap, err := store.ClaimNextJob(ctx, "worker-snap", 30*time.Second)
 	if err != nil || claimedSnap == nil || claimedSnap.ID != snapJob.ID {
@@ -280,6 +284,53 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	}
 	if err := store.CompleteJob(ctx, claimedSnap.ID, *claimedSnap.ClaimToken); err != nil {
 		t.Fatalf("CompleteJob(snapshot): %v", err)
+	}
+
+	// Expired-lease job that has already reached max_attempts MUST be terminalized
+	// (never reclaimed past max_attempts), AND expired leases MUST be rejected by
+	// RenewJobLease / CompleteJob / FailJob even before another worker reclaims.
+	exhaustedRun, exhaustedJob, err := store.CreateRunAndEnqueueJob(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateRunAndEnqueueJob(exhausted): %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE bench.jobs SET max_attempts = 1 WHERE id = $1`, exhaustedJob.ID); err != nil {
+		t.Fatalf("set max_attempts=1: %v", err)
+	}
+	claimedExhausted, err := store.ClaimNextJob(ctx, "worker-exhausted", 30*time.Second)
+	if err != nil || claimedExhausted == nil || claimedExhausted.ID != exhaustedJob.ID {
+		t.Fatalf("claim exhausted job = (%+v, %v)", claimedExhausted, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE bench.jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, exhaustedJob.ID); err != nil {
+		t.Fatalf("expire exhausted job lease: %v", err)
+	}
+	if ok, err := store.RenewJobLease(ctx, exhaustedJob.ID, *claimedExhausted.ClaimToken, 30*time.Second); err != nil || ok {
+		t.Fatalf("RenewJobLease(expired before reclaim) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if err := store.CompleteJob(ctx, exhaustedJob.ID, *claimedExhausted.ClaimToken); !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("CompleteJob(expired before reclaim) = %v, want ErrJobLeaseLost", err)
+	}
+	if _, err := store.FailJob(ctx, exhaustedJob.ID, *claimedExhausted.ClaimToken, "late fail"); !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("FailJob(expired before reclaim) = %v, want ErrJobLeaseLost", err)
+	}
+	// Next ClaimNextJob must NOT reclaim exhaustedJob; it must reap it + fail exhaustedRun.
+	if reclaimedExhausted, err := store.ClaimNextJob(ctx, "worker-reaper", 30*time.Second); err != nil || reclaimedExhausted != nil {
+		t.Fatalf("ClaimNextJob(exhausted) = (%+v, %v), want (nil, nil)", reclaimedExhausted, err)
+	}
+	var exhaustedJobStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM bench.jobs WHERE id = $1`, exhaustedJob.ID).Scan(&exhaustedJobStatus); err != nil {
+		t.Fatalf("query exhausted job status: %v", err)
+	}
+	if exhaustedJobStatus != "failed" {
+		t.Fatalf("exhausted job status = %q, want failed", exhaustedJobStatus)
+	}
+	reapedRun, err := store.GetRun(ctx, exhaustedRun.ID)
+	if err != nil || reapedRun.Status != "failed" {
+		t.Fatalf("exhausted run after reap = (%+v, %v), want status=failed", reapedRun, err)
 	}
 
 	// 4. Attempt persistence, staged screenshot cleanup, idempotent retry deduplication, rollups, leaderboard/history/domain queries.
@@ -436,8 +487,10 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	}
 
 	// 7. Two-phase janitor:
-	// - Phase 1 deletes orphanedBlobID (staged before a crashed/failed insert).
-	// - Phase 2 clears & deletes expiredBlobID while leaving pinnedBlobID untouched!
+	// - Freshly staged orphanedBlobID stays protected during its 5-minute grace window so
+	//   in-flight InsertAttempt commits are never raced.
+	// - Phase 2 clears & deletes expiredBlobID while leaving pinnedBlobID untouched.
+	// - Once orphanedBlobID's grace window elapses, Phase 1 retires it automatically.
 	janitor, err := blobstore.NewJanitor(blobs, store)
 	if err != nil {
 		t.Fatalf("blobstore.NewJanitor: %v", err)
@@ -446,8 +499,8 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("janitor.SweepOnce #1: %v", err)
 	}
-	if sweep1.Cleared != 1 || sweep1.Deleted != 2 {
-		t.Fatalf("sweep1 = %+v, want Cleared=1 Deleted=2 (orphaned + expired)", sweep1)
+	if sweep1.Cleared != 1 || sweep1.Deleted != 1 {
+		t.Fatalf("sweep1 = %+v, want Cleared=1 Deleted=1 (expired only; fresh orphan still in grace window)", sweep1)
 	}
 	if _, err := blobs.GetWebP(ctx, pinnedBlobID); err != nil {
 		t.Fatalf("pinned blob was unexpectedly deleted: %v", err)
@@ -455,8 +508,23 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if _, err := blobs.GetWebP(ctx, expiredBlobID); err != blobstore.ErrNotFound {
 		t.Fatalf("expired blob GetWebP = %v, want ErrNotFound", err)
 	}
+	if _, err := blobs.GetWebP(ctx, orphanedBlobID); err != nil {
+		t.Fatalf("freshly staged orphan blob was deleted before grace window elapsed: %v", err)
+	}
+
+	// Expire the staging grace window for orphanedBlobID -> next sweep retires it!
+	if _, err := pool.Exec(ctx, `UPDATE bench.pending_screenshot_deletions SET delete_after = NOW() - INTERVAL '1 second' WHERE screenshot_id = $1`, orphanedBlobID); err != nil {
+		t.Fatalf("expire staged orphan grace window: %v", err)
+	}
+	sweepOrphan, err := janitor.SweepOnce(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("janitor.SweepOnce(orphan): %v", err)
+	}
+	if sweepOrphan.Cleared != 0 || sweepOrphan.Deleted != 1 {
+		t.Fatalf("sweepOrphan = %+v, want Cleared=0 Deleted=1", sweepOrphan)
+	}
 	if _, err := blobs.GetWebP(ctx, orphanedBlobID); err != blobstore.ErrNotFound {
-		t.Fatalf("orphaned blob GetWebP = %v, want ErrNotFound", err)
+		t.Fatalf("orphaned blob GetWebP after grace expiry = %v, want ErrNotFound", err)
 	}
 
 	// Resolve flag1 with admin override ("blocked" -> "pass") -> att1 stays pinned because flag2 is open,

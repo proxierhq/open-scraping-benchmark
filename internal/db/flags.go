@@ -299,9 +299,28 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 			return nil, fmt.Errorf("apply verdict override on attempt %d: %w", attemptID, err)
 		}
 
-		// Atomically recompute and upsert bench.run_contender_rollups for completed runs
-		// so unfiltered leaderboard/history always agree with filtered attempt queries.
-		if runStatus == "completed" {
+		// Serialize rollup recomputation for runID against concurrent overrides
+		// and SaveRunRollups, then re-read run status / existing rollup row under
+		// the transaction advisory lock so unfiltered leaderboard/history never lag.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('proxier-rollup:' || $1))`, runID); err != nil {
+			return nil, fmt.Errorf("acquire rollup lock for run %s: %w", runID, err)
+		}
+
+		var hasRollup bool
+		if err := tx.QueryRow(ctx, `
+			SELECT r.status,
+			       EXISTS (
+			           SELECT 1
+			           FROM bench.run_contender_rollups rc
+			           WHERE rc.run_id = r.id AND rc.contender_slug = $2
+			       )
+			FROM bench.runs r
+			WHERE r.id = $1::uuid
+		`, runID, contenderSlug).Scan(&runStatus, &hasRollup); err != nil {
+			return nil, fmt.Errorf("recheck run status for rollup recompute: %w", err)
+		}
+
+		if runStatus == "completed" || hasRollup {
 			rows, err := tx.Query(ctx, `
 				SELECT verdict, timing_ms, peak_memory_mb
 				FROM bench.attempts

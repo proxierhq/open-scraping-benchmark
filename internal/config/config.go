@@ -51,6 +51,7 @@ type Config struct {
 	DailyScheduleUTCHour     int
 	DailyScheduleUTCMinute   int
 	TrustedProxyCIDRs        []netip.Prefix
+	TrustCloudflareHeader    bool
 	EgressProxyBindAddr      string
 	EgressProxyAdvertiseAddr string
 
@@ -161,6 +162,10 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	trustCloudflareHeader, err := getBool("TRUST_CLOUDFLARE_HEADER", false)
+	if err != nil {
+		return Config{}, err
+	}
 
 	// Preserve explicit empty string for JEV_MODEL when set so empty values fail validation under VERDICT_JUDGE=jev.
 	jevModel := DefaultJevModel
@@ -180,6 +185,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		DailyScheduleUTCHour:     dailyUTCHour,
 		DailyScheduleUTCMinute:   dailyUTCMinute,
 		TrustedProxyCIDRs:        trustedProxyCIDRs,
+		TrustCloudflareHeader:    trustCloudflareHeader,
 		EgressProxyBindAddr:      getStr("EGRESS_PROXY_BIND_ADDR", DefaultEgressProxyBindAddr),
 		EgressProxyAdvertiseAddr: getStr("EGRESS_PROXY_ADVERTISE_ADDR", ""),
 		VerdictJudge:           strings.ToLower(getStr("VERDICT_JUDGE", DefaultVerdictJudge)),

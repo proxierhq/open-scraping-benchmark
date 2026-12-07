@@ -28,8 +28,12 @@ CREATE INDEX IF NOT EXISTS idx_bench_jobs_running_lease
     ON bench.jobs (status, lease_expires_at)
     WHERE status = 'running';
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bench_jobs_unique_snapshot
+    ON bench.jobs (run_id)
+    WHERE job_type = 'snapshot';
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bench_attempts_unique_work
-    ON bench.attempts (run_id, contender_slug, COALESCE(target_id, 0), target_url);
+    ON bench.attempts (run_id, contender_slug, COALESCE(target_id, 0), md5(target_url));
 
 CREATE INDEX IF NOT EXISTS idx_bench_flagged_verdicts_open_attempt
     ON bench.flagged_verdicts (attempt_id)
@@ -37,5 +41,6 @@ CREATE INDEX IF NOT EXISTS idx_bench_flagged_verdicts_open_attempt
 
 CREATE TABLE IF NOT EXISTS bench.pending_screenshot_deletions (
     screenshot_id TEXT PRIMARY KEY,
+    delete_after  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

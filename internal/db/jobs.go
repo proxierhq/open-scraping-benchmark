@@ -21,6 +21,9 @@ const (
 )
 
 // EnqueueJob inserts a new queued job into `bench.jobs`.
+// For `snapshot` jobs, enqueue is idempotent per run_id via the partial unique
+// index `idx_bench_jobs_unique_snapshot`, returning the existing snapshot job if
+// one has already been enqueued for that run.
 func (s *Store) EnqueueJob(ctx context.Context, jobType, runID string, payload any, maxAttempts int) (*Job, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
@@ -40,14 +43,26 @@ func (s *Store) EnqueueJob(ctx context.Context, jobType, runID string, payload a
 		return nil, err
 	}
 
-	var job Job
-	err = s.pool.QueryRow(ctx, `
+	query := `
 		INSERT INTO bench.jobs (job_type, run_id, status, payload, max_attempts)
 		VALUES ($1, $2::uuid, 'queued', $3::jsonb, $4)
 		RETURNING id, job_type, run_id::text, status, payload, attempts, max_attempts,
 		          run_after, locked_at, locked_by, claim_token::text, lease_expires_at,
 		          last_error, created_at, updated_at
-	`, jobType, runID, string(rawPayload), maxAttempts).Scan(
+	`
+	if jobType == "snapshot" {
+		query = `
+			INSERT INTO bench.jobs (job_type, run_id, status, payload, max_attempts)
+			VALUES ($1, $2::uuid, 'queued', $3::jsonb, $4)
+			ON CONFLICT (run_id) WHERE job_type = 'snapshot' DO NOTHING
+			RETURNING id, job_type, run_id::text, status, payload, attempts, max_attempts,
+			          run_after, locked_at, locked_by, claim_token::text, lease_expires_at,
+			          last_error, created_at, updated_at
+		`
+	}
+
+	var job Job
+	err = s.pool.QueryRow(ctx, query, jobType, runID, string(rawPayload), maxAttempts).Scan(
 		&job.ID,
 		&job.JobType,
 		&job.RunID,
@@ -65,14 +80,45 @@ func (s *Store) EnqueueJob(ctx context.Context, jobType, runID string, payload a
 		&job.UpdatedAt,
 	)
 	if err != nil {
+		if jobType == "snapshot" && errors.Is(err, pgx.ErrNoRows) {
+			if selErr := s.pool.QueryRow(ctx, `
+				SELECT id, job_type, run_id::text, status, payload, attempts, max_attempts,
+				       run_after, locked_at, locked_by, claim_token::text, lease_expires_at,
+				       last_error, created_at, updated_at
+				FROM bench.jobs
+				WHERE job_type = 'snapshot' AND run_id = $1::uuid
+				LIMIT 1
+			`, runID).Scan(
+				&job.ID,
+				&job.JobType,
+				&job.RunID,
+				&job.Status,
+				&job.Payload,
+				&job.Attempts,
+				&job.MaxAttempts,
+				&job.RunAfter,
+				&job.LockedAt,
+				&job.LockedBy,
+				&job.ClaimToken,
+				&job.LeaseExpiresAt,
+				&job.LastError,
+				&job.CreatedAt,
+				&job.UpdatedAt,
+			); selErr != nil {
+				return nil, fmt.Errorf("lookup existing snapshot job for run %s: %w", runID, selErr)
+			}
+			return &job, nil
+		}
 		return nil, fmt.Errorf("enqueue job: %w", err)
 	}
 	return &job, nil
 }
 
-// ClaimNextJob atomically claims the next claimable queued job or expired-lease
-// running job using PostgreSQL `FOR UPDATE SKIP LOCKED`, issuing a fresh UUID
-// fencing claim_token and lease_expires_at = NOW() + leaseDuration.
+// ClaimNextJob atomically terminalizes any expired-lease running jobs that have
+// exhausted max_attempts (also marking their associated daily/live bench.runs
+// failed), then claims the next claimable queued or expired-lease running job
+// with attempts < max_attempts using PostgreSQL `FOR UPDATE SKIP LOCKED`,
+// issuing a fresh UUID fencing claim_token and lease_expires_at = NOW() + leaseDuration.
 // Returns (nil, nil) if no job is currently claimable.
 func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration time.Duration) (*Job, error) {
 	if s == nil || s.pool == nil {
@@ -92,13 +138,80 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 	}
 	leaseMS := float64(leaseDuration) / float64(time.Millisecond)
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin claim next job tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Step 1: Terminalize any expired running jobs that already exhausted max_attempts
+	// so retry budgets are strictly enforced even across crashed workers.
+	rows, err := tx.Query(ctx, `
+		WITH expired_exhausted AS (
+			SELECT id
+			FROM bench.jobs
+			WHERE status = 'running'
+			  AND lease_expires_at IS NOT NULL
+			  AND lease_expires_at <= NOW()
+			  AND attempts >= max_attempts
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE bench.jobs j
+		SET status           = 'failed',
+		    locked_at        = NULL,
+		    locked_by        = NULL,
+		    claim_token      = NULL,
+		    lease_expires_at = NULL,
+		    last_error       = COALESCE(NULLIF(j.last_error, ''), 'job lease expired after max attempts'),
+		    updated_at       = NOW()
+		FROM expired_exhausted
+		WHERE j.id = expired_exhausted.id
+		RETURNING j.job_type, j.run_id::text
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("reap exhausted expired jobs: %w", err)
+	}
+	var failedRunIDs []string
+	for rows.Next() {
+		var jt, rid string
+		if scanErr := rows.Scan(&jt, &rid); scanErr != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan reaped job: %w", scanErr)
+		}
+		if jt == "daily" || jt == "live" {
+			failedRunIDs = append(failedRunIDs, rid)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate reaped jobs: %w", rowsErr)
+	}
+	rows.Close()
+
+	for _, rid := range failedRunIDs {
+		if _, err := tx.Exec(ctx, `
+			UPDATE bench.runs
+			SET status       = 'failed',
+			    completed_at = COALESCE(completed_at, NOW())
+			WHERE id = $1::uuid
+			  AND status <> 'completed'
+		`, rid); err != nil {
+			return nil, fmt.Errorf("mark run %s failed on exhausted expired lease: %w", rid, err)
+		}
+	}
+
+	// Step 2: Claim the next claimable job within its retry budget.
 	var job Job
-	err = s.pool.QueryRow(ctx, `
+	claimed := true
+	err = tx.QueryRow(ctx, `
 		WITH next_job AS (
 			SELECT id
 			FROM bench.jobs
-			WHERE (status = 'queued' AND run_after <= NOW())
-			   OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW())
+			WHERE (
+				(status = 'queued' AND run_after <= NOW())
+				OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW())
+			)
+			  AND attempts < max_attempts
 			ORDER BY run_after ASC, id ASC
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -135,16 +248,24 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
+			claimed = false
+		} else {
+			return nil, fmt.Errorf("claim next job: %w", err)
 		}
-		return nil, fmt.Errorf("claim next job: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit claim next job tx: %w", err)
+	}
+	if !claimed {
+		return nil, nil
 	}
 	return &job, nil
 }
 
-// RenewJobLease extends lease_expires_at for a running job fenced by claimToken.
-// Returns (true, nil) if the lease was renewed, or (false, nil) if the worker
-// no longer owns the active lease.
+// RenewJobLease extends lease_expires_at for a running job fenced by claimToken
+// and an unexpired lease. Returns (true, nil) if the lease was renewed, or
+// (false, nil) if the worker no longer owns an active unexpired lease.
 func (s *Store) RenewJobLease(ctx context.Context, jobID int64, claimToken string, leaseDuration time.Duration) (bool, error) {
 	if s == nil || s.pool == nil {
 		return false, errors.New("db store pool is nil")
@@ -164,6 +285,8 @@ func (s *Store) RenewJobLease(ctx context.Context, jobID int64, claimToken strin
 		WHERE id = $1
 		  AND status = 'running'
 		  AND claim_token = $2::uuid
+		  AND lease_expires_at IS NOT NULL
+		  AND lease_expires_at > NOW()
 	`, jobID, claimToken, leaseMS)
 	if err != nil {
 		return false, fmt.Errorf("renew job lease %d: %w", jobID, err)
@@ -172,7 +295,8 @@ func (s *Store) RenewJobLease(ctx context.Context, jobID int64, claimToken strin
 }
 
 // CompleteJob marks a running job as completed only if it is still running with
-// the matching fencing claimToken, clearing its worker lock and lease fields.
+// the matching fencing claimToken and an unexpired lease, clearing its worker
+// lock and lease fields.
 func (s *Store) CompleteJob(ctx context.Context, jobID int64, claimToken string) error {
 	if s == nil || s.pool == nil {
 		return errors.New("db store pool is nil")
@@ -191,6 +315,8 @@ func (s *Store) CompleteJob(ctx context.Context, jobID int64, claimToken string)
 		WHERE id = $1
 		  AND status = 'running'
 		  AND claim_token = $2::uuid
+		  AND lease_expires_at IS NOT NULL
+		  AND lease_expires_at > NOW()
 	`, jobID, claimToken)
 	if err != nil {
 		return fmt.Errorf("complete job %d: %w", jobID, err)
@@ -201,10 +327,11 @@ func (s *Store) CompleteJob(ctx context.Context, jobID int64, claimToken string)
 	return nil
 }
 
-// FailJob records a job failure fenced by claimToken. If attempts < max_attempts,
-// the job is requeued with bounded exponential backoff; otherwise it transitions
-// permanently to 'failed' AND atomically marks the associated bench.runs row
-// 'failed' (for daily/live jobs) in the same PostgreSQL transaction.
+// FailJob records a job failure fenced by claimToken and an unexpired lease.
+// If attempts < max_attempts, the job is requeued with bounded exponential
+// backoff; otherwise it transitions permanently to 'failed' AND atomically
+// marks the associated bench.runs row 'failed' (for daily/live jobs) in the
+// same PostgreSQL transaction.
 func (s *Store) FailJob(ctx context.Context, jobID int64, claimToken, errMsg string) (*Job, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
@@ -232,6 +359,8 @@ func (s *Store) FailJob(ctx context.Context, jobID int64, claimToken, errMsg str
 		WHERE id = $1
 		  AND status = 'running'
 		  AND claim_token = $2::uuid
+		  AND lease_expires_at IS NOT NULL
+		  AND lease_expires_at > NOW()
 		FOR UPDATE
 	`, jobID, claimToken).Scan(&jobType, &runID, &attempts, &maxAttempts)
 	if err != nil {
@@ -265,6 +394,8 @@ func (s *Store) FailJob(ctx context.Context, jobID int64, claimToken, errMsg str
 		WHERE id = $1
 		  AND status = 'running'
 		  AND claim_token = $2::uuid
+		  AND lease_expires_at IS NOT NULL
+		  AND lease_expires_at > NOW()
 		RETURNING id, job_type, run_id::text, status, payload, attempts, max_attempts,
 		          run_after, locked_at, locked_by, claim_token::text, lease_expires_at,
 		          last_error, created_at, updated_at

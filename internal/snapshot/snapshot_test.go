@@ -282,10 +282,14 @@ func TestGitPublisherRejectsEmbeddedCredentialsAndScrubsErrors(t *testing.T) {
 		t.Fatalf("expected concise exit status error, got: %q", errStr)
 	}
 
-	// Verify sanitizedGitEnv strips and disables all trace env vars.
+	// Verify sanitizedGitEnv strips and disables all trace and trace2 env vars.
 	env := sanitizedGitEnv([]string{
 		"PATH=/usr/bin",
 		"GIT_TRACE=2",
+		"GIT_TRACE2=/tmp/trace2.log",
+		"GIT_TRACE2_EVENT=/tmp/trace2-event.log",
+		"GIT_TRACE2_PERF=/tmp/trace2-perf.log",
+		"GIT_TRACE2_NORMAL=/tmp/trace2-normal.log",
 		"GIT_CURL_VERBOSE=1",
 		"GIT_TRACE_CURL=1",
 		"GIT_TRACE_PACKET=1",
@@ -301,6 +305,9 @@ func TestGitPublisherRejectsEmbeddedCredentialsAndScrubsErrors(t *testing.T) {
 	}
 	for _, key := range []string{
 		"GIT_TRACE",
+		"GIT_TRACE2",
+		"GIT_TRACE2_EVENT",
+		"GIT_TRACE2_PERF",
 		"GIT_CURL_VERBOSE",
 		"GIT_TRACE_CURL",
 		"GIT_TRACE_PACKET",
@@ -312,8 +319,10 @@ func TestGitPublisherRejectsEmbeddedCredentialsAndScrubsErrors(t *testing.T) {
 			t.Errorf("sanitized env %s = %q, want 0", key, envMap[key])
 		}
 	}
-	if _, exists := envMap["GIT_TRACE_CUSTOM"]; exists {
-		t.Errorf("expected GIT_TRACE_CUSTOM to be stripped from child env")
+	for _, stripped := range []string{"GIT_TRACE_CUSTOM", "GIT_TRACE2_NORMAL"} {
+		if _, exists := envMap[stripped]; exists {
+			t.Errorf("expected %s to be stripped from child env", stripped)
+		}
 	}
 }
 

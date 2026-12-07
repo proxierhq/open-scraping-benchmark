@@ -320,6 +320,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, upstreamP
 		upBufReader *bufio.Reader
 	)
 	if upstreamProxyURL != "" {
+		// Upstream residential proxies resolve target hostnames at their exit
+		// nodes by design for HTTPS CONNECT host:port tunnels; our pre-tunnel
+		// ssrf.Validator check above already enforces hostname normalization,
+		// restricted TLDs (.gov/.mil), blocklist, port 80/443, and local DNS
+		// public-IP validation before tunneling.
 		upConn, upBufReader, err = s.dialUpstreamConnect(r.Context(), upstreamProxyURL, normalizedHost, port)
 		if err != nil {
 			http.Error(w, "upstream proxy tunnel failed", http.StatusBadGateway)

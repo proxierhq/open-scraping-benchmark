@@ -5,7 +5,9 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -280,8 +282,9 @@ func main() {
 		RateLimiter:             rateLimiter,
 		LiveTestHostCacheHours:  cfg.LiveTestHostCacheHours,
 		LiveTestMaxConcurrent:   cfg.LiveTestMaxConcurrent,
-		LiveTestEgressProtected: liveEgressProxy != nil,
+		LiveTestEgressProtected: isLiveEgressProtected(cfg, egressProxyServer),
 		TrustedProxyCIDRs:       cfg.TrustedProxyCIDRs,
+		TrustCloudflareHeader:   cfg.TrustCloudflareHeader,
 		ShutdownCtx:             ctx,
 	})
 
@@ -331,6 +334,34 @@ func main() {
 		bgWG.Wait()
 		log.Printf("benchmark engine stopped cleanly")
 	}
+}
+
+func isLiveEgressProtected(cfg config.Config, ep *egressproxy.Server) bool {
+	if ep == nil {
+		return false
+	}
+	if cfg.RunnerMode != "live" {
+		return true
+	}
+	adv := strings.TrimSpace(cfg.EgressProxyAdvertiseAddr)
+	if adv == "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(adv)
+	if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLoopback() || unmapped.IsUnspecified() {
+			return false
+		}
+	}
+	return true
 }
 
 func buildProxySessions(cfg config.Config) (runner.ProxySessionProvider, error) {
