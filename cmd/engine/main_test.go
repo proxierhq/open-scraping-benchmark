@@ -149,7 +149,7 @@ func TestDefaultMockModeWiringHasNilProxySessionsAndSucceeds(t *testing.T) {
 		},
 	}
 
-	opts := buildRunnerOptions(cfg, store, adapter.NewClient(nil), proxySessions, nil, verdictEngine, nil, nil, nil, nil)
+	opts := buildRunnerOptions(cfg, store, adapter.NewClient(nil), proxySessions, nil, nil, verdictEngine, nil, nil, nil, nil)
 	if opts.ProxySessions != nil {
 		t.Fatalf("expected RunnerOptions.ProxySessions to be genuinely nil, got %T", opts.ProxySessions)
 	}
@@ -198,5 +198,25 @@ func TestIsLiveEgressProtected(t *testing.T) {
 				t.Fatalf("isLiveEgressProtected(%+v) = %v, want %v", tc.cfg, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildRunnerOptionsWiresValidatorAndEgressProxy(t *testing.T) {
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{})
+	ep, err := egressproxy.NewServer(egressproxy.Options{Validator: validator})
+	if err != nil {
+		t.Fatalf("egressproxy.NewServer: %v", err)
+	}
+	cfg := config.Config{
+		RunnerMode:         "mock",
+		AdapterMockURL:     "http://127.0.0.1:8090",
+		AdapterURLTemplate: "http://adapter-{slug}:8090",
+	}
+	opts := buildRunnerOptions(cfg, &mockRunStore{}, adapter.NewClient(nil), nil, ep, validator, nil, nil, nil, nil, nil)
+	if opts.Validator != validator {
+		t.Fatalf("opts.Validator = %v, want %v", opts.Validator, validator)
+	}
+	if opts.LiveEgressProxy != ep {
+		t.Fatalf("opts.LiveEgressProxy = %v, want %v", opts.LiveEgressProxy, ep)
 	}
 }

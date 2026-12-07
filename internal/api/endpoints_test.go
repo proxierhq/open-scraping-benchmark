@@ -283,6 +283,9 @@ func (f *fakeBenchStore) CreateFlagAndPinScreenshot(_ context.Context, attemptID
 	f.nextFlagID++
 	vis := "ADMIN_ONLY_VISIBLE_TEXT_EVIDENCE"
 	verdictReason := "tier1_waf_signature"
+	judgeModel := "jev-1.14.0"
+	confidence := 0.91
+	peakMem := 184.25
 	flag := db.FlaggedVerdict{
 		ID:        f.nextFlagID,
 		AttemptID: attemptID,
@@ -298,9 +301,14 @@ func (f *fakeBenchStore) CreateFlagAndPinScreenshot(_ context.Context, attemptID
 		ContenderSlug:     "playwright",
 		TargetURL:         "https://example.com",
 		Verdict:           "blocked",
-		VerdictSource:     "tier1",
+		VerdictSource:     "tier2_jev",
 		VerdictReason:     &verdictReason,
 		VisibleTextSample: &vis,
+		JudgeModel:        &judgeModel,
+		Confidence:        &confidence,
+		TimingMS:          412,
+		PeakMemoryMB:      &peakMem,
+		MemoryScope:       "container_cgroup",
 		ScreenshotPinned:  true,
 	}
 	return &flag, nil
@@ -332,6 +340,16 @@ func (f *fakeBenchStore) ResolveFlag(_ context.Context, flagID int64, input db.R
 	now := time.Now().UTC()
 	item.Status = input.Status
 	item.OverrideVerdict = input.OverrideVerdict
+	if input.ReviewerNote != nil {
+		trimmed := strings.TrimSpace(*input.ReviewerNote)
+		if trimmed != "" {
+			item.ReviewerNote = &trimmed
+		} else {
+			item.ReviewerNote = nil
+		}
+	} else {
+		item.ReviewerNote = nil
+	}
 	if input.ResolvedBy != "" {
 		rb := input.ResolvedBy
 		item.ResolvedBy = &rb
@@ -860,6 +878,12 @@ func TestFlagsAndAdminInternalAPI(t *testing.T) {
 	if goodFlagRec.Code != http.StatusCreated {
 		t.Fatalf("create flag status = %d, want 201 (body=%s)", goodFlagRec.Code, goodFlagRec.Body.String())
 	}
+	// Public POST /api/v1/flags must NEVER expose internal admin fields.
+	for _, forbidden := range []string{"reviewer_note", "visible_text_sample", "override_verdict", "resolved_by"} {
+		if strings.Contains(goodFlagRec.Body.String(), forbidden) {
+			t.Fatalf("public POST /api/v1/flags leaked internal field %q: %s", forbidden, goodFlagRec.Body.String())
+		}
+	}
 
 	// Verify ALL admin routes reject missing token with 401.
 	adminProbes := []struct {
@@ -896,24 +920,92 @@ func TestFlagsAndAdminInternalAPI(t *testing.T) {
 		return rec
 	}
 
-	// Admin GET /internal/v1/flags MUST include visible_text_sample for audit!
+	// Admin GET /internal/v1/flags MUST include full internal attempt evidence (including visible_text_sample,
+	// judge_model, confidence, timing_ms, peak_memory_mb, memory_scope, reviewer_note).
 	flagsRec := doAdmin(http.MethodGet, "/internal/v1/flags?status=open", nil)
 	if flagsRec.Code != http.StatusOK {
 		t.Fatalf("admin list flags status = %d, want 200", flagsRec.Code)
 	}
-	if !strings.Contains(flagsRec.Body.String(), "ADMIN_ONLY_VISIBLE_TEXT_EVIDENCE") {
-		t.Fatalf("admin flags missing visible_text_sample evidence: %s", flagsRec.Body.String())
+	flagsBody := flagsRec.Body.String()
+	for _, want := range []string{
+		"ADMIN_ONLY_VISIBLE_TEXT_EVIDENCE",
+		`"judge_model":"jev-1.14.0"`,
+		`"confidence":0.91`,
+		`"timing_ms":412`,
+		`"peak_memory_mb":184.25`,
+		`"memory_scope":"container_cgroup"`,
+		`"reviewer_note":null`,
+	} {
+		if !strings.Contains(flagsBody, want) {
+			t.Fatalf("admin flags missing %s: %s", want, flagsBody)
+		}
 	}
 
-	// Admin PATCH /internal/v1/flags/1 resolves and overrides verdict.
+	// Admin PATCH /internal/v1/flags/1 rejects reviewer_note > 1000 runes with 400.
+	overlongReviewerNote := strings.Repeat("é", 1001)
+	badResolveRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
+		"status":        "resolved",
+		"reviewer_note": overlongReviewerNote,
+		"resolved_by":   "admin@proxier.com",
+	})
+	if badResolveRec.Code != http.StatusBadRequest {
+		t.Fatalf("overlong reviewer_note status = %d, want 400 (body=%s)", badResolveRec.Code, badResolveRec.Body.String())
+	}
+
+	// Admin PATCH /internal/v1/flags/1 resolves, overrides verdict, trims reviewer_note, and returns it.
 	override := "pass"
 	resolveRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
 		"status":           "resolved",
 		"override_verdict": override,
+		"reviewer_note":    "  Verified real article rendered cleanly in screenshot.  ",
 		"resolved_by":      "admin@proxier.com",
 	})
 	if resolveRec.Code != http.StatusOK {
 		t.Fatalf("admin resolve flag status = %d, want 200 (body=%s)", resolveRec.Code, resolveRec.Body.String())
+	}
+	var resolvedFlag db.FlaggedVerdict
+	if err := json.Unmarshal(resolveRec.Body.Bytes(), &resolvedFlag); err != nil {
+		t.Fatalf("decode resolved flag: %v", err)
+	}
+	if resolvedFlag.ReviewerNote == nil || *resolvedFlag.ReviewerNote != "Verified real article rendered cleanly in screenshot." {
+		t.Fatalf("PATCH reviewer_note = %v, want trimmed note", resolvedFlag.ReviewerNote)
+	}
+
+	// Subsequent GET /internal/v1/flags?status=resolved returns persisted reviewer_note + full evidence.
+	resolvedListRec := doAdmin(http.MethodGet, "/internal/v1/flags?status=resolved", nil)
+	if resolvedListRec.Code != http.StatusOK {
+		t.Fatalf("admin list resolved flags status = %d, want 200", resolvedListRec.Code)
+	}
+	if !strings.Contains(resolvedListRec.Body.String(), `"reviewer_note":"Verified real article rendered cleanly in screenshot."`) {
+		t.Fatalf("GET resolved flags missing reviewer_note: %s", resolvedListRec.Body.String())
+	}
+
+	// Whitespace-only reviewer_note stores NULL (serialized as null).
+	clearNoteRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
+		"status":        "dismissed",
+		"reviewer_note": "   \t\n  ",
+		"resolved_by":   "admin@proxier.com",
+	})
+	if clearNoteRec.Code != http.StatusOK {
+		t.Fatalf("clear reviewer_note status = %d, want 200 (body=%s)", clearNoteRec.Code, clearNoteRec.Body.String())
+	}
+	if !strings.Contains(clearNoteRec.Body.String(), `"reviewer_note":null`) {
+		t.Fatalf("whitespace reviewer_note did not store null: %s", clearNoteRec.Body.String())
+	}
+
+	// Admin GET /internal/v1/runs exposes persisted attempt_count for both daily and live runs.
+	store.runs["11111111-1111-1111-1111-111111111111"] = &db.Run{
+		ID:           "11111111-1111-1111-1111-111111111111",
+		RunType:      "daily",
+		Status:       "completed",
+		AttemptCount: 120,
+	}
+	runsRec := doAdmin(http.MethodGet, "/internal/v1/runs?type=daily", nil)
+	if runsRec.Code != http.StatusOK {
+		t.Fatalf("admin list runs status = %d, want 200 (body=%s)", runsRec.Code, runsRec.Body.String())
+	}
+	if !strings.Contains(runsRec.Body.String(), `"attempt_count":120`) {
+		t.Fatalf("admin list runs missing attempt_count: %s", runsRec.Body.String())
 	}
 
 	// Admin manual daily run trigger -> 202 Accepted.

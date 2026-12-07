@@ -16,6 +16,7 @@ import (
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
 	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
 	"github.com/proxierhq/open-scraping-benchmark/internal/snapshot"
+	"github.com/proxierhq/open-scraping-benchmark/internal/ssrf"
 	"github.com/proxierhq/open-scraping-benchmark/internal/verdict"
 )
 
@@ -52,8 +53,9 @@ type ProxySessionProvider interface {
 	NextSession() (proxyURL string, sessionID string, err error)
 }
 
-// LiveEgressProxy wraps an adapter's Live Test outbound traffic behind an
-// SSRF-enforcing forward proxy using an ephemeral per-attempt session token.
+// LiveEgressProxy wraps an adapter's outbound traffic (for both Daily Runs and
+// Live Tests) behind an SSRF- and blocklist-enforcing forward proxy using an
+// ephemeral per-attempt session token.
 type LiveEgressProxy interface {
 	RegisterSession(upstreamProxyURL string) (proxyURL string, cleanup func(), err error)
 }
@@ -93,6 +95,7 @@ type Options struct {
 	AdapterURL        AdapterURLFunc
 	ProxySessions     ProxySessionProvider
 	LiveEgressProxy   LiveEgressProxy
+	Validator         *ssrf.Validator
 	VerdictEngine     *verdict.Engine
 	Blobs             blobstore.BlobStore
 	Events            *EventHub
@@ -112,6 +115,7 @@ type Runner struct {
 	adapterURL        AdapterURLFunc
 	proxySessions     ProxySessionProvider
 	liveEgressProxy   LiveEgressProxy
+	validator         *ssrf.Validator
 	verdictEngine     *verdict.Engine
 	blobs             blobstore.BlobStore
 	events            *EventHub
@@ -161,6 +165,7 @@ func New(opts Options) (*Runner, error) {
 		adapterURL:        adapterURL,
 		proxySessions:     opts.ProxySessions,
 		liveEgressProxy:   opts.LiveEgressProxy,
+		validator:         opts.Validator,
 		verdictEngine:     verdictEngine,
 		blobs:             opts.Blobs,
 		events:            opts.Events,
@@ -436,13 +441,56 @@ func (r *Runner) resolveTargets(ctx context.Context, run *db.Run) ([]runTarget, 
 	out := make([]runTarget, 0, len(dbTargets))
 	for _, t := range dbTargets {
 		id := t.ID
-		out = append(out, runTarget{
+		rt := runTarget{
 			ID:     &id,
 			Domain: t.Domain,
 			URL:    t.URL,
-		})
+		}
+		if r.validator != nil {
+			normURL, valErr := r.validateTarget(ctx, rt)
+			if valErr != nil {
+				if isSSRFPolicyRejection(valErr) {
+					if r.logger != nil {
+						r.logger.Printf("runner: skipping daily target id=%d domain=%q due to SSRF/blocklist policy: %v",
+							t.ID, t.Domain, valErr)
+					}
+					continue
+				}
+				return nil, fmt.Errorf("runner: validate daily target %q: %w", t.Domain, valErr)
+			}
+			rt.URL = normURL
+		}
+		out = append(out, rt)
 	}
 	return out, nil
+}
+
+func (r *Runner) validateTarget(ctx context.Context, target runTarget) (string, error) {
+	if r.validator == nil {
+		return target.URL, nil
+	}
+	if dom := strings.TrimSpace(target.Domain); dom != "" {
+		if err := r.validator.CheckPolicy(ctx, dom); err != nil {
+			return "", err
+		}
+	}
+	norm, _, err := r.validator.ValidateURL(ctx, target.URL)
+	if err != nil {
+		return "", err
+	}
+	return norm.URL, nil
+}
+
+func isSSRFPolicyRejection(err error) bool {
+	return errors.Is(err, ssrf.ErrInvalidURL) ||
+		errors.Is(err, ssrf.ErrUnsupportedScheme) ||
+		errors.Is(err, ssrf.ErrDisallowedPort) ||
+		errors.Is(err, ssrf.ErrIPAddressNotAllowed) ||
+		errors.Is(err, ssrf.ErrRestrictedDomain) ||
+		errors.Is(err, ssrf.ErrBlocklistedDomain) ||
+		errors.Is(err, ssrf.ErrDNSResolutionFailed) ||
+		errors.Is(err, ssrf.ErrDisallowedIP) ||
+		errors.Is(err, ssrf.ErrTooManyRedirects)
 }
 
 func (r *Runner) executeAttempt(
@@ -452,6 +500,21 @@ func (r *Runner) executeAttempt(
 	baseURL string,
 	target runTarget,
 ) (*db.PublicAttempt, bool, error) {
+	if r.validator != nil {
+		normURL, valErr := r.validateTarget(ctx, target)
+		if valErr != nil {
+			if isSSRFPolicyRejection(valErr) {
+				if r.logger != nil {
+					r.logger.Printf("runner: skipping %s attempt for %s on %q due to SSRF/blocklist policy: %v",
+						run.RunType, contender.Slug, target.Domain, valErr)
+				}
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("runner: validate target %q: %w", target.Domain, valErr)
+		}
+		target.URL = normURL
+	}
+
 	var upstreamProxyURL string
 	if r.proxySessions != nil {
 		var err error
@@ -462,17 +525,15 @@ func (r *Runner) executeAttempt(
 	}
 
 	adapterProxyURL := upstreamProxyURL
-	if run.RunType == "live" {
-		if r.liveEgressProxy != nil {
-			egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
-			if err != nil {
-				return nil, false, fmt.Errorf("runner: register live egress proxy session: %w", err)
-			}
-			defer cleanup()
-			adapterProxyURL = egressURL
-		} else if r.runnerMode == "live" {
-			return nil, false, errors.New("runner: live egress SSRF proxy is required for live tests in live mode")
+	if r.liveEgressProxy != nil {
+		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
+		if err != nil {
+			return nil, false, fmt.Errorf("runner: register egress proxy session: %w", err)
 		}
+		defer cleanup()
+		adapterProxyURL = egressURL
+	} else if run.RunType == "live" && r.runnerMode == "live" {
+		return nil, false, errors.New("runner: live egress SSRF proxy is required for live tests in live mode")
 	}
 
 	scrapeReq := adapter.ScrapeRequest{

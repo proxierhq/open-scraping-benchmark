@@ -41,8 +41,8 @@ func TestEgressProxyBlocksSSRFConnectAndAllowsValidatedPublic(t *testing.T) {
 
 	// Track every dial target reached by the direct dialer.
 	var (
-		mu      sync.Mutex
-		dialed  []string
+		mu     sync.Mutex
+		dialed []string
 	)
 	validator := ssrf.NewValidator(ssrf.ValidatorOptions{
 		Blocklist: ssrf.NewStaticBlocklist("opted-out.example.com"),
@@ -366,5 +366,214 @@ func TestEgressProxyTunnelsToUpstreamProxyWithoutLeakingCredentials(t *testing.T
 	}
 	if gotTarget != "public.example.com:443" {
 		t.Errorf("upstream CONNECT target = %q, want public.example.com:443", gotTarget)
+	}
+}
+
+func TestEgressProxyBlocksRedirectsToBlocklistedAndDisallowedDestinations(t *testing.T) {
+	// Origin returns configurable 302 redirects (bound strictly to 127.0.0.1).
+	var redirectTo string
+	var mu sync.Mutex
+	httpOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "allowed-redirect-ok")
+			return
+		}
+		mu.Lock()
+		loc := redirectTo
+		mu.Unlock()
+		http.Redirect(w, r, loc, http.StatusFound)
+	}))
+	defer httpOrigin.Close()
+	httpOriginAddr := strings.TrimPrefix(httpOrigin.URL, "http://")
+
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		loc := redirectTo
+		mu.Unlock()
+		http.Redirect(w, r, loc, http.StatusFound)
+	}))
+	defer tlsOrigin.Close()
+	tlsOriginAddr := strings.TrimPrefix(tlsOrigin.URL, "https://")
+
+	var (
+		upstreamMu      sync.Mutex
+		upstreamTargets []string
+	)
+	upstreamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", http.StatusMethodNotAllowed)
+			return
+		}
+		upstreamMu.Lock()
+		upstreamTargets = append(upstreamTargets, r.Host)
+		upstreamMu.Unlock()
+
+		dst, err := net.DialTimeout("tcp", tlsOriginAddr, 2*time.Second)
+		if err != nil {
+			http.Error(w, "dial origin failed", http.StatusBadGateway)
+			return
+		}
+		defer dst.Close()
+
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		cc, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer cc.Close()
+		_, _ = io.WriteString(cc, "HTTP/1.1 200 Connection Established\r\n\r\n")
+
+		done := make(chan struct{}, 2)
+		go func() { _, _ = io.Copy(dst, cc); done <- struct{}{} }()
+		go func() { _, _ = io.Copy(cc, dst); done <- struct{}{} }()
+		<-done
+		<-done
+	}))
+	defer upstreamProxy.Close()
+
+	var (
+		dialMu sync.Mutex
+		dialed []string
+	)
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+		Blocklist: ssrf.NewStaticBlocklist("opted-out.example.com"),
+		Resolver: staticResolver{
+			ips: map[string][]net.IPAddr{
+				"start.example.com":         {{IP: net.ParseIP("93.184.216.34")}},
+				"opted-out.example.com":     {{IP: net.ParseIP("93.184.216.35")}},
+				"sub.opted-out.example.com": {{IP: net.ParseIP("93.184.216.35")}},
+				"private.example.com":       {{IP: net.ParseIP("10.0.0.5")}},
+			},
+		},
+	})
+
+	proxySrv, err := NewServer(Options{
+		Validator:          validator,
+		RequireSessionAuth: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialMu.Lock()
+			dialed = append(dialed, addr)
+			dialMu.Unlock()
+			if addr == "93.184.216.34:80" {
+				return (&net.Dialer{}).DialContext(ctx, network, httpOriginAddr)
+			}
+			return nil, errors.New("unexpected dial: " + addr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if _, err := proxySrv.Start("127.0.0.1:0"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = proxySrv.Close(context.Background()) }()
+
+	// 1. Plain HTTP redirects to blocklisted domain, private IP, and file:// are rejected with 403
+	// before even returning the 302 Location to the client.
+	directSessionURL, cleanupDirect, err := proxySrv.RegisterSession("")
+	if err != nil {
+		t.Fatalf("RegisterSession(direct): %v", err)
+	}
+	defer cleanupDirect()
+	parsedDirect, _ := url.Parse(directSessionURL)
+	noFollowClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(parsedDirect),
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	blockedRedirects := []string{
+		"https://sub.opted-out.example.com/secret",
+		"http://private.example.com/admin",
+		"http://169.254.169.254/latest/meta-data/",
+		"file:///etc/passwd",
+		"https://agency.gov/portal",
+	}
+	for _, dest := range blockedRedirects {
+		mu.Lock()
+		redirectTo = dest
+		mu.Unlock()
+		resp, err := noFollowClient.Get("http://start.example.com/redirect")
+		if err != nil {
+			t.Fatalf("GET redirect to %s: %v", dest, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("redirect to %q returned HTTP %d, want 403", dest, resp.StatusCode)
+		}
+	}
+
+	// Relative redirect to allowed path on the same validated public origin succeeds.
+	mu.Lock()
+	redirectTo = "/ok"
+	mu.Unlock()
+	followClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(parsedDirect)},
+	}
+	okResp, err := followClient.Get("http://start.example.com/redirect")
+	if err != nil {
+		t.Fatalf("GET relative allowed redirect: %v", err)
+	}
+	okBody, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || string(okBody) != "allowed-redirect-ok" {
+		t.Fatalf("relative allowed redirect = (%d, %q), want (200, allowed-redirect-ok)", okResp.StatusCode, string(okBody))
+	}
+
+	dialMu.Lock()
+	for _, addr := range dialed {
+		if addr != "93.184.216.34:80" {
+			t.Errorf("unexpected direct dial target %q", addr)
+		}
+	}
+	dialMu.Unlock()
+
+	// 2. HTTPS CONNECT redirect through upstream residential proxy to a blocklisted or private domain
+	// MUST be rejected before tunneling to the upstream proxy!
+	chainedSessionURL, cleanupChained, err := proxySrv.RegisterSession(upstreamProxy.URL)
+	if err != nil {
+		t.Fatalf("RegisterSession(upstream): %v", err)
+	}
+	defer cleanupChained()
+	parsedChained, _ := url.Parse(chainedSessionURL)
+	tlsClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(parsedChained),
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+		},
+	}
+
+	for _, dest := range []string{"https://opted-out.example.com/secret", "https://private.example.com/internal"} {
+		mu.Lock()
+		redirectTo = dest
+		mu.Unlock()
+		resp, err := tlsClient.Get("https://start.example.com/redirect")
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Errorf("HTTPS redirect to %q unexpectedly succeeded with status %d", dest, resp.StatusCode)
+		}
+	}
+
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
+	if len(upstreamTargets) != 2 {
+		t.Fatalf("upstream CONNECT count = %d (%v), want strictly 2 (initial start.example.com only)", len(upstreamTargets), upstreamTargets)
+	}
+	for _, target := range upstreamTargets {
+		if target != "start.example.com:443" {
+			t.Errorf("upstream proxy received forbidden CONNECT target %q", target)
+		}
 	}
 }

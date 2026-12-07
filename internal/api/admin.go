@@ -3,9 +3,11 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
 )
@@ -422,6 +424,7 @@ func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Status          string  `json:"status"`
 		OverrideVerdict *string `json:"override_verdict"`
+		ReviewerNote    *string `json:"reviewer_note"`
 		ResolvedBy      string  `json:"resolved_by"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -429,9 +432,22 @@ func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var reviewerNote *string
+	if req.ReviewerNote != nil {
+		trimmed := strings.TrimSpace(*req.ReviewerNote)
+		if utf8.RuneCountInString(trimmed) > db.MaxFlagNoteRunes {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("reviewer_note must be at most %d characters", db.MaxFlagNoteRunes))
+			return
+		}
+		if trimmed != "" {
+			reviewerNote = &trimmed
+		}
+	}
+
 	updated, err := s.opts.BenchStore.ResolveFlag(r.Context(), flagID, db.ResolveFlagInput{
 		Status:          req.Status,
 		OverrideVerdict: req.OverrideVerdict,
+		ReviewerNote:    reviewerNote,
 		ResolvedBy:      req.ResolvedBy,
 	})
 	if err != nil {

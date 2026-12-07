@@ -69,7 +69,7 @@ func (s *Store) CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64,
 	err = tx.QueryRow(ctx, `
 		INSERT INTO bench.flagged_verdicts (attempt_id, reason, note, status)
 		VALUES ($1, $2, $3, 'open')
-		RETURNING id, attempt_id, reason, note, status, override_verdict, resolved_by, resolved_at, created_at
+		RETURNING id, attempt_id, reason, note, status, override_verdict, reviewer_note, resolved_by, resolved_at, created_at
 	`, attemptID, reason, cleanNote).Scan(
 		&flag.ID,
 		&flag.AttemptID,
@@ -77,6 +77,7 @@ func (s *Store) CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64,
 		&flag.Note,
 		&flag.Status,
 		&flag.OverrideVerdict,
+		&flag.ReviewerNote,
 		&flag.ResolvedBy,
 		&flag.ResolvedAt,
 		&flag.CreatedAt,
@@ -125,6 +126,7 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 			f.note,
 			f.status,
 			f.override_verdict,
+			f.reviewer_note,
 			f.resolved_by,
 			f.resolved_at,
 			f.created_at,
@@ -136,9 +138,14 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 			a.verdict_source,
 			a.verdict_reason,
 			a.visible_text_sample,
+			a.judge_model,
+			a.confidence,
 			a.final_url,
 			a.title,
 			a.http_status,
+			a.timing_ms,
+			a.peak_memory_mb,
+			a.memory_scope,
 			a.error_kind,
 			a.error_message,
 			a.screenshot_id,
@@ -165,6 +172,7 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 			&item.Note,
 			&item.Status,
 			&item.OverrideVerdict,
+			&item.ReviewerNote,
 			&item.ResolvedBy,
 			&item.ResolvedAt,
 			&item.CreatedAt,
@@ -176,9 +184,14 @@ func (s *Store) ListFlagsForAdmin(ctx context.Context, status string, limit int)
 			&item.VerdictSource,
 			&item.VerdictReason,
 			&item.VisibleTextSample,
+			&item.JudgeModel,
+			&item.Confidence,
 			&item.FinalURL,
 			&item.Title,
 			&item.HTTPStatus,
+			&item.TimingMS,
+			&item.PeakMemoryMB,
+			&item.MemoryScope,
 			&item.ErrorKind,
 			&item.ErrorMessage,
 			&item.ScreenshotID,
@@ -225,6 +238,17 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 		}
 	}
 
+	var reviewerNotePtr *string
+	if input.ReviewerNote != nil {
+		trimmed := strings.TrimSpace(*input.ReviewerNote)
+		if trimmed != "" {
+			if utf8.RuneCountInString(trimmed) > MaxFlagNoteRunes {
+				return nil, fmt.Errorf("%w: reviewer_note exceeds %d characters", ErrInvalidInput, MaxFlagNoteRunes)
+			}
+			reviewerNotePtr = &trimmed
+		}
+	}
+
 	var resolvedByPtr *string
 	if rb := strings.TrimSpace(input.ResolvedBy); rb != "" {
 		resolvedByPtr = &rb
@@ -267,17 +291,19 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 		UPDATE bench.flagged_verdicts
 		SET status           = $2,
 		    override_verdict = $3,
-		    resolved_by      = COALESCE($4, resolved_by),
+		    reviewer_note    = $4,
+		    resolved_by      = COALESCE($5, resolved_by),
 		    resolved_at      = NOW()
 		WHERE id = $1
-		RETURNING id, attempt_id, reason, note, status, override_verdict, resolved_by, resolved_at, created_at
-	`, flagID, status, overridePtr, resolvedByPtr).Scan(
+		RETURNING id, attempt_id, reason, note, status, override_verdict, reviewer_note, resolved_by, resolved_at, created_at
+	`, flagID, status, overridePtr, reviewerNotePtr, resolvedByPtr).Scan(
 		&updated.ID,
 		&updated.AttemptID,
 		&updated.Reason,
 		&updated.Note,
 		&updated.Status,
 		&updated.OverrideVerdict,
+		&updated.ReviewerNote,
 		&updated.ResolvedBy,
 		&updated.ResolvedAt,
 		&updated.CreatedAt,

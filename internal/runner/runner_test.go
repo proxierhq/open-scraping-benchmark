@@ -6,8 +6,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,9 +20,11 @@ import (
 	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/egressproxy"
 	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
 	"github.com/proxierhq/open-scraping-benchmark/internal/proxy"
 	"github.com/proxierhq/open-scraping-benchmark/internal/snapshot"
+	"github.com/proxierhq/open-scraping-benchmark/internal/ssrf"
 	"github.com/proxierhq/open-scraping-benchmark/internal/verdict"
 )
 
@@ -34,18 +39,18 @@ func makeValidWebPBytes() []byte {
 }
 
 type memRunStore struct {
-	mu               sync.Mutex
-	runs             map[string]*db.Run
-	contenders       []db.Contender
-	targets          []db.Target
-	attempts         []db.Attempt
-	rollups          map[string][]metrics.ContenderRollup
-	enqueuedJobs     []*db.Job
+	mu                sync.Mutex
+	runs              map[string]*db.Run
+	contenders        []db.Contender
+	targets           []db.Target
+	attempts          []db.Attempt
+	rollups           map[string][]metrics.ContenderRollup
+	enqueuedJobs      []*db.Job
 	stagedScreenshots map[string]bool
-	failInsertAfter  int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
-	failInsertOnce   bool
-	nextAttID        int64
-	nextJobID        int64
+	failInsertAfter   int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
+	failInsertOnce    bool
+	nextAttID         int64
+	nextJobID         int64
 }
 
 func newMemRunStore() *memRunStore {
@@ -242,7 +247,7 @@ func (p *captureSnapshotPublisher) PublishDailySnapshot(_ context.Context, snap 
 }
 
 type stubLiveEgressProxy struct {
-	mu                sync.Mutex
+	mu                 sync.Mutex
 	registeredUpstream []string
 	cleanedUp          int
 }
@@ -841,4 +846,339 @@ func TestDailySchedulerTriggersOncePerUTCDay(t *testing.T) {
 	if st.created != 2 {
 		t.Fatalf("total created daily runs = %d, want 2", st.created)
 	}
+}
+
+type testStaticResolver struct {
+	ips map[string][]net.IPAddr
+}
+
+func (r testStaticResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	if addrs, ok := r.ips[strings.ToLower(host)]; ok {
+		return addrs, nil
+	}
+	return nil, errors.New("host not found")
+}
+
+type dynamicBlocklist struct {
+	mu      sync.RWMutex
+	domains map[string]struct{}
+	err     error
+}
+
+func newDynamicBlocklist(initial ...string) *dynamicBlocklist {
+	m := make(map[string]struct{}, len(initial))
+	for _, d := range initial {
+		m[strings.ToLower(d)] = struct{}{}
+	}
+	return &dynamicBlocklist{domains: m}
+}
+
+func (b *dynamicBlocklist) Add(domain string) {
+	b.mu.Lock()
+	b.domains[strings.ToLower(domain)] = struct{}{}
+	b.mu.Unlock()
+}
+
+func (b *dynamicBlocklist) SetError(err error) {
+	b.mu.Lock()
+	b.err = err
+	b.mu.Unlock()
+}
+
+func (b *dynamicBlocklist) IsBlocklisted(_ context.Context, host string) (bool, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.err != nil {
+		return false, b.err
+	}
+	for _, cand := range ssrf.DomainCandidates(strings.ToLower(host)) {
+		if _, ok := b.domains[cand]; ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func TestRunnerDailyRunSSRFBlocklistAndEgressProxyEnforcement(t *testing.T) {
+	t.Run("rejects blocklisted, private, restricted, and mid-run blocklisted targets while routing daily traffic through egress proxy with residential upstream chaining", func(t *testing.T) {
+		bl := newDynamicBlocklist("opted-out.example.com")
+		resolver := testStaticResolver{
+			ips: map[string][]net.IPAddr{
+				"allowed.example.com":       {{IP: net.ParseIP("93.184.216.34")}},
+				"midrun.example.com":        {{IP: net.ParseIP("93.184.216.35")}},
+				"opted-out.example.com":     {{IP: net.ParseIP("93.184.216.36")}},
+				"sub.opted-out.example.com": {{IP: net.ParseIP("93.184.216.36")}},
+				"private.example.com":       {{IP: net.ParseIP("10.0.0.5")}},
+			},
+		}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Blocklist: bl,
+			Resolver:  resolver,
+		})
+
+		var (
+			mu          sync.Mutex
+			scrapedURLs []string
+			seenProxies []string
+		)
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			scrapedURLs = append(scrapedURLs, req.URL)
+			seenProxies = append(seenProxies, req.ProxyURL)
+			mu.Unlock()
+
+			// Simulate an admin adding midrun.example.com to bench.blocklist_domains
+			// while the daily run is already in progress.
+			if strings.Contains(req.URL, "allowed.example.com") {
+				bl.Add("midrun.example.com")
+			}
+
+			mem := 64.0
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        200,
+				FinalURL:          req.URL,
+				Title:             "Allowed Page",
+				ContentType:       "text/html",
+				BodyBytes:         18000,
+				VisibleTextSample: "Authentic public storefront content with rich product description and customer reviews.",
+				TimingMS:          110,
+				PeakMemoryMB:      &mem,
+				MemoryScope:       "container_cgroup",
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "55555555-5555-5555-5555-555555555555"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "allowed.example.com", URL: "https://allowed.example.com/page", Enabled: true},
+			{ID: 2, Domain: "midrun.example.com", URL: "https://midrun.example.com/page", Enabled: true},
+			{ID: 3, Domain: "opted-out.example.com", URL: "https://opted-out.example.com/", Enabled: true},
+			{ID: 4, Domain: "good-domain.example.com", URL: "https://sub.opted-out.example.com/edited", Enabled: true},
+			{ID: 5, Domain: "private.example.com", URL: "https://private.example.com/", Enabled: true},
+			{ID: 6, Domain: "metadata.example.com", URL: "http://169.254.169.254/latest/meta-data/", Enabled: true},
+			{ID: 7, Domain: "agency.gov", URL: "https://agency.gov/", Enabled: true},
+		}
+
+		proxyBuilder, err := proxy.NewSessionBuilder("http://user-session-{session}-country-US:secretpass@proxy.example.com:8000")
+		if err != nil {
+			t.Fatalf("NewSessionBuilder: %v", err)
+		}
+		egressStub := &stubLiveEgressProxy{}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			ProxySessions:   proxyBuilder,
+			LiveEgressProxy: egressStub,
+			Validator:       validator,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "live",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		if err := r.ExecuteRun(context.Background(), runID); err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+
+		// Strictly ONLY allowed.example.com should be scraped; all 6 blocked/private/midrun targets skipped.
+		if len(scrapedURLs) != 1 || scrapedURLs[0] != "https://allowed.example.com/page" {
+			t.Fatalf("scrapedURLs = %v, want strictly [https://allowed.example.com/page]", scrapedURLs)
+		}
+		if len(store.attempts) != 1 || store.attempts[0].TargetURL != "https://allowed.example.com/page" {
+			t.Fatalf("persisted attempts = %+v, want 1 attempt for allowed.example.com", store.attempts)
+		}
+
+		// Daily traffic MUST route through the egress proxy with residential upstream session chaining
+		// and NEVER leak upstream residential credentials to the adapter.
+		if len(seenProxies) != 1 || !strings.HasPrefix(seenProxies[0], "http://live:ephemeraltoken") {
+			t.Fatalf("daily adapter proxy_url = %v, want egress proxy session URL", seenProxies)
+		}
+		if strings.Contains(seenProxies[0], "secretpass") {
+			t.Fatalf("daily adapter proxy_url leaked upstream password: %q", seenProxies[0])
+		}
+		if len(egressStub.registeredUpstream) != 1 || !strings.Contains(egressStub.registeredUpstream[0], "-session-") {
+			t.Fatalf("egress upstream chaining = %v, want 1 residential -session- URL", egressStub.registeredUpstream)
+		}
+		if egressStub.cleanedUp != 1 {
+			t.Fatalf("egress session cleanups = %d, want 1", egressStub.cleanedUp)
+		}
+	})
+
+	t.Run("daily run via real egressproxy blocks redirects to blocklisted and private destinations", func(t *testing.T) {
+		// Origin redirects to a blocklisted domain.
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://opted-out.example.com/secret", http.StatusFound)
+		}))
+		defer origin.Close()
+		originAddr := strings.TrimPrefix(origin.URL, "http://")
+
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Blocklist: ssrf.NewStaticBlocklist("opted-out.example.com"),
+			Resolver: testStaticResolver{
+				ips: map[string][]net.IPAddr{
+					"redirect.example.com":  {{IP: net.ParseIP("93.184.216.34")}},
+					"opted-out.example.com": {{IP: net.ParseIP("93.184.216.35")}},
+				},
+			},
+		})
+
+		egressSrv, err := egressproxy.NewServer(egressproxy.Options{
+			Validator:          validator,
+			RequireSessionAuth: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:80" {
+					return (&net.Dialer{}).DialContext(ctx, network, originAddr)
+				}
+				return nil, errors.New("unexpected dial: " + addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+			t.Fatalf("egressproxy.Start: %v", err)
+		}
+		defer func() { _ = egressSrv.Close(context.Background()) }()
+
+		// Adapter uses req.ProxyURL (the real egress proxy) to fetch req.URL.
+		var gotRedirectHTTPStatus int
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			parsedProxy, err := url.Parse(req.ProxyURL)
+			if err != nil {
+				http.Error(w, "bad proxy url", http.StatusBadRequest)
+				return
+			}
+			client := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+			}
+			resp, err := client.Get(req.URL)
+			if err != nil {
+				_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+					TimingMS:     15,
+					MemoryScope:  "container_cgroup",
+					ErrorKind:    "proxy_error",
+					ErrorMessage: err.Error(),
+				})
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			gotRedirectHTTPStatus = resp.StatusCode
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        resp.StatusCode,
+				FinalURL:          resp.Request.URL.String(),
+				BodyBytes:         int64(len(body)),
+				VisibleTextSample: string(body),
+				TimingMS:          20,
+				MemoryScope:       "container_cgroup",
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "66666666-6666-6666-6666-666666666666"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "redirect.example.com", URL: "http://redirect.example.com/start", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			LiveEgressProxy: egressSrv,
+			Validator:       validator,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		if err := r.ExecuteRun(context.Background(), runID); err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if gotRedirectHTTPStatus != http.StatusForbidden {
+			t.Fatalf("daily redirect to blocklisted domain returned HTTP %d, want 403", gotRedirectHTTPStatus)
+		}
+		if len(store.attempts) != 1 || store.attempts[0].Verdict != "blocked" {
+			t.Fatalf("attempts = %+v, want 1 blocked attempt from egress proxy 403", store.attempts)
+		}
+	})
+
+	t.Run("blocklist lookup infra error fails closed", func(t *testing.T) {
+		bl := newDynamicBlocklist()
+		bl.SetError(errors.New("postgres unavailable"))
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Blocklist: bl,
+			Resolver: testStaticResolver{
+				ips: map[string][]net.IPAddr{
+					"allowed.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+			},
+		})
+
+		store := newMemRunStore()
+		runID := "77777777-7777-7777-7777-777777777777"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "allowed.example.com", URL: "https://allowed.example.com/", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:         store,
+			AdapterClient: adapter.NewClient(nil),
+			Validator:     validator,
+			RunnerMode:    "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+		if err := r.ExecuteRun(context.Background(), runID); err == nil {
+			t.Fatal("expected ExecuteRun to fail closed when blocklist lookup errors")
+		}
+	})
 }

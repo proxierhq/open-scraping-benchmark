@@ -662,6 +662,15 @@ type createFlagRequest struct {
 	TurnstileToken string  `json:"turnstile_token"`
 }
 
+type publicFlagCreatedResponse struct {
+	ID        int64     `json:"id"`
+	AttemptID int64     `json:"attempt_id"`
+	Reason    string    `json:"reason"`
+	Note      *string   `json:"note,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 func (s *server) handleCreateFlag(w http.ResponseWriter, r *http.Request) {
 	if s.opts.BenchStore == nil {
 		writeError(w, http.StatusServiceUnavailable, "benchmark store unavailable")
@@ -717,7 +726,14 @@ func (s *server) handleCreateFlag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, flag)
+	writeJSON(w, http.StatusCreated, publicFlagCreatedResponse{
+		ID:        flag.ID,
+		AttemptID: flag.AttemptID,
+		Reason:    flag.Reason,
+		Note:      flag.Note,
+		Status:    flag.Status,
+		CreatedAt: flag.CreatedAt,
+	})
 }
 
 func mapSSRFError(err error) (int, string) {

@@ -179,7 +179,10 @@ func main() {
 		}
 		egressProxyServer = ep
 		liveEgressProxy = ep
-		logger.Printf("live egress SSRF proxy listening on %s (advertised=%s)", ep.Addr(), advAddr)
+		logger.Printf("egress SSRF proxy listening on %s (advertised=%s)", ep.Addr(), advAddr)
+		if cfg.RunnerMode == "live" && !isLiveEgressProtected(cfg, egressProxyServer) {
+			logger.Printf("WARNING: EGRESS_PROXY_ADVERTISE_ADDR is unset or loopback in live mode; adapters in separate containers will not reach the egress SSRF proxy")
+		}
 	}
 
 	rateLimiter := api.NewIPRateLimiter(cfg.LiveTestIPLimitPerHour, time.Hour, 0, nil)
@@ -212,6 +215,7 @@ func main() {
 			adapter.NewClient(nil),
 			proxySessions,
 			liveEgressProxy,
+			validator,
 			verdictEngine,
 			blobsIface,
 			eventHub,
@@ -381,6 +385,7 @@ func buildRunnerOptions(
 	adapterClient runner.AdapterClient,
 	proxySessions runner.ProxySessionProvider,
 	liveEgressProxy runner.LiveEgressProxy,
+	validator *ssrf.Validator,
 	verdictEngine *verdict.Engine,
 	blobs blobstore.BlobStore,
 	events *runner.EventHub,
@@ -391,6 +396,7 @@ func buildRunnerOptions(
 		Store:             store,
 		AdapterClient:     adapterClient,
 		AdapterURL:        runner.DefaultAdapterURLResolver(cfg.RunnerMode, cfg.AdapterMockURL, cfg.AdapterURLTemplate),
+		Validator:         validator,
 		VerdictEngine:     verdictEngine,
 		Blobs:             blobs,
 		Events:            events,

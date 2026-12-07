@@ -437,6 +437,15 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 	}
 	defer resp.Body.Close()
 
+	if isRedirectStatus(resp.StatusCode) {
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			if _, _, redirErr := s.validator.ResolveAndValidateRedirect(r.Context(), target.URL, loc, 1); redirErr != nil {
+				http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
+				return
+			}
+		}
+	}
+
 	dstHeaders := w.Header()
 	for k, vals := range resp.Header {
 		for _, v := range vals {
@@ -567,6 +576,19 @@ func stripHopByHopHeaders(h http.Header) {
 	}
 	for _, hdr := range hopByHopHeaders {
 		h.Del(hdr)
+	}
+}
+
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
 	}
 }
 
