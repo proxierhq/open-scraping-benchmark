@@ -12,11 +12,12 @@ COPY firecrawl/package.json /app/package.json
 RUN npm install --omit=dev
 
 COPY _shared/node_runtime.mjs /app/_shared/node_runtime.mjs
+COPY firecrawl/proxy_gateway.mjs /app/firecrawl/proxy_gateway.mjs
 COPY firecrawl/app.mjs /app/firecrawl/app.mjs
 
 RUN chown -R node:node /app
 
 USER node
-EXPOSE 8090
+EXPOSE 8090 8091
 
 ENTRYPOINT ["node", "/app/firecrawl/app.mjs"]

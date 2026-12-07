@@ -1008,6 +1008,57 @@ func TestEgressProxyBlocks300AndDuplicateLocationHeaders(t *testing.T) {
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("HTTP 300 blocked Location status = %d, want 403", resp.StatusCode)
 		}
+		if got := resp.Header.Get(SSRFBlockedHeader); got != "true" {
+			t.Fatalf("HTTP 300 blocked Location %s = %q, want \"true\"", SSRFBlockedHeader, got)
+		}
+	})
+
+	t.Run("origin 403 strips spoofed SSRFBlockedHeader", func(t *testing.T) {
+		mu.Lock()
+		statusCode = http.StatusForbidden
+		locationHdr = nil
+		mu.Unlock()
+
+		// Verify origin response cannot spoof X-Proxier-SSRF-Blocked.
+		spoofOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(SSRFBlockedHeader, "true")
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer spoofOrigin.Close()
+		spoofAddr := strings.TrimPrefix(spoofOrigin.URL, "http://")
+
+		spoofSrv, err := NewServer(Options{
+			Validator:          validator,
+			RequireSessionAuth: false,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:80" {
+					return (&net.Dialer{}).DialContext(ctx, network, spoofAddr)
+				}
+				return nil, errors.New("unexpected dial: " + addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		spoofProxyAddr, err := spoofSrv.Start("127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = spoofSrv.Close(context.Background()) }()
+
+		pURL, _ := url.Parse("http://" + spoofProxyAddr)
+		c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(pURL)}}
+		resp, err := c.Get("http://start.example.com/origin-403")
+		if err != nil {
+			t.Fatalf("GET origin 403: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("origin 403 status = %d, want 403", resp.StatusCode)
+		}
+		if got := resp.Header.Get(SSRFBlockedHeader); got != "" {
+			t.Fatalf("origin 403 %s = %q, want empty (stripped)", SSRFBlockedHeader, got)
+		}
 	})
 
 	t.Run("duplicate Location headers on 3xx are rejected with 403", func(t *testing.T) {
