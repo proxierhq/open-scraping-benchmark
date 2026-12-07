@@ -325,11 +325,18 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 			return fmt.Errorf("runner: list enabled contenders: %w", listErr)
 		}
 		if run.RunType == "live" {
+			// Legacy live run without persisted roster_slugs: exclude any contender
+			// whose flags were modified after run admission so retries cannot pull in
+			// engines enabled mid-run.
 			liveContenders := make([]db.Contender, 0, len(contenders))
 			for _, c := range contenders {
-				if c.LiveTestEnabled {
-					liveContenders = append(liveContenders, c)
+				if !c.LiveTestEnabled {
+					continue
 				}
+				if !run.CreatedAt.IsZero() && c.UpdatedAt.After(run.CreatedAt) {
+					continue
+				}
+				liveContenders = append(liveContenders, c)
 			}
 			contenders = liveContenders
 		}

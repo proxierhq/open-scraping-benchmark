@@ -250,7 +250,8 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 	}
 
 	// 1. 24h normalized-host cache lookup inside TX, matching the exact active roster_slugs
-	// so pre-migration or pre-toggle runs are never served as stale cache hits.
+	// and requiring the cached run to be created at or after the latest contender flag update
+	// so pre-migration or pre-toggle runs (including off-and-back-on toggles) are never reused.
 	var cachedRun Run
 	err = tx.QueryRow(ctx, `
 		SELECT r.id::text, r.run_type, r.status, r.runner_location, r.judge_mode,
@@ -263,6 +264,10 @@ func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (
 		  AND r.status IN ('queued', 'running', 'completed')
 		  AND r.created_at >= $2
 		  AND r.roster_slugs = $3::text[]
+		  AND r.created_at >= COALESCE(
+		      (SELECT MAX(updated_at) FROM bench.contenders),
+		      '1970-01-01T00:00:00Z'::timestamptz
+		  )
 		ORDER BY r.created_at DESC
 		LIMIT 1
 	`, host, params.CacheSince.UTC(), rosterSlugs).Scan(

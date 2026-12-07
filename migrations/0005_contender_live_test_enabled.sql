@@ -1,5 +1,4 @@
--- Migration 0005: Add live_test_enabled flag on bench.contenders and roster_slugs
--- on bench.runs strictly inside the `bench` schema.
+-- Migration 0005: Add live_test_enabled flag on bench.contenders strictly inside `bench`.
 -- Daily Runs evaluate all enabled contenders (20); public on-demand Live Tests evaluate
 -- contenders with both enabled = TRUE and live_test_enabled = TRUE (18 pure OSS by default,
 -- excluding proprietary-binary contenders CloakBrowser and ShardBrowser).
@@ -23,6 +22,3 @@ BEGIN
     END IF;
 END
 $$;
-
-ALTER TABLE bench.runs
-    ADD COLUMN IF NOT EXISTS roster_slugs TEXT[] NULL;
