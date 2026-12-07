@@ -453,8 +453,8 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		if _, hasToken := fcAdapter.Environment["FIRECRAWL_PROXY_GATEWAY_TOKEN"]; !hasToken {
 			t.Errorf("adapter-firecrawl missing FIRECRAWL_PROXY_GATEWAY_TOKEN")
 		}
-		if _, hasAllowed := fcAdapter.Environment["FIRECRAWL_ALLOWED_UPSTREAM_HOSTS"]; !hasAllowed {
-			t.Errorf("adapter-firecrawl missing FIRECRAWL_ALLOWED_UPSTREAM_HOSTS")
+		if fcAdapter.Environment["FIRECRAWL_ALLOWED_UPSTREAM_HOSTS"] != "${FIRECRAWL_ALLOWED_UPSTREAM_HOSTS:-}" {
+			t.Errorf("adapter-firecrawl FIRECRAWL_ALLOWED_UPSTREAM_HOSTS = %q, want exact \"${FIRECRAWL_ALLOWED_UPSTREAM_HOSTS:-}\"", fcAdapter.Environment["FIRECRAWL_ALLOWED_UPSTREAM_HOSTS"])
 		}
 		if fcAdapter.Environment["FIRECRAWL_PLAYWRIGHT_URL"] != "${FIRECRAWL_PLAYWRIGHT_URL:-http://firecrawl-playwright:3000/scrape}" {
 			t.Errorf("adapter-firecrawl FIRECRAWL_PLAYWRIGHT_URL = %q, want default firecrawl-playwright /scrape barrier URL", fcAdapter.Environment["FIRECRAWL_PLAYWRIGHT_URL"])

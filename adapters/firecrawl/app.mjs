@@ -131,10 +131,27 @@ export function createFirecrawlScrapeFn({
         }),
         signal: controller.signal,
       });
-      // Drain body cleanly; 200 or 500 both prove the semaphore was acquired and released
-      // (400 would indicate URL validation rejected before acquiring the semaphore).
-      await resp.text().catch(() => {});
-      return resp.status !== 400;
+      // Require a complete, recognized Playwright /scrape JSON response (200 with
+      // content/pageStatusCode or 500 with JSON error string); reject 400, 404,
+      // 502/503/504, non-JSON, or truncated/stalled bodies so the gateway never
+      // reopens after a failed or misrouted barrier probe.
+      if (resp.status !== 200 && resp.status !== 500) {
+        return false;
+      }
+      const bodyText = await resp.text();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        return false;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return false;
+      }
+      if (resp.status === 200) {
+        return "content" in parsed || "pageStatusCode" in parsed;
+      }
+      return typeof parsed.error === "string" && parsed.error.length > 0;
     } catch {
       return false;
     } finally {

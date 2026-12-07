@@ -788,15 +788,27 @@ test("playwright cleanup barrier blocks next proxy session until prior context t
     }
   };
 
-  let failBarrier = false;
+  let barrierMode = "ok";
   let barrierCalls = 0;
 
   const fakeFetch = async (url, opts) => {
     const body = JSON.parse(opts.body);
     if (String(url) === "http://firecrawl-playwright:3000/scrape") {
       barrierCalls += 1;
-      if (failBarrier) {
+      if (barrierMode === "throw") {
         throw new Error("playwright wedged");
+      }
+      if (barrierMode === "404") {
+        return { ok: false, status: 404, text: async () => "Not Found" };
+      }
+      if (barrierMode === "stalled-body") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => {
+            throw new Error("body read aborted");
+          },
+        };
       }
       await acquireSem();
       try {
@@ -807,7 +819,11 @@ test("playwright cleanup barrier blocks next proxy session until prior context t
           targetUrl: body.url,
         });
         assert.equal(r.statusCode, 403);
-        return { ok: false, status: 500, text: async () => "proxy 403" };
+        return {
+          ok: false,
+          status: 500,
+          text: async () => JSON.stringify({ error: "An error occurred while fetching the page." }),
+        };
       } finally {
         releaseSem();
       }
@@ -882,23 +898,43 @@ test("playwright cleanup barrier blocks next proxy session until prior context t
       ["http://example.com/attempt-a", "http://example.com/attempt-b"],
     );
 
-    // If barrier fails/wedges after Attempt C, Attempt D MUST fail closed with proxy_error!
-    failBarrier = true;
+    // If barrier fails with 404, stalled 200 body, or network throw, next attempt MUST fail closed!
+    barrierMode = "404";
     await scrape({
       url: "http://example.com/attempt-c",
       proxy_url: `http://sess-c:pc@127.0.0.1:${upAddr.port}`,
       timeout_ms: 5000,
       capture_screenshot: false,
     });
-    const resD = await scrape({
-      url: "http://example.com/attempt-d",
-      proxy_url: `http://sess-d:pd@127.0.0.1:${upAddr.port}`,
+    const resD404 = await scrape({
+      url: "http://example.com/attempt-d-404",
+      proxy_url: `http://sess-d1:pd1@127.0.0.1:${upAddr.port}`,
       timeout_ms: 5000,
       capture_screenshot: false,
     });
-    assert.equal(resD.http_status, 0);
-    assert.equal(resD.error_kind, "proxy_error");
-    assert.match(resD.error_message, /cleanup is confirmed/i);
+    assert.equal(resD404.http_status, 0);
+    assert.equal(resD404.error_kind, "proxy_error");
+
+    barrierMode = "stalled-body";
+    const resDStall = await scrape({
+      url: "http://example.com/attempt-d-stall",
+      proxy_url: `http://sess-d2:pd2@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    assert.equal(resDStall.http_status, 0);
+    assert.equal(resDStall.error_kind, "proxy_error");
+
+    barrierMode = "throw";
+    const resDThrow = await scrape({
+      url: "http://example.com/attempt-d-throw",
+      proxy_url: `http://sess-d3:pd3@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    assert.equal(resDThrow.http_status, 0);
+    assert.equal(resDThrow.error_kind, "proxy_error");
+    assert.match(resDThrow.error_message, /cleanup is confirmed/i);
   } finally {
     await gw.close();
     await closeServer(upstreamProxy);
