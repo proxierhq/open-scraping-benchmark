@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
@@ -19,6 +20,7 @@ import (
 const (
 	maxJSONRequestBytes = 1 << 20 // 1 MiB safety limit for JSON request bodies
 	defaultSSEHeartbeat = 15 * time.Second
+	defaultSSEWriteWait = 10 * time.Second
 )
 
 // LeaderboardEntry represents a single ranked contender on the public leaderboard.
@@ -60,6 +62,7 @@ type BenchStore interface {
 
 	FindRecentLiveRun(ctx context.Context, normalizedHost string, since time.Time) (*db.Run, error)
 	CountActiveLiveRuns(ctx context.Context) (int, error)
+	AdmitLiveTest(ctx context.Context, params db.AdmitLiveTestParams) (*db.AdmitLiveTestResult, error)
 	CreateRunAndEnqueueJob(ctx context.Context, run db.Run, payload any) (*db.Run, *db.Job, error)
 	GetRun(ctx context.Context, runID string) (*db.Run, error)
 	ListRuns(ctx context.Context, runType string, limit int) ([]db.Run, error)
@@ -101,12 +104,15 @@ type ServerOptions struct {
 	Validator *ssrf.Validator
 	Turnstile TurnstileVerifier
 
-	RateLimiter            *IPRateLimiter
-	LiveTestHostCacheHours int
-	LiveTestMaxConcurrent  int
-	TrustProxyHeaders      bool
-	SSEHeartbeatInterval   time.Duration
-	Now                    func() time.Time
+	RateLimiter             *IPRateLimiter
+	LiveTestHostCacheHours  int
+	LiveTestMaxConcurrent   int
+	LiveTestEgressProtected bool
+	TrustedProxyCIDRs       []netip.Prefix
+	ShutdownCtx             context.Context
+	SSEHeartbeatInterval    time.Duration
+	SSEWriteTimeout         time.Duration
+	Now                     func() time.Time
 }
 
 // LeaderboardResponse is the JSON payload returned by GET /api/v1/leaderboard.
@@ -137,6 +143,9 @@ func NewHandler(opts ServerOptions) http.Handler {
 	}
 	if opts.SSEHeartbeatInterval <= 0 {
 		opts.SSEHeartbeatInterval = defaultSSEHeartbeat
+	}
+	if opts.SSEWriteTimeout <= 0 {
+		opts.SSEWriteTimeout = defaultSSEWriteWait
 	}
 	nowFn := opts.Now
 	if nowFn == nil {

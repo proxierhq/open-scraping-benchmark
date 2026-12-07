@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -61,6 +62,8 @@ type fakeBenchStore struct {
 	flags            map[int64]db.AdminFlagItem
 	nextFlagID       int64
 	createdJobs      int
+	onAfterFirstList func()
+	listCalls        int
 }
 
 func newFakeBenchStore() *fakeBenchStore {
@@ -115,6 +118,32 @@ func (f *fakeBenchStore) CountActiveLiveRuns(_ context.Context) (int, error) {
 	return f.activeLiveCount, nil
 }
 
+func (f *fakeBenchStore) AdmitLiveTest(_ context.Context, params db.AdmitLiveTestParams) (*db.AdmitLiveTestResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	host := strings.ToLower(strings.TrimSpace(params.NormalizedHost))
+	if r, ok := f.recentLiveByHost[host]; ok && !r.CreatedAt.Before(params.CacheSince) {
+		cp := *r
+		return &db.AdmitLiveTestResult{Run: &cp, Cached: true}, nil
+	}
+	if f.activeLiveCount >= params.MaxConcurrent {
+		return nil, db.ErrLiveTestCapacityExceeded
+	}
+	run := params.Run
+	run.RunType = "live"
+	run.Status = "queued"
+	if run.ID == "" {
+		id, _ := db.NewUUID()
+		run.ID = id
+	}
+	run.CreatedAt = time.Now().UTC()
+	cp := run
+	f.runs[run.ID] = &cp
+	f.createdJobs++
+	job := &db.Job{ID: int64(f.createdJobs), JobType: "live", RunID: run.ID, Status: "queued"}
+	return &db.AdmitLiveTestResult{Run: &cp, Job: job, Cached: false}, nil
+}
+
 func (f *fakeBenchStore) CreateRunAndEnqueueJob(_ context.Context, run db.Run, _ any) (*db.Run, *db.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -156,10 +185,17 @@ func (f *fakeBenchStore) ListRuns(_ context.Context, runType string, _ int) ([]d
 
 func (f *fakeBenchStore) ListPublicAttemptsByRun(_ context.Context, runID string) ([]db.PublicAttempt, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	atts := f.publicAttempts[runID]
 	cp := make([]db.PublicAttempt, len(atts))
 	copy(cp, atts)
+	f.listCalls++
+	callNum := f.listCalls
+	hook := f.onAfterFirstList
+	f.mu.Unlock()
+
+	if callNum == 1 && hook != nil {
+		hook()
+	}
 	return cp, nil
 }
 
@@ -448,17 +484,31 @@ func TestLiveTestSafetyPipeline(t *testing.T) {
 
 	limiter := NewIPRateLimiter(2, time.Hour, 100, func() time.Time { return now })
 
+	// 0. Fail closed with 503 when LiveTestEgressProtected is false (default).
+	unprotectedHandler := NewHandler(ServerOptions{
+		BenchStore: store,
+		Validator:  validator,
+		Turnstile:  stubTurnstile{allow: true},
+	})
+	unprotBody, _ := json.Marshal(map[string]string{"url": "public.example.com", "turnstile_token": "ok"})
+	unprotRec := httptest.NewRecorder()
+	unprotectedHandler.ServeHTTP(unprotRec, httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", bytes.NewReader(unprotBody)))
+	if unprotRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unprotected live test status = %d, want 503 (body=%s)", unprotRec.Code, unprotRec.Body.String())
+	}
+
 	handler := NewHandler(ServerOptions{
-		InternalAPISecret:      "admin-secret",
-		RunnerLocation:         "EU (Helsinki)",
-		JudgeMode:              "none",
-		BenchStore:             store,
-		Validator:              validator,
-		Turnstile:              stubTurnstile{allow: true},
-		RateLimiter:            limiter,
-		LiveTestHostCacheHours: 24,
-		LiveTestMaxConcurrent:  2,
-		Now:                    func() time.Time { return now },
+		InternalAPISecret:       "admin-secret",
+		RunnerLocation:          "EU (Helsinki)",
+		JudgeMode:               "none",
+		BenchStore:              store,
+		Validator:               validator,
+		Turnstile:               stubTurnstile{allow: true},
+		RateLimiter:             limiter,
+		LiveTestHostCacheHours:  24,
+		LiveTestMaxConcurrent:   2,
+		LiveTestEgressProtected: true,
+		Now:                     func() time.Time { return now },
 	})
 
 	postLive := func(ip, targetURL, token string) *httptest.ResponseRecorder {
@@ -834,5 +884,297 @@ func TestIPRateLimiterBoundedEviction(t *testing.T) {
 		if limiter.Len() > 3 {
 			t.Fatalf("limiter map size = %d, exceeded maxEntries=3", limiter.Len())
 		}
+	}
+}
+
+func TestExtractClientIPTrustedProxyCIDRs(t *testing.T) {
+	trusted := []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.1/32"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+
+	t.Run("untrusted peer cannot spoof CF-Connecting-IP or X-Forwarded-For", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", nil)
+		req.RemoteAddr = "203.0.113.77:54321"
+		req.Header.Set("CF-Connecting-IP", "1.2.3.4")
+		req.Header.Set("X-Forwarded-For", "5.6.7.8, 9.10.11.12")
+
+		if got := ExtractClientIP(req, trusted); got != "203.0.113.77" {
+			t.Fatalf("ExtractClientIP(untrusted peer) = %q, want 203.0.113.77", got)
+		}
+	})
+
+	t.Run("trusted peer walks X-Forwarded-For from rightmost end skipping trusted CIDRs", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", nil)
+		req.RemoteAddr = "10.0.0.1:44321"
+		req.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.50, 10.0.0.2")
+
+		if got := ExtractClientIP(req, trusted); got != "203.0.113.50" {
+			t.Fatalf("ExtractClientIP(multi-hop XFF) = %q, want 203.0.113.50 (must ignore spoofed leftmost)", got)
+		}
+	})
+
+	t.Run("trusted peer honors CF-Connecting-IP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", nil)
+		req.RemoteAddr = "127.0.0.1:44321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.88")
+		req.Header.Set("X-Forwarded-For", "198.51.100.1")
+
+		if got := ExtractClientIP(req, trusted); got != "203.0.113.88" {
+			t.Fatalf("ExtractClientIP(CF-Connecting-IP) = %q, want 203.0.113.88", got)
+		}
+	})
+
+	t.Run("empty trusted CIDRs always uses socket peer IP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", nil)
+		req.RemoteAddr = "127.0.0.1:44321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.88")
+		req.Header.Set("X-Forwarded-For", "203.0.113.88")
+
+		if got := ExtractClientIP(req, nil); got != "127.0.0.1" {
+			t.Fatalf("ExtractClientIP(no trusted CIDRs) = %q, want 127.0.0.1", got)
+		}
+	})
+}
+
+func TestLiveTestOriginOnlyPrivacyAcrossPostCacheGetAndSSE(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	store := newFakeBenchStore()
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+		Resolver: staticResolver{
+			ips: map[string][]net.IPAddr{
+				"example.com": {{IP: net.ParseIP("93.184.216.34")}},
+			},
+		},
+	})
+
+	handler := NewHandler(ServerOptions{
+		BenchStore:              store,
+		Validator:               validator,
+		Turnstile:               stubTurnstile{allow: true},
+		LiveTestHostCacheHours:  24,
+		LiveTestMaxConcurrent:   2,
+		LiveTestEgressProtected: true,
+		Now:                     func() time.Time { return now },
+	})
+
+	// Visitor A submits a URL with a private path & query token.
+	bodyA, _ := json.Marshal(map[string]string{
+		"url":             "https://example.com/private/path?token=secret",
+		"turnstile_token": "ok",
+	})
+	recA := httptest.NewRecorder()
+	handler.ServeHTTP(recA, httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", bytes.NewReader(bodyA)))
+	if recA.Code != http.StatusAccepted {
+		t.Fatalf("POST #1 status = %d, want 202 (body=%s)", recA.Code, recA.Body.String())
+	}
+	var respA liveTestCreatedResponse
+	if err := json.Unmarshal(recA.Body.Bytes(), &respA); err != nil {
+		t.Fatalf("decode POST #1: %v", err)
+	}
+	if respA.TargetURL != "https://example.com" || strings.Contains(recA.Body.String(), "secret") || strings.Contains(recA.Body.String(), "/private/path") {
+		t.Fatalf("POST #1 leaked private path/query: %s", recA.Body.String())
+	}
+
+	// Mark the run cached in recentLiveByHost and attach an attempt with full target_url + final_url.
+	run := store.runs[respA.RunID]
+	run.Status = "completed"
+	store.recentLiveByHost["example.com"] = run
+	finalWithSecret := "https://www.example.com/redirected/private?session=topsecret"
+	store.publicAttempts[respA.RunID] = []db.PublicAttempt{
+		{
+			ID:            101,
+			RunID:         respA.RunID,
+			ContenderSlug: "playwright",
+			TargetURL:     "https://example.com/private/path?token=secret",
+			FinalURL:      &finalWithSecret,
+			Verdict:       "pass",
+			VerdictSource: "tier1",
+			TimingMS:      200,
+			MemoryScope:   "container_cgroup",
+		},
+	}
+
+	// Visitor B submits example.com and gets a cache hit -> MUST NOT see Visitor A's path/query!
+	bodyB, _ := json.Marshal(map[string]string{
+		"url":             "https://example.com",
+		"turnstile_token": "ok",
+	})
+	recB := httptest.NewRecorder()
+	handler.ServeHTTP(recB, httptest.NewRequest(http.MethodPost, "/api/v1/live-tests", bytes.NewReader(bodyB)))
+	if recB.Code != http.StatusOK {
+		t.Fatalf("POST cache hit status = %d, want 200 (body=%s)", recB.Code, recB.Body.String())
+	}
+	if strings.Contains(recB.Body.String(), "secret") || strings.Contains(recB.Body.String(), "/private/path") {
+		t.Fatalf("POST cache hit leaked private path/query: %s", recB.Body.String())
+	}
+	var respB liveTestCreatedResponse
+	_ = json.Unmarshal(recB.Body.Bytes(), &respB)
+	if !respB.Cached || respB.TargetURL != "https://example.com" {
+		t.Fatalf("unexpected cache hit payload: %+v", respB)
+	}
+
+	// GET /api/v1/live-tests/{id} MUST return origin-only for run target_url, attempt target_url, and final_url.
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/live-tests/"+respA.RunID, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET live test status = %d, want 200", getRec.Code)
+	}
+	getBody := getRec.Body.String()
+	for _, forbidden := range []string{"/private/path", "token=secret", "/redirected/private", "topsecret"} {
+		if strings.Contains(getBody, forbidden) {
+			t.Fatalf("GET live test leaked %q: %s", forbidden, getBody)
+		}
+	}
+	if !strings.Contains(getBody, `"target_url":"https://example.com"`) || !strings.Contains(getBody, `"final_url":"https://www.example.com"`) {
+		t.Fatalf("GET live test missing expected origin-only URLs: %s", getBody)
+	}
+
+	// SSE stream MUST also emit origin-only target_url and final_url.
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	sseResp, err := http.Get(srv.URL + "/api/v1/live-tests/" + respA.RunID + "/events")
+	if err != nil {
+		t.Fatalf("GET SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	var sseBody strings.Builder
+	sc := bufio.NewScanner(sseResp.Body)
+	for sc.Scan() {
+		sseBody.WriteString(sc.Text())
+		sseBody.WriteByte('\n')
+	}
+	for _, forbidden := range []string{"/private/path", "token=secret", "/redirected/private", "topsecret"} {
+		if strings.Contains(sseBody.String(), forbidden) {
+			t.Fatalf("SSE stream leaked %q:\n%s", forbidden, sseBody.String())
+		}
+	}
+	if !strings.Contains(sseBody.String(), `"target_url":"https://example.com"`) || !strings.Contains(sseBody.String(), `"final_url":"https://www.example.com"`) {
+		t.Fatalf("SSE stream missing expected origin-only URLs:\n%s", sseBody.String())
+	}
+}
+
+func TestSSEReconcilesFinalAttemptCommittedBetweenReplayAndStatusCheck(t *testing.T) {
+	store := newFakeBenchStore()
+	hub := runner.NewEventHub()
+
+	runID := "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	targetURL := "https://race.example.com"
+	host := "race.example.com"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "live",
+		Status:         "running",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+	}
+	store.publicAttempts[runID] = []db.PublicAttempt{
+		{ID: 1, RunID: runID, ContenderSlug: "curl-cffi", TargetURL: targetURL, Verdict: "pass", VerdictSource: "tier1", TimingMS: 100, MemoryScope: "container_cgroup"},
+	}
+
+	// Simulate the exact race: immediately after the initial ListPublicAttemptsByRun
+	// returns [attempt 1], attempt 2 commits AND the run transitions to "completed"
+	// BEFORE the handler's GetRun status recheck (without publishing to hub).
+	store.onAfterFirstList = func() {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.publicAttempts[runID] = append(store.publicAttempts[runID], db.PublicAttempt{
+			ID: 2, RunID: runID, ContenderSlug: "playwright", TargetURL: targetURL, Verdict: "pass", VerdictSource: "tier1", TimingMS: 300, MemoryScope: "container_cgroup",
+		})
+		now := time.Now().UTC()
+		store.runs[runID].Status = "completed"
+		store.runs[runID].CompletedAt = &now
+	}
+
+	handler := NewHandler(ServerOptions{
+		BenchStore: store,
+		Events:     hub,
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/v1/live-tests/" + runID + "/events")
+	if err != nil {
+		t.Fatalf("GET SSE: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var (
+		events []string
+		ids    []int64
+	)
+	sc := bufio.NewScanner(resp.Body)
+	var curEvent string
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "event: ") {
+			curEvent = strings.TrimPrefix(line, "event: ")
+			events = append(events, curEvent)
+		} else if strings.HasPrefix(line, "data: ") && curEvent == runner.EventTypeAttempt {
+			var att db.PublicAttempt
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &att); err == nil {
+				ids = append(ids, att.ID)
+			}
+		}
+	}
+
+	if len(events) != 3 || events[0] != "attempt" || events[1] != "attempt" || events[2] != "done" {
+		t.Fatalf("SSE event order = %v, want [attempt attempt done]", events)
+	}
+	if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("SSE attempt IDs = %v, want [1 2] with zero duplicates", ids)
+	}
+}
+
+func TestSSEShutdownCtxCancelsOpenStreamPromptly(t *testing.T) {
+	store := newFakeBenchStore()
+	hub := runner.NewEventHub()
+
+	runID := "dddddddd-dddd-dddd-dddd-dddddddddddd"
+	targetURL := "https://shutdown.example.com"
+	host := "shutdown.example.com"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "live",
+		Status:         "running",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+	}
+
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	handler := NewHandler(ServerOptions{
+		BenchStore:           store,
+		Events:               hub,
+		ShutdownCtx:          shutdownCtx,
+		SSEHeartbeatInterval: 10 * time.Second,
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/v1/live-tests/" + runID + "/events")
+	if err != nil {
+		t.Fatalf("GET SSE: %v", err)
+	}
+	defer resp.Body.Close()
+
+	doneCh := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+		}
+		close(doneCh)
+	}()
+
+	// Cancel ShutdownCtx -> open SSE handler must exit promptly!
+	cancelShutdown()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("open SSE stream did not terminate promptly on ShutdownCtx cancellation")
 	}
 }

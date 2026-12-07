@@ -10,19 +10,22 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY migrations ./migrations
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/engine ./cmd/engine \
-    && mkdir -p /out/screenshots \
-    && chown 65532:65532 /out/screenshots
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/engine ./cmd/engine
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM alpine:3.21
+RUN apk add --no-cache git ca-certificates \
+    && addgroup -g 65532 -S proxier \
+    && adduser -u 65532 -S -G proxier -h /app proxier \
+    && mkdir -p /data/screenshots /app \
+    && chown -R 65532:65532 /data/screenshots /app
+
 WORKDIR /app
 
 COPY --from=builder /out/engine /usr/local/bin/engine
-COPY --from=builder --chown=65532:65532 /out/screenshots /data/screenshots
 COPY seeds ./seeds
 
 ENV API_BIND_ADDR=:8080
 EXPOSE 8080
 
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/engine"]

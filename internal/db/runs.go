@@ -13,6 +13,11 @@ import (
 	"github.com/proxierhq/open-scraping-benchmark/internal/verdict"
 )
 
+// liveTestAdmissionLockID is a dedicated PostgreSQL transaction-scoped advisory
+// lock key serializing Live Test 24h cache lookup, active concurrency cap check,
+// and run+job creation inside AdmitLiveTest.
+const liveTestAdmissionLockID int64 = 0x70726f7869657202
+
 // CreateRun inserts a new row into `bench.runs`.
 func (s *Store) CreateRun(ctx context.Context, run Run) (*Run, error) {
 	if s == nil || s.pool == nil {
@@ -140,7 +145,8 @@ func (s *Store) CreateRunAndEnqueueJob(ctx context.Context, run Run, payload any
 		INSERT INTO bench.jobs (job_type, run_id, status, payload, max_attempts)
 		VALUES ($1, $2::uuid, 'queued', $3::jsonb, $4)
 		RETURNING id, job_type, run_id::text, status, payload, attempts, max_attempts,
-		          run_after, locked_at, locked_by, last_error, created_at, updated_at
+		          run_after, locked_at, locked_by, claim_token::text, lease_expires_at,
+		          last_error, created_at, updated_at
 	`, run.RunType, outRun.ID, string(rawPayload), DefaultJobMaxAttempts).Scan(
 		&outJob.ID,
 		&outJob.JobType,
@@ -152,6 +158,8 @@ func (s *Store) CreateRunAndEnqueueJob(ctx context.Context, run Run, payload any
 		&outJob.RunAfter,
 		&outJob.LockedAt,
 		&outJob.LockedBy,
+		&outJob.ClaimToken,
+		&outJob.LeaseExpiresAt,
 		&outJob.LastError,
 		&outJob.CreatedAt,
 		&outJob.UpdatedAt,
@@ -164,6 +172,173 @@ func (s *Store) CreateRunAndEnqueueJob(ctx context.Context, run Run, payload any
 		return nil, nil, fmt.Errorf("commit create run+job tx: %w", err)
 	}
 	return &outRun, &outJob, nil
+}
+
+// AdmitLiveTest atomically executes Live Test admission inside a single
+// PostgreSQL transaction serialized via pg_advisory_xact_lock:
+//  1. 24h normalized-host cache lookup -> returns existing run (Cached: true).
+//  2. Global active live concurrency cap check -> returns ErrLiveTestCapacityExceeded.
+//  3. Insert bench.runs + bench.jobs in the same transaction.
+func (s *Store) AdmitLiveTest(ctx context.Context, params AdmitLiveTestParams) (*AdmitLiveTestResult, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("db store pool is nil")
+	}
+	host := strings.ToLower(strings.TrimSpace(params.NormalizedHost))
+	if host == "" {
+		return nil, fmt.Errorf("%w: normalized_host is required", ErrInvalidInput)
+	}
+	if params.MaxConcurrent <= 0 {
+		return nil, fmt.Errorf("%w: max_concurrent must be positive", ErrInvalidInput)
+	}
+
+	run := params.Run
+	run.RunType = "live"
+	run.Status = "queued"
+	run.NormalizedHost = &host
+	if run.ID == "" {
+		id, err := NewUUID()
+		if err != nil {
+			return nil, err
+		}
+		run.ID = id
+	} else if !IsValidUUID(run.ID) {
+		return nil, fmt.Errorf("%w: invalid run id", ErrInvalidInput)
+	}
+
+	rawPayload, err := marshalJobPayload(params.Payload)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin admit live test tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, liveTestAdmissionLockID); err != nil {
+		return nil, fmt.Errorf("acquire live test admission lock: %w", err)
+	}
+
+	// 1. 24h normalized-host cache lookup inside TX.
+	var cachedRun Run
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, run_type, status, runner_location, judge_mode,
+		       target_url, normalized_host, started_at, completed_at, created_at
+		FROM bench.runs
+		WHERE run_type = 'live'
+		  AND normalized_host = $1
+		  AND status IN ('queued', 'running', 'completed')
+		  AND created_at >= $2
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, host, params.CacheSince.UTC()).Scan(
+		&cachedRun.ID,
+		&cachedRun.RunType,
+		&cachedRun.Status,
+		&cachedRun.RunnerLocation,
+		&cachedRun.JudgeMode,
+		&cachedRun.TargetURL,
+		&cachedRun.NormalizedHost,
+		&cachedRun.StartedAt,
+		&cachedRun.CompletedAt,
+		&cachedRun.CreatedAt,
+	)
+	if err == nil {
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return nil, fmt.Errorf("commit cached live test tx: %w", commitErr)
+		}
+		return &AdmitLiveTestResult{
+			Run:    &cachedRun,
+			Cached: true,
+		}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("admit live test cache lookup: %w", err)
+	}
+
+	// 2. Global concurrent active live run cap inside TX.
+	var activeCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM bench.runs
+		WHERE run_type = 'live'
+		  AND status IN ('queued', 'running')
+	`).Scan(&activeCount); err != nil {
+		return nil, fmt.Errorf("admit live test count active: %w", err)
+	}
+	if activeCount >= params.MaxConcurrent {
+		return nil, ErrLiveTestCapacityExceeded
+	}
+
+	// 3. Insert bench.runs + bench.jobs atomically.
+	var outRun Run
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO bench.runs (
+			id, run_type, status, runner_location, judge_mode, target_url, normalized_host
+		) VALUES (
+			$1::uuid, $2, $3, $4, $5, $6, $7
+		)
+		RETURNING id::text, run_type, status, runner_location, judge_mode,
+		          target_url, normalized_host, started_at, completed_at, created_at
+	`,
+		run.ID,
+		run.RunType,
+		run.Status,
+		run.RunnerLocation,
+		run.JudgeMode,
+		run.TargetURL,
+		run.NormalizedHost,
+	).Scan(
+		&outRun.ID,
+		&outRun.RunType,
+		&outRun.Status,
+		&outRun.RunnerLocation,
+		&outRun.JudgeMode,
+		&outRun.TargetURL,
+		&outRun.NormalizedHost,
+		&outRun.StartedAt,
+		&outRun.CompletedAt,
+		&outRun.CreatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("admit live test insert run: %w", err)
+	}
+
+	var outJob Job
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO bench.jobs (job_type, run_id, status, payload, max_attempts)
+		VALUES ('live', $1::uuid, 'queued', $2::jsonb, $3)
+		RETURNING id, job_type, run_id::text, status, payload, attempts, max_attempts,
+		          run_after, locked_at, locked_by, claim_token::text, lease_expires_at,
+		          last_error, created_at, updated_at
+	`, outRun.ID, string(rawPayload), DefaultJobMaxAttempts).Scan(
+		&outJob.ID,
+		&outJob.JobType,
+		&outJob.RunID,
+		&outJob.Status,
+		&outJob.Payload,
+		&outJob.Attempts,
+		&outJob.MaxAttempts,
+		&outJob.RunAfter,
+		&outJob.LockedAt,
+		&outJob.LockedBy,
+		&outJob.ClaimToken,
+		&outJob.LeaseExpiresAt,
+		&outJob.LastError,
+		&outJob.CreatedAt,
+		&outJob.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("admit live test insert job: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit admit live test tx: %w", err)
+	}
+	return &AdmitLiveTestResult{
+		Run:    &outRun,
+		Job:    &outJob,
+		Cached: false,
+	}, nil
 }
 
 // GetRun retrieves a single run by UUID.
@@ -414,11 +589,23 @@ func (s *Store) CountActiveLiveRuns(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-// InsertAttempt persists a single scrape attempt into `bench.attempts`.
-// `visible_text_sample` is sanitized and capped at 500 runes (within the DB 600-char CHECK).
+// InsertAttempt persists a single scrape attempt idempotently into `bench.attempts`.
+// If a staged row exists in `bench.pending_screenshot_deletions` for a.ScreenshotID,
+// it is atomically removed in the same transaction when the attempt is inserted.
 func (s *Store) InsertAttempt(ctx context.Context, a Attempt) (int64, error) {
+	id, _, err := s.InsertAttemptIdempotent(ctx, a)
+	return id, err
+}
+
+// InsertAttemptIdempotent persists a single scrape attempt into `bench.attempts`
+// using ON CONFLICT DO NOTHING on (run_id, contender_slug, COALESCE(target_id, 0), target_url).
+// When inserted == true, any matching staged row in bench.pending_screenshot_deletions
+// is deleted atomically in the same transaction. When inserted == false (duplicate retry),
+// any newly staged unused screenshot remains in bench.pending_screenshot_deletions for
+// janitor cleanup and the existing attempt ID is returned.
+func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, bool, error) {
 	if s == nil || s.pool == nil {
-		return 0, errors.New("db store pool is nil")
+		return 0, false, errors.New("db store pool is nil")
 	}
 	if a.MemoryScope == "" {
 		a.MemoryScope = "container_cgroup"
@@ -434,8 +621,15 @@ func (s *Store) InsertAttempt(ctx context.Context, a Attempt) (int64, error) {
 		visibleText = &cleaned
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("begin insert attempt tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var id int64
-	err := s.pool.QueryRow(ctx, `
+	inserted := true
+	err = tx.QueryRow(ctx, `
 		INSERT INTO bench.attempts (
 			run_id, contender_slug, target_id, target_url,
 			verdict, verdict_source, verdict_reason, visible_text_sample,
@@ -453,6 +647,7 @@ func (s *Store) InsertAttempt(ctx context.Context, a Attempt) (int64, error) {
 			$19, $20,
 			$21, $22, $23
 		)
+		ON CONFLICT (run_id, contender_slug, COALESCE(target_id, 0), target_url) DO NOTHING
 		RETURNING id
 	`,
 		a.RunID,
@@ -480,12 +675,110 @@ func (s *Store) InsertAttempt(ctx context.Context, a Attempt) (int64, error) {
 		a.ScreenshotPinned,
 	).Scan(&id)
 	if err != nil {
-		return 0, fmt.Errorf("insert attempt: %w", err)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, false, fmt.Errorf("insert attempt: %w", err)
+		}
+		inserted = false
+		var targetIDKey int64
+		if a.TargetID != nil {
+			targetIDKey = *a.TargetID
+		}
+		if err := tx.QueryRow(ctx, `
+			SELECT id
+			FROM bench.attempts
+			WHERE run_id = $1::uuid
+			  AND contender_slug = $2
+			  AND COALESCE(target_id, 0) = $3
+			  AND target_url = $4
+			LIMIT 1
+		`, a.RunID, a.ContenderSlug, targetIDKey, a.TargetURL).Scan(&id); err != nil {
+			return 0, false, fmt.Errorf("lookup existing duplicate attempt: %w", err)
+		}
 	}
-	return id, nil
+
+	if inserted && a.ScreenshotID != nil && strings.TrimSpace(*a.ScreenshotID) != "" {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM bench.pending_screenshot_deletions
+			WHERE screenshot_id = $1
+		`, strings.TrimSpace(*a.ScreenshotID)); err != nil {
+			return 0, false, fmt.Errorf("unstage screenshot deletion: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, fmt.Errorf("commit insert attempt tx: %w", err)
+	}
+	return id, inserted, nil
+}
+
+// ListAttemptsByRun returns all persisted attempts for runID (used for idempotent
+// resume after retry and persisted rollup computation).
+func (s *Store) ListAttemptsByRun(ctx context.Context, runID string) ([]Attempt, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("db store pool is nil")
+	}
+	if !IsValidUUID(runID) {
+		return nil, ErrNotFound
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT
+			id, run_id::text, contender_slug, target_id, target_url,
+			verdict, verdict_source, COALESCE(verdict_reason, ''),
+			judge_model, confidence,
+			http_status, final_url, title, content_type, body_bytes,
+			timing_ms, peak_memory_mb, memory_scope,
+			error_kind, screenshot_id, screenshot_expires_at, screenshot_pinned, created_at
+		FROM bench.attempts
+		WHERE run_id = $1::uuid
+		ORDER BY id ASC
+	`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("list attempts for run %s: %w", runID, err)
+	}
+	defer rows.Close()
+
+	out := make([]Attempt, 0)
+	for rows.Next() {
+		var a Attempt
+		if err := rows.Scan(
+			&a.ID,
+			&a.RunID,
+			&a.ContenderSlug,
+			&a.TargetID,
+			&a.TargetURL,
+			&a.Verdict,
+			&a.VerdictSource,
+			&a.VerdictReason,
+			&a.JudgeModel,
+			&a.Confidence,
+			&a.HTTPStatus,
+			&a.FinalURL,
+			&a.Title,
+			&a.ContentType,
+			&a.BodyBytes,
+			&a.TimingMS,
+			&a.PeakMemoryMB,
+			&a.MemoryScope,
+			&a.ErrorKind,
+			&a.ScreenshotID,
+			&a.ScreenshotExpiresAt,
+			&a.ScreenshotPinned,
+			&a.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan run attempt: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate run attempts: %w", err)
+	}
+	return out, nil
 }
 
 // ListPublicAttemptsByRun returns public-safe attempts for a run (strictly omitting `visible_text_sample`).
+// For Live Test runs, target_url and final_url are reduced to origin-only form so
+// shared responses never disclose another visitor's submitted path or query tokens.
 func (s *Store) ListPublicAttemptsByRun(ctx context.Context, runID string) ([]PublicAttempt, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
@@ -517,9 +810,12 @@ func (s *Store) ListPublicAttemptsByRun(ctx context.Context, runID string) ([]Pu
 			a.memory_scope,
 			a.error_kind,
 			a.screenshot_id,
-			a.created_at
+			a.created_at,
+			r.run_type,
+			COALESCE(r.normalized_host, '')
 		FROM bench.attempts a
 		JOIN bench.contenders c ON c.slug = a.contender_slug
+		JOIN bench.runs r ON r.id = a.run_id
 		WHERE a.run_id = $1::uuid
 		ORDER BY a.id ASC
 	`, runID)
@@ -530,7 +826,11 @@ func (s *Store) ListPublicAttemptsByRun(ctx context.Context, runID string) ([]Pu
 
 	out := make([]PublicAttempt, 0)
 	for rows.Next() {
-		var item PublicAttempt
+		var (
+			item           PublicAttempt
+			runType        string
+			normalizedHost string
+		)
 		if err := rows.Scan(
 			&item.ID,
 			&item.RunID,
@@ -554,10 +854,15 @@ func (s *Store) ListPublicAttemptsByRun(ctx context.Context, runID string) ([]Pu
 			&item.ErrorKind,
 			&item.ScreenshotID,
 			&item.CreatedAt,
+			&runType,
+			&normalizedHost,
 		); err != nil {
 			return nil, fmt.Errorf("scan public attempt: %w", err)
 		}
 		item.ScreenshotURL = ScreenshotPath(item.ScreenshotID)
+		if runType == "live" {
+			item = SanitizePublicLiveAttempt(item, normalizedHost)
+		}
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {

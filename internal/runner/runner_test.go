@@ -34,19 +34,25 @@ func makeValidWebPBytes() []byte {
 }
 
 type memRunStore struct {
-	mu         sync.Mutex
-	runs       map[string]*db.Run
-	contenders []db.Contender
-	targets    []db.Target
-	attempts   []db.Attempt
-	rollups    map[string][]metrics.ContenderRollup
-	nextAttID  int64
+	mu               sync.Mutex
+	runs             map[string]*db.Run
+	contenders       []db.Contender
+	targets          []db.Target
+	attempts         []db.Attempt
+	rollups          map[string][]metrics.ContenderRollup
+	enqueuedJobs     []*db.Job
+	stagedScreenshots map[string]bool
+	failInsertAfter  int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
+	failInsertOnce   bool
+	nextAttID        int64
+	nextJobID        int64
 }
 
 func newMemRunStore() *memRunStore {
 	return &memRunStore{
-		runs:    make(map[string]*db.Run),
-		rollups: make(map[string][]metrics.ContenderRollup),
+		runs:              make(map[string]*db.Run),
+		rollups:           make(map[string][]metrics.ContenderRollup),
+		stagedScreenshots: make(map[string]bool),
 	}
 }
 
@@ -114,13 +120,85 @@ func (m *memRunStore) ListTargets(_ context.Context, enabledOnly bool) ([]db.Tar
 	return out, nil
 }
 
-func (m *memRunStore) InsertAttempt(_ context.Context, a db.Attempt) (int64, error) {
+func (m *memRunStore) ListAttemptsByRun(_ context.Context, runID string) ([]db.Attempt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	out := make([]db.Attempt, 0)
+	for _, a := range m.attempts {
+		if a.RunID == runID {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (m *memRunStore) ListSnapshotAttemptsByRun(_ context.Context, runID string) ([]db.SnapshotAttempt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	domainByTargetID := make(map[int64]string, len(m.targets))
+	for _, t := range m.targets {
+		domainByTargetID[t.ID] = t.Domain
+	}
+	out := make([]db.SnapshotAttempt, 0)
+	for _, a := range m.attempts {
+		if a.RunID != runID {
+			continue
+		}
+		dom := a.TargetURL
+		if a.TargetID != nil {
+			if d, ok := domainByTargetID[*a.TargetID]; ok {
+				dom = d
+			}
+		}
+		out = append(out, db.SnapshotAttempt{
+			ContenderSlug: a.ContenderSlug,
+			Domain:        dom,
+			Verdict:       a.Verdict,
+			VerdictReason: a.VerdictReason,
+			VerdictSource: a.VerdictSource,
+			JudgeModel:    a.JudgeModel,
+			Confidence:    a.Confidence,
+			HTTPStatus:    a.HTTPStatus,
+			TimingMS:      a.TimingMS,
+			PeakMemoryMB:  a.PeakMemoryMB,
+			MemoryScope:   a.MemoryScope,
+		})
+	}
+	return out, nil
+}
+
+func (m *memRunStore) StagePendingScreenshotDeletion(_ context.Context, screenshotID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if screenshotID != "" {
+		m.stagedScreenshots[screenshotID] = true
+	}
+	return nil
+}
+
+func (m *memRunStore) InsertAttemptIdempotent(_ context.Context, a db.Attempt) (int64, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.failInsertAfter > 0 && len(m.attempts) >= m.failInsertAfter && !m.failInsertOnce {
+		m.failInsertOnce = true
+		return 0, false, errors.New("simulated transient db failure")
+	}
+
+	key := makeWorkKey(a.ContenderSlug, a.TargetID, a.TargetURL)
+	for _, existing := range m.attempts {
+		if existing.RunID == a.RunID && makeWorkKey(existing.ContenderSlug, existing.TargetID, existing.TargetURL) == key {
+			return existing.ID, false, nil
+		}
+	}
+
 	m.nextAttID++
 	a.ID = m.nextAttID
 	m.attempts = append(m.attempts, a)
-	return a.ID, nil
+	if a.ScreenshotID != nil {
+		delete(m.stagedScreenshots, *a.ScreenshotID)
+	}
+	return a.ID, true, nil
 }
 
 func (m *memRunStore) SaveRunRollups(_ context.Context, runID string, rollups []metrics.ContenderRollup) error {
@@ -132,19 +210,58 @@ func (m *memRunStore) SaveRunRollups(_ context.Context, runID string, rollups []
 	return nil
 }
 
+func (m *memRunStore) EnqueueJob(_ context.Context, jobType, runID string, _ any, maxAttempts int) (*db.Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextJobID++
+	j := &db.Job{
+		ID:          m.nextJobID,
+		JobType:     jobType,
+		RunID:       runID,
+		Status:      "queued",
+		MaxAttempts: maxAttempts,
+	}
+	m.enqueuedJobs = append(m.enqueuedJobs, j)
+	return j, nil
+}
+
 type captureSnapshotPublisher struct {
 	mu    sync.Mutex
 	snaps []snapshot.DailySnapshot
+	err   error
 }
 
 func (p *captureSnapshotPublisher) PublishDailySnapshot(_ context.Context, snap snapshot.DailySnapshot) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.err != nil {
+		return p.err
+	}
 	p.snaps = append(p.snaps, snap)
 	return nil
 }
 
-func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshot(t *testing.T) {
+type stubLiveEgressProxy struct {
+	mu                sync.Mutex
+	registeredUpstream []string
+	cleanedUp          int
+}
+
+func (s *stubLiveEgressProxy) RegisterSession(upstreamProxyURL string) (string, func(), error) {
+	s.mu.Lock()
+	s.registeredUpstream = append(s.registeredUpstream, upstreamProxyURL)
+	idx := len(s.registeredUpstream)
+	s.mu.Unlock()
+
+	cleanup := func() {
+		s.mu.Lock()
+		s.cleanedUp++
+		s.mu.Unlock()
+	}
+	return "http://live:ephemeraltoken" + string(rune('0'+idx)) + "@127.0.0.1:18081", cleanup, nil
+}
+
+func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) {
 	webpB64 := base64.StdEncoding.EncodeToString(makeValidWebPBytes())
 
 	var (
@@ -153,7 +270,7 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshot(t *testing.T) {
 		inflightHTTP    atomic.Int32
 		maxInflightHTTP atomic.Int32
 
-		sessionsMu sync.Mutex
+		sessionsMu  sync.Mutex
 		seenProxies = make(map[string]int)
 	)
 
@@ -280,9 +397,12 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshot(t *testing.T) {
 		}
 	}
 
-	// Verify attempts: 6 attempts, browser ones have stored WebP with 7d TTL, http ones have nil screenshot.
+	// Verify attempts & zero leftover staged screenshot deletions after successful inserts.
 	if len(store.attempts) != 6 {
 		t.Fatalf("attempts count = %d, want 6", len(store.attempts))
+	}
+	if len(store.stagedScreenshots) != 0 {
+		t.Fatalf("expected all staged screenshot deletions cleared on insert, left: %v", store.stagedScreenshots)
 	}
 	expectedDailyExp := blobstore.ScreenshotExpiresAt(fixedNow, "daily")
 	for _, att := range store.attempts {
@@ -312,9 +432,20 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshot(t *testing.T) {
 		t.Errorf("rollup ranking = [%s, %s], want [curl-cffi, playwright]", rollups[0].ContenderSlug, rollups[1].ContenderSlug)
 	}
 
-	// Verify snapshot published without visible_text_sample.
+	// Verify Daily Run enqueued a retryable `snapshot` job rather than swallowing publish errors inline.
+	if len(store.enqueuedJobs) != 1 || store.enqueuedJobs[0].JobType != "snapshot" || store.enqueuedJobs[0].RunID != runID {
+		t.Fatalf("expected 1 enqueued snapshot job, got %+v", store.enqueuedJobs)
+	}
+
+	// Execute the snapshot job and verify snapshot builds from persisted DB attempts without visible_text_sample.
+	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteSnapshot: %v", err)
+	}
 	if len(snapPub.snaps) != 1 {
 		t.Fatalf("published snapshots = %d, want 1", len(snapPub.snaps))
+	}
+	if len(snapPub.snaps[0].Attempts) != 6 {
+		t.Fatalf("snapshot attempts = %d, want 6", len(snapPub.snaps[0].Attempts))
 	}
 	snapBytes, _ := json.Marshal(snapPub.snaps[0])
 	if strings.Contains(string(snapBytes), "SECRET_VISIBLE_TEXT") {
@@ -322,13 +453,97 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshot(t *testing.T) {
 	}
 }
 
-func TestRunnerLiveTestSSEOmitsVisibleTextAndUses24hTTL(t *testing.T) {
-	webpB64 := base64.StdEncoding.EncodeToString(makeValidWebPBytes())
+func TestRunnerIdempotentResumeOnRetryProducesZeroDuplicatesAndExactRollups(t *testing.T) {
+	var scrapeCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scrapeCalls.Add(1)
+		var req adapter.ScrapeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mem := 50.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          req.URL,
+			Title:             "Valid Page Title",
+			ContentType:       "text/html",
+			BodyBytes:         18000,
+			VisibleTextSample: "Rich article content across multiple paragraphs verifying a genuine page load.",
+			TimingMS:          100,
+			PeakMemoryMB:      &mem,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	// Fail after 2 attempts commit on the first pass; retry must resume ONLY the remaining 2 targets!
+	store.failInsertAfter = 2
+	runID := "44444444-4444-4444-4444-444444444444"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "one.example.com", URL: "https://one.example.com", Enabled: true},
+		{ID: 2, Domain: "two.example.com", URL: "https://two.example.com", Enabled: true},
+		{ID: 3, Domain: "three.example.com", URL: "https://three.example.com", Enabled: true},
+		{ID: 4, Domain: "four.example.com", URL: "https://four.example.com", Enabled: true},
+	}
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL:    func(db.Contender) string { return srv.URL },
+		VerdictEngine: verdict.NewEngine(nil),
+		RunnerMode:    "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Phase 1: fails on attempt #3 after 2 attempts committed.
+	if err := r.ExecuteRun(context.Background(), runID); err == nil {
+		t.Fatal("expected phase 1 ExecuteRun to fail on simulated DB error")
+	}
+	if len(store.attempts) != 2 {
+		t.Fatalf("after phase 1 attempts = %d, want 2", len(store.attempts))
+	}
+
+	// Phase 2 (retry): skips the 2 already-persisted attempts, runs only targets #3 and #4,
+	// persists zero duplicates, and builds exact rollups across ALL 4 persisted attempts!
+	callsBeforeRetry := scrapeCalls.Load()
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("phase 2 ExecuteRun retry failed: %v", err)
+	}
+	retryScrapes := scrapeCalls.Load() - callsBeforeRetry
+	if retryScrapes != 2 {
+		t.Fatalf("retry executed %d scrapes, want strictly 2 (skipping already-committed work)", retryScrapes)
+	}
+	if len(store.attempts) != 4 {
+		t.Fatalf("total persisted attempts = %d, want strictly 4 (zero duplicates)", len(store.attempts))
+	}
+	rollups := store.rollups[runID]
+	if len(rollups) != 1 || rollups[0].TotalAttempts != 4 || rollups[0].PassCount != 4 || rollups[0].SuccessRate != 100 {
+		t.Fatalf("rollups after resume = %+v, want TotalAttempts=4 PassCount=4 SuccessRate=100", rollups)
+	}
+}
+
+func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
+	webpB64 := base64.StdEncoding.EncodeToString(makeValidWebPBytes())
+	var gotProxyURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req adapter.ScrapeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotProxyURL = req.ProxyURL
 		mem := 180.0
 		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
 			HTTPStatus:        200,
-			FinalURL:          "https://example.org",
+			FinalURL:          "https://www.example.org/private/final?secret=token123",
 			Title:             "Example Domain",
 			ContentType:       "text/html",
 			BodyBytes:         12000,
@@ -343,7 +558,7 @@ func TestRunnerLiveTestSSEOmitsVisibleTextAndUses24hTTL(t *testing.T) {
 
 	store := newMemRunStore()
 	runID := "22222222-2222-2222-2222-222222222222"
-	targetURL := "https://example.org"
+	targetURL := "https://example.org/private/path?token=supersecret"
 	host := "example.org"
 	store.runs[runID] = &db.Run{
 		ID:             runID,
@@ -368,16 +583,18 @@ func TestRunnerLiveTestSSEOmitsVisibleTextAndUses24hTTL(t *testing.T) {
 	evCh, unsub := hub.Subscribe(runID)
 	defer unsub()
 
+	egressStub := &stubLiveEgressProxy{}
 	fixedNow := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	r, err := New(Options{
-		Store:         store,
-		AdapterClient: adapter.NewClient(nil),
-		AdapterURL:    func(db.Contender) string { return srv.URL },
-		VerdictEngine: verdict.NewEngine(nil),
-		Blobs:         blobs,
-		Events:        hub,
-		RunnerMode:    "mock",
-		Now:           func() time.Time { return fixedNow },
+		Store:           store,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: egressStub,
+		VerdictEngine:   verdict.NewEngine(nil),
+		Blobs:           blobs,
+		Events:          hub,
+		RunnerMode:      "mock",
+		Now:             func() time.Time { return fixedNow },
 	})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
@@ -385,6 +602,14 @@ func TestRunnerLiveTestSSEOmitsVisibleTextAndUses24hTTL(t *testing.T) {
 
 	if err := r.ExecuteRun(context.Background(), runID); err != nil {
 		t.Fatalf("ExecuteRun live: %v", err)
+	}
+
+	// Verify live scrape routed through egress proxy and session was cleaned up.
+	if !strings.HasPrefix(gotProxyURL, "http://live:ephemeraltoken") {
+		t.Fatalf("adapter proxy_url = %q, want egress proxy session URL", gotProxyURL)
+	}
+	if egressStub.cleanedUp != 1 {
+		t.Fatalf("egress session cleanups = %d, want 1", egressStub.cleanedUp)
 	}
 
 	// Expect 1 attempt event + 1 done event.
@@ -400,18 +625,32 @@ func TestRunnerLiveTestSSEOmitsVisibleTextAndUses24hTTL(t *testing.T) {
 	if events[0].Type != EventTypeAttempt || events[0].Attempt == nil {
 		t.Fatalf("event[0] = %+v, want attempt event", events[0])
 	}
+	// Verify origin-only privacy on SSE attempt payload!
+	if events[0].Attempt.TargetURL != "https://example.org" {
+		t.Fatalf("SSE attempt target_url = %q, want https://example.org", events[0].Attempt.TargetURL)
+	}
+	if events[0].Attempt.FinalURL == nil || *events[0].Attempt.FinalURL != "https://www.example.org" {
+		t.Fatalf("SSE attempt final_url = %v, want https://www.example.org", events[0].Attempt.FinalURL)
+	}
 	if events[1].Type != EventTypeDone || events[1].Done == nil || events[1].Done.Status != "completed" {
 		t.Fatalf("event[1] = %+v, want completed done event", events[1])
 	}
 
 	raw, _ := json.Marshal(events)
-	if strings.Contains(string(raw), "PRIVATE_LIVE_VISIBLE_TEXT") || strings.Contains(string(raw), "visible_text_sample") {
-		t.Fatalf("SSE event leaked visible_text_sample: %s", string(raw))
+	for _, forbidden := range []string{"PRIVATE_LIVE_VISIBLE_TEXT", "visible_text_sample", "supersecret", "token123", "/private/path"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("SSE event leaked forbidden content (%q): %s", forbidden, string(raw))
+		}
+	}
+
+	// Verify full URLs are still preserved internally in DB for admin flagged verdict review.
+	if len(store.attempts) != 1 || store.attempts[0].TargetURL != targetURL {
+		t.Fatalf("internal DB attempt target_url = %q, want full %q", store.attempts[0].TargetURL, targetURL)
 	}
 
 	// Verify 24h TTL on live screenshot.
 	wantExp := blobstore.ScreenshotExpiresAt(fixedNow, "live")
-	if len(store.attempts) != 1 || store.attempts[0].ScreenshotExpiresAt == nil || !store.attempts[0].ScreenshotExpiresAt.Equal(wantExp) {
+	if store.attempts[0].ScreenshotExpiresAt == nil || !store.attempts[0].ScreenshotExpiresAt.Equal(wantExp) {
 		t.Fatalf("live screenshot expiry = %v, want %v", store.attempts[0].ScreenshotExpiresAt, wantExp)
 	}
 }
@@ -420,11 +659,11 @@ type stubJobStore struct {
 	mu          sync.Mutex
 	jobs        []*db.Job
 	completed   []int64
-	failedRuns  []string
+	renewals    int
 	failUpdates []*db.Job
 }
 
-func (s *stubJobStore) ClaimNextJob(_ context.Context, _ string) (*db.Job, error) {
+func (s *stubJobStore) ClaimNextJob(_ context.Context, _ string, _ time.Duration) (*db.Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.jobs) == 0 {
@@ -434,17 +673,26 @@ func (s *stubJobStore) ClaimNextJob(_ context.Context, _ string) (*db.Job, error
 	s.jobs = s.jobs[1:]
 	j.Attempts++
 	j.Status = "running"
+	tok, _ := db.NewUUID()
+	j.ClaimToken = &tok
 	return j, nil
 }
 
-func (s *stubJobStore) CompleteJob(_ context.Context, jobID int64) error {
+func (s *stubJobStore) RenewJobLease(_ context.Context, _ int64, _ string, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.renewals++
+	return true, nil
+}
+
+func (s *stubJobStore) CompleteJob(_ context.Context, jobID int64, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.completed = append(s.completed, jobID)
 	return nil
 }
 
-func (s *stubJobStore) FailJob(_ context.Context, jobID int64, errMsg string) (*db.Job, error) {
+func (s *stubJobStore) FailJob(_ context.Context, jobID int64, _ string, errMsg string) (*db.Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j := &db.Job{ID: jobID, Status: "failed", LastError: &errMsg}
@@ -452,40 +700,50 @@ func (s *stubJobStore) FailJob(_ context.Context, jobID int64, errMsg string) (*
 	return j, nil
 }
 
-func (s *stubJobStore) MarkRunFailed(_ context.Context, runID string, _ time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.failedRuns = append(s.failedRuns, runID)
-	return nil
-}
-
 type stubExecutor struct {
-	errByRun map[string]error
+	errByRun      map[string]error
+	snapshotCalls []string
+	snapshotErr   error
+	delay         time.Duration
 }
 
-func (e stubExecutor) ExecuteRun(_ context.Context, runID string) error {
+func (e *stubExecutor) ExecuteRun(_ context.Context, runID string) error {
+	if e.delay > 0 {
+		time.Sleep(e.delay)
+	}
 	return e.errByRun[runID]
 }
 
-func TestWorkerProcessNextSuccessAndPermanentFailure(t *testing.T) {
+func (e *stubExecutor) ExecuteSnapshot(_ context.Context, runID string) error {
+	e.snapshotCalls = append(e.snapshotCalls, runID)
+	return e.snapshotErr
+}
+
+func TestWorkerProcessNextSuccessFailureLeaseHeartbeatAndSnapshot(t *testing.T) {
 	q := &stubJobStore{
 		jobs: []*db.Job{
 			{ID: 1, JobType: "daily", RunID: "11111111-1111-1111-1111-111111111111", MaxAttempts: 3},
 			{ID: 2, JobType: "live", RunID: "22222222-2222-2222-2222-222222222222", MaxAttempts: 1},
+			{ID: 3, JobType: "snapshot", RunID: "11111111-1111-1111-1111-111111111111", MaxAttempts: 3},
 		},
 	}
 	hub := NewEventHub()
 	evCh, unsub := hub.Subscribe("22222222-2222-2222-2222-222222222222")
 	defer unsub()
 
-	w, err := NewWorker(WorkerOptions{
-		Store: q,
-		Executor: stubExecutor{
-			errByRun: map[string]error{
-				"22222222-2222-2222-2222-222222222222": errors.New("boom"),
-			},
+	execStub := &stubExecutor{
+		errByRun: map[string]error{
+			"22222222-2222-2222-2222-222222222222": errors.New("boom"),
 		},
-		Events: hub,
+		delay: 35 * time.Millisecond,
+	}
+
+	w, err := NewWorker(WorkerOptions{
+		Store:             q,
+		Executor:          execStub,
+		Events:            hub,
+		LeaseDuration:     60 * time.Millisecond,
+		HeartbeatInterval: 10 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
@@ -497,15 +755,21 @@ func TestWorkerProcessNextSuccessAndPermanentFailure(t *testing.T) {
 	if ok, err := w.ProcessNext(context.Background()); err != nil || !ok {
 		t.Fatalf("ProcessNext #2 = (%v, %v), want (true, nil)", ok, err)
 	}
+	if ok, err := w.ProcessNext(context.Background()); err != nil || !ok {
+		t.Fatalf("ProcessNext #3 (snapshot) = (%v, %v), want (true, nil)", ok, err)
+	}
 	if ok, err := w.ProcessNext(context.Background()); err != nil || ok {
-		t.Fatalf("ProcessNext #3 = (%v, %v), want (false, nil)", ok, err)
+		t.Fatalf("ProcessNext #4 = (%v, %v), want (false, nil)", ok, err)
 	}
 
-	if len(q.completed) != 1 || q.completed[0] != 1 {
-		t.Errorf("completed = %v, want [1]", q.completed)
+	if len(q.completed) != 2 || q.completed[0] != 1 || q.completed[1] != 3 {
+		t.Errorf("completed = %v, want [1 3]", q.completed)
 	}
-	if len(q.failedRuns) != 1 || q.failedRuns[0] != "22222222-2222-2222-2222-222222222222" {
-		t.Errorf("failedRuns = %v, want [22222222-2222-2222-2222-222222222222]", q.failedRuns)
+	if q.renewals == 0 {
+		t.Errorf("expected lease renewal heartbeat to fire at least once")
+	}
+	if len(execStub.snapshotCalls) != 1 || execStub.snapshotCalls[0] != "11111111-1111-1111-1111-111111111111" {
+		t.Errorf("snapshotCalls = %v, want [11111111-1111-1111-1111-111111111111]", execStub.snapshotCalls)
 	}
 
 	select {

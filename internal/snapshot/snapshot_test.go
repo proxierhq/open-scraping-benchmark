@@ -2,7 +2,10 @@ package snapshot
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -231,10 +234,35 @@ func TestGitPublisherRejectsEmbeddedCredentialsAndScrubsErrors(t *testing.T) {
 		t.Fatal("expected error when RepoURL embeds credentials")
 	}
 
+	// Simulate verbose git trace env vars set in the parent process and verify
+	// failing git commands return only a concise sanitized error (no raw output
+	// and no base64-encoded Basic auth headers or tokens).
+	t.Setenv("GIT_TRACE", "1")
+	t.Setenv("GIT_CURL_VERBOSE", "1")
+	t.Setenv("GIT_TRACE_CURL", "1")
+	t.Setenv("GIT_TRACE_PACKET", "1")
+	t.Setenv("GIT_TRACE_SETUP", "1")
+	t.Setenv("GIT_TRACE_PERFORMANCE", "1")
+
+	const token = "ghp_super_secret_token_value"
+	encodedBasic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+
+	// Local 127.0.0.1 HTTP server that demands Basic auth then fails with 403
+	// so git invokes GIT_ASKPASS and sends Authorization: Basic <encodedBasic>.
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "auth required", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, "RAW_UPSTREAM_BODY_MUST_NOT_LEAK "+encodedBasic, http.StatusForbidden)
+	}))
+	defer authSrv.Close()
+
 	pub, err := NewGitPublisher(GitPublisherConfig{
-		RepoURL:  filepath.Join(t.TempDir(), "nonexistent-repo.git"),
+		RepoURL:  authSrv.URL + "/repo.git",
 		Branch:   "main",
-		Token:    "ghp_super_secret_token_value",
+		Token:    token,
 		TempRoot: t.TempDir(),
 	})
 	if err != nil {
@@ -242,10 +270,50 @@ func TestGitPublisherRejectsEmbeddedCredentialsAndScrubsErrors(t *testing.T) {
 	}
 	err = pub.PublishDailySnapshot(context.Background(), DailySnapshot{Date: "2026-05-31"})
 	if err == nil {
-		t.Fatal("expected clone error for nonexistent repo")
+		t.Fatal("expected clone error for failing remote")
 	}
-	if strings.Contains(err.Error(), "ghp_super_secret_token_value") {
-		t.Fatalf("error leaked git token: %q", err.Error())
+	errStr := err.Error()
+	for _, forbidden := range []string{token, encodedBasic, "RAW_UPSTREAM_BODY_MUST_NOT_LEAK", "Authorization:", "fatal:"} {
+		if strings.Contains(errStr, forbidden) {
+			t.Fatalf("error leaked raw output or credentials (%q): %q", forbidden, errStr)
+		}
+	}
+	if !strings.Contains(errStr, "git clone failed: exit status") {
+		t.Fatalf("expected concise exit status error, got: %q", errStr)
+	}
+
+	// Verify sanitizedGitEnv strips and disables all trace env vars.
+	env := sanitizedGitEnv([]string{
+		"PATH=/usr/bin",
+		"GIT_TRACE=2",
+		"GIT_CURL_VERBOSE=1",
+		"GIT_TRACE_CURL=1",
+		"GIT_TRACE_PACKET=1",
+		"GIT_TRACE_SETUP=1",
+		"GIT_TRACE_PERFORMANCE=1",
+		"GIT_TRACE_CUSTOM=/tmp/leak",
+		"GIT_TERMINAL_PROMPT=1",
+	}, nil)
+	envMap := make(map[string]string, len(env))
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	for _, key := range []string{
+		"GIT_TRACE",
+		"GIT_CURL_VERBOSE",
+		"GIT_TRACE_CURL",
+		"GIT_TRACE_PACKET",
+		"GIT_TRACE_SETUP",
+		"GIT_TRACE_PERFORMANCE",
+		"GIT_TERMINAL_PROMPT",
+	} {
+		if envMap[key] != "0" {
+			t.Errorf("sanitized env %s = %q, want 0", key, envMap[key])
+		}
+	}
+	if _, exists := envMap["GIT_TRACE_CUSTOM"]; exists {
+		t.Errorf("expected GIT_TRACE_CUSTOM to be stripped from child env")
 	}
 }
 

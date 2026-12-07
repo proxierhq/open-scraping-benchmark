@@ -8,6 +8,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
 )
 
 const MaxFlagNoteRunes = 1000
@@ -245,7 +247,18 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 	}
 
 	// Lock attempt first to match CreateFlagAndPinScreenshot lock ordering and avoid deadlocks.
-	if _, err := tx.Exec(ctx, `SELECT id FROM bench.attempts WHERE id = $1 FOR UPDATE`, attemptID); err != nil {
+	var (
+		runID         string
+		contenderSlug string
+		runStatus     string
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT a.run_id::text, a.contender_slug, r.status
+		FROM bench.attempts a
+		JOIN bench.runs r ON r.id = a.run_id
+		WHERE a.id = $1
+		FOR UPDATE OF a
+	`, attemptID).Scan(&runID, &contenderSlug, &runStatus); err != nil {
 		return nil, fmt.Errorf("lock attempt %d: %w", attemptID, err)
 	}
 
@@ -284,6 +297,76 @@ func (s *Store) ResolveFlag(ctx context.Context, flagID int64, input ResolveFlag
 			WHERE id = $1
 		`, attemptID, *overridePtr); err != nil {
 			return nil, fmt.Errorf("apply verdict override on attempt %d: %w", attemptID, err)
+		}
+
+		// Atomically recompute and upsert bench.run_contender_rollups for completed runs
+		// so unfiltered leaderboard/history always agree with filtered attempt queries.
+		if runStatus == "completed" {
+			rows, err := tx.Query(ctx, `
+				SELECT verdict, timing_ms, peak_memory_mb
+				FROM bench.attempts
+				WHERE run_id = $1::uuid
+				  AND contender_slug = $2
+			`, runID, contenderSlug)
+			if err != nil {
+				return nil, fmt.Errorf("query attempts for rollup recompute: %w", err)
+			}
+			samples := make([]metrics.AttemptSample, 0)
+			for rows.Next() {
+				var sample metrics.AttemptSample
+				sample.ContenderSlug = contenderSlug
+				if err := rows.Scan(&sample.Verdict, &sample.TimingMS, &sample.PeakMemoryMB); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("scan attempt for rollup recompute: %w", err)
+				}
+				samples = append(samples, sample)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("iterate attempts for rollup recompute: %w", err)
+			}
+			rows.Close()
+
+			if rollups := metrics.ComputeRollups(samples); len(rollups) == 1 {
+				r := rollups[0]
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO bench.run_contender_rollups (
+						run_id, contender_slug,
+						total_attempts, pass_count, blocked_count, error_count,
+						success_rate, latency_p50_ms, latency_p95_ms,
+						memory_p50_mb, memory_p95_mb
+					) VALUES (
+						$1::uuid, $2,
+						$3, $4, $5, $6,
+						$7, $8, $9,
+						$10, $11
+					)
+					ON CONFLICT (run_id, contender_slug) DO UPDATE SET
+						total_attempts = EXCLUDED.total_attempts,
+						pass_count     = EXCLUDED.pass_count,
+						blocked_count  = EXCLUDED.blocked_count,
+						error_count    = EXCLUDED.error_count,
+						success_rate   = EXCLUDED.success_rate,
+						latency_p50_ms = EXCLUDED.latency_p50_ms,
+						latency_p95_ms = EXCLUDED.latency_p95_ms,
+						memory_p50_mb  = EXCLUDED.memory_p50_mb,
+						memory_p95_mb  = EXCLUDED.memory_p95_mb
+				`,
+					runID,
+					r.ContenderSlug,
+					r.TotalAttempts,
+					r.PassCount,
+					r.BlockedCount,
+					r.ErrorCount,
+					r.SuccessRate,
+					r.LatencyP50MS,
+					r.LatencyP95MS,
+					r.MemoryP50MB,
+					r.MemoryP95MB,
+				); err != nil {
+					return nil, fmt.Errorf("upsert recomputed rollup for %s: %w", contenderSlug, err)
+				}
+			}
 		}
 	}
 

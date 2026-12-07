@@ -183,6 +183,11 @@ func (s *server) handleCreateLiveTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "benchmark store unavailable")
 		return
 	}
+	// Fail closed unless Live Test egress SSRF enforcement is explicitly enabled.
+	if !s.opts.LiveTestEgressProtected {
+		writeError(w, http.StatusServiceUnavailable, "live test egress SSRF protection is not enabled")
+		return
+	}
 
 	var req createLiveTestRequest
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -194,7 +199,7 @@ func (s *server) handleCreateLiveTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r, s.opts.TrustProxyHeaders)
+	clientIP := ExtractClientIP(r, s.opts.TrustedProxyCIDRs)
 
 	// 1. Cloudflare Turnstile verification (fail closed).
 	if s.opts.Turnstile == nil {
@@ -238,66 +243,49 @@ func (s *server) handleCreateLiveTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. 24h normalized-host cache check.
+	// 4-6. Atomically check 24h normalized-host cache, enforce global active live
+	// concurrency cap, and create run + enqueue job inside one Postgres transaction.
 	cacheSince := s.now().UTC().Add(-time.Duration(s.opts.LiveTestHostCacheHours) * time.Hour)
-	cachedRun, err := s.opts.BenchStore.FindRecentLiveRun(r.Context(), target.Host, cacheSince)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to check live test cache")
-		return
-	}
-	if cachedRun != nil {
-		targetURL := target.URL
-		if cachedRun.TargetURL != nil && *cachedRun.TargetURL != "" {
-			targetURL = *cachedRun.TargetURL
-		}
-		writeJSON(w, http.StatusOK, liveTestCreatedResponse{
-			RunID:          cachedRun.ID,
-			Status:         cachedRun.Status,
-			NormalizedHost: target.Host,
-			TargetURL:      targetURL,
-			Cached:         true,
-			EventsURL:      fmt.Sprintf("/api/v1/live-tests/%s/events", cachedRun.ID),
-		})
-		return
-	}
-
-	// 5. Global active live concurrency cap.
-	activeCount, err := s.opts.BenchStore.CountActiveLiveRuns(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to check active live test capacity")
-		return
-	}
-	if activeCount >= s.opts.LiveTestMaxConcurrent {
-		writeError(w, http.StatusTooManyRequests, "live test capacity reached; please retry shortly")
-		return
-	}
-
-	// 6. Atomically create live run + enqueue live job.
-	targetURL := target.URL
+	fullTargetURL := target.URL
 	normHost := target.Host
-	run, _, err := s.opts.BenchStore.CreateRunAndEnqueueJob(r.Context(), db.Run{
-		RunType:        "live",
-		Status:         "queued",
-		RunnerLocation: s.opts.RunnerLocation,
-		JudgeMode:      s.opts.JudgeMode,
-		TargetURL:      &targetURL,
-		NormalizedHost: &normHost,
-	}, map[string]any{
-		"target_url":      targetURL,
-		"normalized_host": normHost,
+	admitted, err := s.opts.BenchStore.AdmitLiveTest(r.Context(), db.AdmitLiveTestParams{
+		Run: db.Run{
+			RunType:        "live",
+			Status:         "queued",
+			RunnerLocation: s.opts.RunnerLocation,
+			JudgeMode:      s.opts.JudgeMode,
+			TargetURL:      &fullTargetURL,
+			NormalizedHost: &normHost,
+		},
+		NormalizedHost: normHost,
+		CacheSince:     cacheSince,
+		MaxConcurrent:  s.opts.LiveTestMaxConcurrent,
+		Payload: map[string]any{
+			"target_url":      fullTargetURL,
+			"normalized_host": normHost,
+		},
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to enqueue live test")
+		if errors.Is(err, db.ErrLiveTestCapacityExceeded) {
+			writeError(w, http.StatusTooManyRequests, "live test capacity reached; please retry shortly")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to admit live test")
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, liveTestCreatedResponse{
-		RunID:          run.ID,
-		Status:         run.Status,
+	publicOrigin := db.PublicOriginURL(fullTargetURL, normHost)
+	statusCode := http.StatusAccepted
+	if admitted.Cached {
+		statusCode = http.StatusOK
+	}
+	writeJSON(w, statusCode, liveTestCreatedResponse{
+		RunID:          admitted.Run.ID,
+		Status:         admitted.Run.Status,
 		NormalizedHost: normHost,
-		TargetURL:      targetURL,
-		Cached:         false,
-		EventsURL:      fmt.Sprintf("/api/v1/live-tests/%s/events", run.ID),
+		TargetURL:      publicOrigin,
+		Cached:         admitted.Cached,
+		EventsURL:      fmt.Sprintf("/api/v1/live-tests/%s/events", admitted.Run.ID),
 	})
 }
 
@@ -326,21 +314,36 @@ func (s *server) handleGetLiveTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load live test attempts")
 		return
 	}
-	if attempts == nil {
-		attempts = []db.PublicAttempt{}
+
+	normHost := ""
+	if run.NormalizedHost != nil {
+		normHost = *run.NormalizedHost
+	}
+	rawTarget := ""
+	if run.TargetURL != nil {
+		rawTarget = *run.TargetURL
+	}
+	var publicTargetURL *string
+	if origin := db.PublicOriginURL(rawTarget, normHost); origin != "" {
+		publicTargetURL = &origin
+	}
+
+	sanitized := make([]db.PublicAttempt, 0, len(attempts))
+	for _, att := range attempts {
+		sanitized = append(sanitized, db.SanitizePublicLiveAttempt(att, normHost))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run_id":          run.ID,
 		"status":          run.Status,
-		"target_url":      run.TargetURL,
+		"target_url":      publicTargetURL,
 		"normalized_host": run.NormalizedHost,
 		"runner_location": run.RunnerLocation,
 		"judge_mode":      run.JudgeMode,
 		"started_at":      run.StartedAt,
 		"completed_at":    run.CompletedAt,
 		"created_at":      run.CreatedAt,
-		"attempts":        attempts,
+		"attempts":        sanitized,
 	})
 }
 
@@ -370,9 +373,32 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Disable per-request write deadline on long-lived SSE streams while keeping
-	// strict WriteTimeout on normal JSON endpoints.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	rc := http.NewResponseController(w)
+	writeTimeout := s.opts.SSEWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultSSEWriteWait
+	}
+	writeAndFlush := func(fn func() error) error {
+		if err := rc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		if err := fn(); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			if errors.Is(err, http.ErrNotSupported) {
+				flusher.Flush()
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+
+	normHost := ""
+	if run.NormalizedHost != nil {
+		normHost = *run.NormalizedHost
+	}
 
 	// Subscribe BEFORE replaying DB attempts so no events emitted between the
 	// snapshot read and live tailing can be lost.
@@ -385,7 +411,7 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		defer unsubscribe()
 	}
 
-	attempts, err := s.opts.BenchStore.ListPublicAttemptsByRun(r.Context(), run.ID)
+	initialAttempts, err := s.opts.BenchStore.ListPublicAttemptsByRun(r.Context(), run.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load live test attempts")
 		return
@@ -401,23 +427,64 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	seenAttemptIDs := make(map[int64]struct{}, len(attempts))
-	for _, att := range attempts {
-		seenAttemptIDs[att.ID] = struct{}{}
-		if err := writeSSEEvent(w, runner.EventTypeAttempt, att); err != nil {
+	sentAttemptIDs := make(map[int64]struct{}, len(initialAttempts))
+
+	emitAttempt := func(att db.PublicAttempt) error {
+		if _, dup := sentAttemptIDs[att.ID]; dup {
+			return nil
+		}
+		sanitized := db.SanitizePublicLiveAttempt(att, normHost)
+		sentAttemptIDs[sanitized.ID] = struct{}{}
+		return writeAndFlush(func() error {
+			return writeSSEEvent(w, runner.EventTypeAttempt, sanitized)
+		})
+	}
+
+	reconcileFromDB := func() error {
+		latest, listErr := s.opts.BenchStore.ListPublicAttemptsByRun(r.Context(), run.ID)
+		if listErr != nil {
+			return listErr
+		}
+		for _, att := range latest {
+			if err := emitAttempt(att); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	emitTerminalDone := func(done runner.DonePayload) error {
+		if err := reconcileFromDB(); err != nil {
+			return err
+		}
+		return writeAndFlush(func() error {
+			return writeSSEEvent(w, runner.EventTypeDone, done)
+		})
+	}
+
+	for _, att := range initialAttempts {
+		if err := emitAttempt(att); err != nil {
 			return
 		}
 	}
-	flusher.Flush()
+	if len(initialAttempts) == 0 {
+		if err := writeAndFlush(func() error { return nil }); err != nil {
+			return
+		}
+	}
 
 	if run.Status == "completed" || run.Status == "failed" || eventCh == nil {
-		_ = writeSSEEvent(w, runner.EventTypeDone, runner.DonePayload{
+		_ = emitTerminalDone(runner.DonePayload{
 			RunID:       run.ID,
 			Status:      run.Status,
 			CompletedAt: run.CompletedAt,
 		})
-		flusher.Flush()
 		return
+	}
+
+	var shutdownDone <-chan struct{}
+	if s.opts.ShutdownCtx != nil {
+		shutdownDone = s.opts.ShutdownCtx.Done()
 	}
 
 	heartbeat := time.NewTicker(s.opts.SSEHeartbeatInterval)
@@ -427,32 +494,42 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-shutdownDone:
+			return
 		case <-heartbeat.C:
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+			if err := writeAndFlush(func() error {
+				_, err := fmt.Fprint(w, ": keepalive\n\n")
+				return err
+			}); err != nil {
 				return
 			}
-			flusher.Flush()
+			// Periodic reconciliation against DB so a missed done event or dropped
+			// buffered attempt still completes cleanly.
+			if latestRun, latestErr := s.opts.BenchStore.GetRun(r.Context(), run.ID); latestErr == nil && latestRun != nil {
+				if latestRun.Status == "completed" || latestRun.Status == "failed" {
+					_ = emitTerminalDone(runner.DonePayload{
+						RunID:       latestRun.ID,
+						Status:      latestRun.Status,
+						CompletedAt: latestRun.CompletedAt,
+					})
+					return
+				}
+			}
 		case ev := <-eventCh:
 			switch ev.Type {
 			case runner.EventTypeAttempt:
 				if ev.Attempt == nil {
 					continue
 				}
-				if _, dup := seenAttemptIDs[ev.Attempt.ID]; dup {
-					continue
-				}
-				seenAttemptIDs[ev.Attempt.ID] = struct{}{}
-				if err := writeSSEEvent(w, runner.EventTypeAttempt, ev.Attempt); err != nil {
+				if err := emitAttempt(*ev.Attempt); err != nil {
 					return
 				}
-				flusher.Flush()
 			case runner.EventTypeDone:
 				done := runner.DonePayload{RunID: run.ID, Status: "completed"}
 				if ev.Done != nil {
 					done = *ev.Done
 				}
-				_ = writeSSEEvent(w, runner.EventTypeDone, done)
-				flusher.Flush()
+				_ = emitTerminalDone(done)
 				return
 			}
 		}
@@ -487,7 +564,7 @@ func (s *server) handleCreateFlag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r, s.opts.TrustProxyHeaders)
+	clientIP := ExtractClientIP(r, s.opts.TrustedProxyCIDRs)
 	if s.opts.Turnstile == nil {
 		writeError(w, http.StatusServiceUnavailable, "turnstile verification is not configured")
 		return

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -29,6 +30,7 @@ const (
 	DefaultAdapterURLTemplate     = "http://adapter-{slug}:8090"
 	DefaultDailyScheduleUTCHour   = 2
 	DefaultDailyScheduleUTCMinute = 0
+	DefaultEgressProxyBindAddr    = "127.0.0.1:0"
 
 	SessionTemplateMarker = "-session-{session}"
 )
@@ -46,9 +48,11 @@ type Config struct {
 	RunnerMode             string
 	AdapterMockURL         string
 	AdapterURLTemplate     string
-	DailyScheduleUTCHour   int
-	DailyScheduleUTCMinute int
-	TrustProxyHeaders      bool
+	DailyScheduleUTCHour     int
+	DailyScheduleUTCMinute   int
+	TrustedProxyCIDRs        []netip.Prefix
+	EgressProxyBindAddr      string
+	EgressProxyAdvertiseAddr string
 
 	VerdictJudge    string
 	TypesafeAPIKey  string
@@ -153,7 +157,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	trustProxyHeaders, err := getBool("TRUST_PROXY_HEADERS", false)
+	trustedProxyCIDRs, err := ParseTrustedProxyCIDRs(getStr("TRUSTED_PROXY_CIDRS", ""))
 	if err != nil {
 		return Config{}, err
 	}
@@ -173,9 +177,11 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		RunnerMode:             strings.ToLower(getStr("RUNNER_MODE", DefaultRunnerMode)),
 		AdapterMockURL:         getStr("ADAPTER_MOCK_URL", DefaultAdapterMockURL),
 		AdapterURLTemplate:     getStr("ADAPTER_URL_TEMPLATE", DefaultAdapterURLTemplate),
-		DailyScheduleUTCHour:   dailyUTCHour,
-		DailyScheduleUTCMinute: dailyUTCMinute,
-		TrustProxyHeaders:      trustProxyHeaders,
+		DailyScheduleUTCHour:     dailyUTCHour,
+		DailyScheduleUTCMinute:   dailyUTCMinute,
+		TrustedProxyCIDRs:        trustedProxyCIDRs,
+		EgressProxyBindAddr:      getStr("EGRESS_PROXY_BIND_ADDR", DefaultEgressProxyBindAddr),
+		EgressProxyAdvertiseAddr: getStr("EGRESS_PROXY_ADVERTISE_ADDR", ""),
 		VerdictJudge:           strings.ToLower(getStr("VERDICT_JUDGE", DefaultVerdictJudge)),
 		TypesafeAPIKey:         getStr("TYPESAFE_API_KEY", ""),
 		JevModel:               jevModel,
@@ -257,6 +263,32 @@ func (c Config) Validate() error {
 	}
 
 	return nil
+}
+
+// ParseTrustedProxyCIDRs parses a comma-separated list of CIDR prefixes (e.g.,
+// "127.0.0.1/32,::1/128,173.245.48.0/20") for trusted reverse proxy hops.
+func ParseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return nil, errors.New("TRUSTED_PROXY_CIDRS contains an empty entry")
+		}
+		prefix, err := netip.ParsePrefix(token)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXY_CIDRS invalid CIDR %q: %w", token, err)
+		}
+		if prefix.Addr().Is4In6() {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		out = append(out, prefix.Masked())
+	}
+	return out, nil
 }
 
 // ScrubProxyURL masks credentials (username and password) in a proxy URL or

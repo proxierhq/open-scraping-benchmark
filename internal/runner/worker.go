@@ -7,47 +7,65 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
 )
 
-const DefaultWorkerPollInterval = 1 * time.Second
+const (
+	DefaultWorkerPollInterval  = 1 * time.Second
+	DefaultWorkerLeaseDuration = db.DefaultJobLeaseDuration
+)
 
 // JobQueueStore abstracts PostgreSQL job queue operations for Worker.
 type JobQueueStore interface {
-	ClaimNextJob(ctx context.Context, workerID string) (*db.Job, error)
-	CompleteJob(ctx context.Context, jobID int64) error
-	FailJob(ctx context.Context, jobID int64, errMsg string) (*db.Job, error)
-	MarkRunFailed(ctx context.Context, runID string, completedAt time.Time) error
+	ClaimNextJob(ctx context.Context, workerID string, leaseDuration time.Duration) (*db.Job, error)
+	RenewJobLease(ctx context.Context, jobID int64, claimToken string, leaseDuration time.Duration) (bool, error)
+	CompleteJob(ctx context.Context, jobID int64, claimToken string) error
+	FailJob(ctx context.Context, jobID int64, claimToken, errMsg string) (*db.Job, error)
 }
+
+var _ JobQueueStore = (*db.Store)(nil)
 
 // RunExecutor executes a claimed benchmark run by ID.
 type RunExecutor interface {
 	ExecuteRun(ctx context.Context, runID string) error
 }
 
-// WorkerOptions configures a background queue Worker.
-type WorkerOptions struct {
-	Store        JobQueueStore
-	Executor     RunExecutor
-	Events       *EventHub
-	WorkerID     string
-	PollInterval time.Duration
-	Now          func() time.Time
-	Logger       *log.Logger
+// SnapshotExecutor executes a claimed daily snapshot publication job by run ID.
+type SnapshotExecutor interface {
+	ExecuteSnapshot(ctx context.Context, runID string) error
 }
 
-// Worker polls `bench.jobs` via ClaimNextJob (`FOR UPDATE SKIP LOCKED`) and
-// executes claimed runs until its context is cancelled.
+// WorkerOptions configures a background queue Worker.
+type WorkerOptions struct {
+	Store             JobQueueStore
+	Executor          RunExecutor
+	SnapshotExecutor  SnapshotExecutor
+	Events            *EventHub
+	WorkerID          string
+	PollInterval      time.Duration
+	LeaseDuration     time.Duration
+	HeartbeatInterval time.Duration
+	Now               func() time.Time
+	Logger            *log.Logger
+}
+
+// Worker polls `bench.jobs` via ClaimNextJob (`FOR UPDATE SKIP LOCKED`), renews
+// job leases periodically on a heartbeat goroutine, and executes claimed daily,
+// live, and snapshot jobs until its context is cancelled.
 type Worker struct {
-	store        JobQueueStore
-	executor     RunExecutor
-	events       *EventHub
-	workerID     string
-	pollInterval time.Duration
-	now          func() time.Time
-	logger       *log.Logger
+	store             JobQueueStore
+	executor          RunExecutor
+	snapshotExecutor  SnapshotExecutor
+	events            *EventHub
+	workerID          string
+	pollInterval      time.Duration
+	leaseDuration     time.Duration
+	heartbeatInterval time.Duration
+	now               func() time.Time
+	logger            *log.Logger
 }
 
 // NewWorker validates opts and constructs a Worker.
@@ -70,27 +88,48 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 	if pollInterval <= 0 {
 		pollInterval = DefaultWorkerPollInterval
 	}
+	leaseDuration := opts.LeaseDuration
+	if leaseDuration <= 0 {
+		leaseDuration = DefaultWorkerLeaseDuration
+	}
+	heartbeatInterval := opts.HeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = leaseDuration / 3
+		if heartbeatInterval <= 0 {
+			heartbeatInterval = time.Second
+		}
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 
+	snapExec := opts.SnapshotExecutor
+	if snapExec == nil {
+		if se, ok := opts.Executor.(SnapshotExecutor); ok {
+			snapExec = se
+		}
+	}
+
 	return &Worker{
-		store:        opts.Store,
-		executor:     opts.Executor,
-		events:       opts.Events,
-		workerID:     workerID,
-		pollInterval: pollInterval,
-		now:          nowFn,
-		logger:       opts.Logger,
+		store:             opts.Store,
+		executor:          opts.Executor,
+		snapshotExecutor:  snapExec,
+		events:            opts.Events,
+		workerID:          workerID,
+		pollInterval:      pollInterval,
+		leaseDuration:     leaseDuration,
+		heartbeatInterval: heartbeatInterval,
+		now:               nowFn,
+		logger:            opts.Logger,
 	}, nil
 }
 
-// ProcessNext attempts to claim and execute a single queued job.
+// ProcessNext attempts to claim and execute a single queued or expired-lease job.
 // It returns (true, nil) when a job was processed (whether it succeeded or failed cleanly),
 // (false, nil) when no job was available, or an error if queue polling itself failed.
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	job, err := w.store.ClaimNextJob(ctx, w.workerID)
+	job, err := w.store.ClaimNextJob(ctx, w.workerID, w.leaseDuration)
 	if err != nil {
 		return false, err
 	}
@@ -98,11 +137,72 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	execErr := w.executor.ExecuteRun(ctx, job.RunID)
+	claimToken := ""
+	if job.ClaimToken != nil {
+		claimToken = *job.ClaimToken
+	}
+
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	hbDone := make(chan struct{})
+	var hbWG sync.WaitGroup
+	hbWG.Add(1)
+	go func() {
+		defer hbWG.Done()
+		ticker := time.NewTicker(w.heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbDone:
+				return
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+				renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				renewed, renewErr := w.store.RenewJobLease(renewCtx, job.ID, claimToken, w.leaseDuration)
+				renewCancel()
+				if renewErr != nil {
+					if w.logger != nil {
+						w.logger.Printf("worker %s: lease renewal error for job %d: %v", w.workerID, job.ID, renewErr)
+					}
+					continue
+				}
+				if !renewed {
+					if w.logger != nil {
+						w.logger.Printf("worker %s: lost lease for job %d; canceling execution", w.workerID, job.ID)
+					}
+					cancelJob()
+					return
+				}
+			}
+		}
+	}()
+
+	var execErr error
+	switch job.JobType {
+	case "snapshot":
+		if w.snapshotExecutor == nil {
+			execErr = errors.New("runner worker: snapshot executor is not configured")
+		} else {
+			execErr = w.snapshotExecutor.ExecuteSnapshot(jobCtx, job.RunID)
+		}
+	default:
+		execErr = w.executor.ExecuteRun(jobCtx, job.RunID)
+	}
+
+	close(hbDone)
+	hbWG.Wait()
+	cancelJob()
+
 	if execErr == nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := w.store.CompleteJob(cleanupCtx, job.ID); err != nil {
+		if err := w.store.CompleteJob(cleanupCtx, job.ID, claimToken); err != nil {
+			if errors.Is(err, db.ErrJobLeaseLost) {
+				if w.logger != nil {
+					w.logger.Printf("worker %s: stale lease on complete for job %d", w.workerID, job.ID)
+				}
+				return true, nil
+			}
 			return true, fmt.Errorf("complete job %d: %w", job.ID, err)
 		}
 		return true, nil
@@ -111,15 +211,20 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	updatedJob, failErr := w.store.FailJob(cleanupCtx, job.ID, execErr.Error())
+	updatedJob, failErr := w.store.FailJob(cleanupCtx, job.ID, claimToken, execErr.Error())
 	if failErr != nil {
+		if errors.Is(failErr, db.ErrJobLeaseLost) {
+			if w.logger != nil {
+				w.logger.Printf("worker %s: stale lease on fail for job %d", w.workerID, job.ID)
+			}
+			return true, nil
+		}
 		return true, fmt.Errorf("fail job %d after error (%v): %w", job.ID, execErr, failErr)
 	}
 
 	if updatedJob != nil && updatedJob.Status == "failed" {
-		failedAt := w.now().UTC()
-		_ = w.store.MarkRunFailed(cleanupCtx, job.RunID, failedAt)
 		if job.JobType == "live" && w.events != nil {
+			failedAt := w.now().UTC()
 			w.events.Publish(job.RunID, Event{
 				Type:  EventTypeDone,
 				RunID: job.RunID,
@@ -133,8 +238,8 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	}
 
 	if w.logger != nil {
-		w.logger.Printf("worker %s: job %d (run=%s, attempt=%d/%d) failed: %v",
-			w.workerID, job.ID, job.RunID, job.Attempts, job.MaxAttempts, execErr)
+		w.logger.Printf("worker %s: job %d (type=%s, run=%s, attempt=%d/%d) failed: %v",
+			w.workerID, job.ID, job.JobType, job.RunID, job.Attempts, job.MaxAttempts, execErr)
 	}
 	return true, nil
 }

@@ -275,3 +275,36 @@ func TestScrubProxyURL(t *testing.T) {
 		})
 	}
 }
+
+func TestTrustedProxyCIDRsParsing(t *testing.T) {
+	t.Run("empty defaults to nil", func(t *testing.T) {
+		cfg, err := LoadFromLookup(lookupMap(map[string]string{}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.TrustedProxyCIDRs) != 0 {
+			t.Fatalf("TrustedProxyCIDRs = %v, want empty", cfg.TrustedProxyCIDRs)
+		}
+	})
+
+	t.Run("parses multiple IPv4 and IPv6 CIDRs", func(t *testing.T) {
+		cfg, err := LoadFromLookup(lookupMap(map[string]string{
+			"TRUSTED_PROXY_CIDRS": "127.0.0.1/32, ::1/128, 10.0.0.0/8",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.TrustedProxyCIDRs) != 3 {
+			t.Fatalf("len(TrustedProxyCIDRs) = %d, want 3", len(cfg.TrustedProxyCIDRs))
+		}
+	})
+
+	t.Run("rejects malformed CIDR", func(t *testing.T) {
+		_, err := LoadFromLookup(lookupMap(map[string]string{
+			"TRUSTED_PROXY_CIDRS": "127.0.0.1/32,not-a-cidr",
+		}))
+		if err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXY_CIDRS") {
+			t.Fatalf("expected TRUSTED_PROXY_CIDRS parse error, got: %v", err)
+		}
+	})
+}

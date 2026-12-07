@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,6 +22,13 @@ var (
 
 	// ErrInvalidInput indicates invalid caller parameters before issuing a query.
 	ErrInvalidInput = errors.New("db: invalid input")
+
+	// ErrLiveTestCapacityExceeded indicates the global active live-test concurrency cap was reached.
+	ErrLiveTestCapacityExceeded = errors.New("db: live test capacity exceeded")
+
+	// ErrJobLeaseLost indicates a worker attempted to complete, fail, or renew a job
+	// whose claim_token no longer matches the active running lease.
+	ErrJobLeaseLost = errors.New("db: job lease lost")
 )
 
 // NewUUID generates a random RFC 4122 version 4 UUID string.
@@ -67,19 +75,38 @@ func IsValidUUID(s string) bool {
 
 // Job represents a queued or running benchmark job in `bench.jobs`.
 type Job struct {
-	ID          int64           `json:"id"`
-	JobType     string          `json:"job_type"`
-	RunID       string          `json:"run_id"`
-	Status      string          `json:"status"`
-	Payload     json.RawMessage `json:"payload"`
-	Attempts    int             `json:"attempts"`
-	MaxAttempts int             `json:"max_attempts"`
-	RunAfter    time.Time       `json:"run_after"`
-	LockedAt    *time.Time      `json:"locked_at,omitempty"`
-	LockedBy    *string         `json:"locked_by,omitempty"`
-	LastError   *string         `json:"last_error,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
+	ID             int64           `json:"id"`
+	JobType        string          `json:"job_type"`
+	RunID          string          `json:"run_id"`
+	Status         string          `json:"status"`
+	Payload        json.RawMessage `json:"payload"`
+	Attempts       int             `json:"attempts"`
+	MaxAttempts    int             `json:"max_attempts"`
+	RunAfter       time.Time       `json:"run_after"`
+	LockedAt       *time.Time      `json:"locked_at,omitempty"`
+	LockedBy       *string         `json:"locked_by,omitempty"`
+	ClaimToken     *string         `json:"claim_token,omitempty"`
+	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty"`
+	LastError      *string         `json:"last_error,omitempty"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// AdmitLiveTestParams holds parameters for atomic Live Test cache lookup,
+// global concurrency enforcement, and run+job creation.
+type AdmitLiveTestParams struct {
+	Run            Run
+	NormalizedHost string
+	CacheSince     time.Time
+	MaxConcurrent  int
+	Payload        any
+}
+
+// AdmitLiveTestResult describes the outcome of AdmitLiveTest.
+type AdmitLiveTestResult struct {
+	Run    *Run
+	Job    *Job
+	Cached bool
 }
 
 // Run represents a daily benchmark sweep or live test run in `bench.runs`.
@@ -295,4 +322,44 @@ func ScreenshotPath(id *string) *string {
 	}
 	u := "/api/v1/screenshots/" + strings.TrimSpace(*id) + ".webp"
 	return &u
+}
+
+// PublicOriginURL strips path, query, fragment, and userinfo from rawURL,
+// returning strictly an origin (e.g. "https://example.com"). When normalizedHost
+// is provided, it prefers "https://<normalizedHost>" so shared Live Test
+// responses never disclose another visitor's path, query tokens, or scheme.
+func PublicOriginURL(rawURL, normalizedHost string) string {
+	host := strings.ToLower(strings.TrimSpace(normalizedHost))
+	if host != "" {
+		return "https://" + host
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		scheme = "https"
+	}
+	originHost := strings.ToLower(u.Hostname())
+	return scheme + "://" + originHost
+}
+
+// SanitizePublicLiveAttempt returns a copy of att with target_url and final_url
+// reduced to origin-only form so public Live Test GET and SSE responses never
+// disclose private paths or query tokens.
+func SanitizePublicLiveAttempt(att PublicAttempt, normalizedHost string) PublicAttempt {
+	att.TargetURL = PublicOriginURL(att.TargetURL, normalizedHost)
+	if att.FinalURL != nil && strings.TrimSpace(*att.FinalURL) != "" {
+		if origin := PublicOriginURL(*att.FinalURL, ""); origin != "" {
+			att.FinalURL = &origin
+		} else {
+			att.FinalURL = nil
+		}
+	}
+	return att
 }

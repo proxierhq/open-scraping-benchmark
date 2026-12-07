@@ -1,10 +1,10 @@
 package snapshot
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -126,19 +126,16 @@ func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnaps
 		}
 		extraEnv = []string{
 			"GIT_ASKPASS=" + scriptPath,
-			"GIT_TERMINAL_PROMPT=0",
 			"PROXIER_GIT_USER=x-access-token",
 			"PROXIER_GIT_TOKEN=" + p.token,
 		}
-	} else {
-		extraEnv = []string{"GIT_TERMINAL_PROMPT=0"}
 	}
 
 	repoDir := filepath.Join(workDir, "repo")
-	if _, err := p.runGit(ctx, workDir, extraEnv,
+	if err := p.runGit(ctx, workDir, extraEnv,
 		"clone", "--depth", "1", "--branch", p.branch, "--single-branch", p.repoURL, repoDir,
 	); err != nil {
-		return fmt.Errorf("snapshot: git clone failed: %w", err)
+		return fmt.Errorf("snapshot: %w", err)
 	}
 
 	snapDir := filepath.Join(repoDir, p.subdir)
@@ -146,56 +143,87 @@ func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnaps
 		return err
 	}
 
-	if _, err := p.runGit(ctx, repoDir, extraEnv, "config", "user.name", p.botName); err != nil {
-		return fmt.Errorf("snapshot: git config user.name: %w", err)
+	if err := p.runGit(ctx, repoDir, extraEnv, "config", "user.name", p.botName); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
 	}
-	if _, err := p.runGit(ctx, repoDir, extraEnv, "config", "user.email", p.botEmail); err != nil {
-		return fmt.Errorf("snapshot: git config user.email: %w", err)
+	if err := p.runGit(ctx, repoDir, extraEnv, "config", "user.email", p.botEmail); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
 	}
 
-	if _, err := p.runGit(ctx, repoDir, extraEnv, "add", "-A", "--", p.subdir); err != nil {
-		return fmt.Errorf("snapshot: git add: %w", err)
+	if err := p.runGit(ctx, repoDir, extraEnv, "add", "-A", "--", p.subdir); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
 	}
 
 	// Check if anything is staged; skip empty commits cleanly.
-	if _, err := p.runGit(ctx, repoDir, extraEnv, "diff", "--cached", "--quiet"); err == nil {
+	if err := p.runGit(ctx, repoDir, extraEnv, "diff", "--cached", "--quiet"); err == nil {
 		return nil
 	}
 
 	commitMsg := fmt.Sprintf("chore(data): daily benchmark snapshot %s [skip ci]", dateStr)
-	if _, err := p.runGit(ctx, repoDir, extraEnv, "commit", "-m", commitMsg); err != nil {
-		return fmt.Errorf("snapshot: git commit: %w", err)
+	if err := p.runGit(ctx, repoDir, extraEnv, "commit", "-m", commitMsg); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
 	}
 
-	if _, err := p.runGit(ctx, repoDir, extraEnv, "push", "origin", "HEAD:"+p.branch); err != nil {
-		return fmt.Errorf("snapshot: git push: %w", err)
+	if err := p.runGit(ctx, repoDir, extraEnv, "push", "origin", "HEAD:"+p.branch); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
 	}
 
 	return nil
 }
 
-func (p *GitPublisher) runGit(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
+func (p *GitPublisher) runGit(ctx context.Context, dir string, extraEnv []string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.Env = sanitizedGitEnv(os.Environ(), extraEnv)
 
-	var combined bytes.Buffer
-	cmd.Stdout = &combined
-	cmd.Stderr = &combined
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+
+	subcmd := "command"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		subcmd = args[0]
+	}
 
 	err := cmd.Run()
-	out := p.scrubOutput(combined.String())
 	if err != nil {
-		return out, fmt.Errorf("%v (%s)", err, strings.TrimSpace(out))
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return fmt.Errorf("git %s failed: exit status %d", subcmd, exitErr.ExitCode())
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("git %s canceled: %w", subcmd, ctx.Err())
+		}
+		return fmt.Errorf("git %s failed to execute", subcmd)
 	}
-	return out, nil
+	return nil
 }
 
-func (p *GitPublisher) scrubOutput(s string) string {
-	if p == nil || p.token == "" {
-		return s
+func sanitizedGitEnv(baseEnv, extraEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+len(extraEnv)+7)
+	for _, kv := range baseEnv {
+		key, _, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(key)
+		if upper == "GIT_TRACE" ||
+			strings.HasPrefix(upper, "GIT_TRACE_") ||
+			upper == "GIT_CURL_VERBOSE" ||
+			upper == "GIT_TERMINAL_PROMPT" ||
+			upper == "GIT_ASKPASS" ||
+			strings.HasPrefix(upper, "PROXIER_GIT_") {
+			continue
+		}
+		out = append(out, kv)
 	}
-	return strings.ReplaceAll(s, p.token, "***")
+	out = append(out,
+		"GIT_TRACE=0",
+		"GIT_CURL_VERBOSE=0",
+		"GIT_TRACE_CURL=0",
+		"GIT_TRACE_PACKET=0",
+		"GIT_TRACE_SETUP=0",
+		"GIT_TRACE_PERFORMANCE=0",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	out = append(out, extraEnv...)
+	return out
 }
 
 func resolveSnapshotDate(snap DailySnapshot) (time.Time, error) {

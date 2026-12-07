@@ -18,6 +18,7 @@ import (
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
 	"github.com/proxierhq/open-scraping-benchmark/internal/config"
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/egressproxy"
 	"github.com/proxierhq/open-scraping-benchmark/internal/proxy"
 	"github.com/proxierhq/open-scraping-benchmark/internal/runner"
 	"github.com/proxierhq/open-scraping-benchmark/internal/seed"
@@ -117,13 +118,9 @@ func main() {
 		log.Fatalf("initialize verdict engine: %v", err)
 	}
 
-	var proxyBuilder *proxy.SessionBuilder
-	if cfg.RunnerMode == "live" {
-		pb, err := proxy.NewSessionBuilder(cfg.ProxyURLTemplate)
-		if err != nil {
-			log.Fatalf("initialize proxy session builder: %v", err)
-		}
-		proxyBuilder = pb
+	proxySessions, err := buildProxySessions(cfg)
+	if err != nil {
+		log.Fatalf("initialize proxy session builder: %v", err)
 	}
 
 	var snapPublisher runner.SnapshotPublisher
@@ -160,6 +157,29 @@ func main() {
 		Blocklist: blocklist,
 	})
 
+	var (
+		egressProxyServer *egressproxy.Server
+		liveEgressProxy   runner.LiveEgressProxy
+	)
+	if strings.TrimSpace(cfg.EgressProxyBindAddr) != "" {
+		ep, err := egressproxy.NewServer(egressproxy.Options{
+			Validator:          validator,
+			RequireSessionAuth: true,
+			AdvertiseAddr:      cfg.EgressProxyAdvertiseAddr,
+			Logger:             logger,
+		})
+		if err != nil {
+			log.Fatalf("initialize live egress SSRF proxy: %v", err)
+		}
+		advAddr, err := ep.Start(cfg.EgressProxyBindAddr)
+		if err != nil {
+			log.Fatalf("start live egress SSRF proxy: %v", err)
+		}
+		egressProxyServer = ep
+		liveEgressProxy = ep
+		logger.Printf("live egress SSRF proxy listening on %s (advertised=%s)", ep.Addr(), advAddr)
+	}
+
 	rateLimiter := api.NewIPRateLimiter(cfg.LiveTestIPLimitPerHour, time.Hour, 0, nil)
 
 	var bgWG sync.WaitGroup
@@ -179,28 +199,33 @@ func main() {
 			}()
 		}
 
-		adapterClient := adapter.NewClient(nil)
-		benchRunner, err := runner.New(runner.Options{
-			Store:             store,
-			AdapterClient:     adapterClient,
-			AdapterURL:        runner.DefaultAdapterURLResolver(cfg.RunnerMode, cfg.AdapterMockURL, cfg.AdapterURLTemplate),
-			ProxySessions:     proxyBuilder,
-			VerdictEngine:     verdictEngine,
-			Blobs:             blobs,
-			Events:            eventHub,
-			SnapshotPublisher: snapPublisher,
-			RunnerMode:        cfg.RunnerMode,
-			Logger:            logger,
-		})
+		var blobsIface blobstore.BlobStore
+		if blobs != nil {
+			blobsIface = blobs
+		}
+
+		benchRunner, err := runner.New(buildRunnerOptions(
+			cfg,
+			store,
+			adapter.NewClient(nil),
+			proxySessions,
+			liveEgressProxy,
+			verdictEngine,
+			blobsIface,
+			eventHub,
+			snapPublisher,
+			logger,
+		))
 		if err != nil {
 			log.Fatalf("initialize benchmark runner: %v", err)
 		}
 
 		worker, err := runner.NewWorker(runner.WorkerOptions{
-			Store:    store,
-			Executor: benchRunner,
-			Events:   eventHub,
-			Logger:   logger,
+			Store:            store,
+			Executor:         benchRunner,
+			SnapshotExecutor: benchRunner,
+			Events:           eventHub,
+			Logger:           logger,
 		})
 		if err != nil {
 			log.Fatalf("initialize job worker: %v", err)
@@ -244,18 +269,20 @@ func main() {
 	}
 
 	handler := api.NewHandler(api.ServerOptions{
-		InternalAPISecret:      cfg.InternalAPISecret,
-		RunnerLocation:         cfg.RunnerLocation,
-		JudgeMode:              cfg.VerdictJudge,
-		BenchStore:             benchStore,
-		Blobs:                  blobsIface,
-		Events:                 eventHub,
-		Validator:              validator,
-		Turnstile:              turnstileVerifier,
-		RateLimiter:            rateLimiter,
-		LiveTestHostCacheHours: cfg.LiveTestHostCacheHours,
-		LiveTestMaxConcurrent:  cfg.LiveTestMaxConcurrent,
-		TrustProxyHeaders:      cfg.TrustProxyHeaders,
+		InternalAPISecret:       cfg.InternalAPISecret,
+		RunnerLocation:          cfg.RunnerLocation,
+		JudgeMode:               cfg.VerdictJudge,
+		BenchStore:              benchStore,
+		Blobs:                   blobsIface,
+		Events:                  eventHub,
+		Validator:               validator,
+		Turnstile:               turnstileVerifier,
+		RateLimiter:             rateLimiter,
+		LiveTestHostCacheHours:  cfg.LiveTestHostCacheHours,
+		LiveTestMaxConcurrent:   cfg.LiveTestMaxConcurrent,
+		LiveTestEgressProtected: liveEgressProxy != nil,
+		TrustedProxyCIDRs:       cfg.TrustedProxyCIDRs,
+		ShutdownCtx:             ctx,
 	})
 
 	srv := &http.Server{
@@ -280,6 +307,11 @@ func main() {
 	select {
 	case err := <-errCh:
 		stop()
+		if egressProxyServer != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = egressProxyServer.Close(closeCtx)
+			cancel()
+		}
 		bgWG.Wait()
 		if err != nil {
 			log.Fatalf("http server error: %v", err)
@@ -291,9 +323,57 @@ func main() {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("http graceful shutdown error: %v", err)
 		}
+		if egressProxyServer != nil {
+			if err := egressProxyServer.Close(shutdownCtx); err != nil {
+				log.Printf("egress proxy shutdown error: %v", err)
+			}
+		}
 		bgWG.Wait()
 		log.Printf("benchmark engine stopped cleanly")
 	}
+}
+
+func buildProxySessions(cfg config.Config) (runner.ProxySessionProvider, error) {
+	if cfg.RunnerMode != "live" {
+		return nil, nil
+	}
+	pb, err := proxy.NewSessionBuilder(cfg.ProxyURLTemplate)
+	if err != nil {
+		return nil, err
+	}
+	return pb, nil
+}
+
+func buildRunnerOptions(
+	cfg config.Config,
+	store runner.RunStore,
+	adapterClient runner.AdapterClient,
+	proxySessions runner.ProxySessionProvider,
+	liveEgressProxy runner.LiveEgressProxy,
+	verdictEngine *verdict.Engine,
+	blobs blobstore.BlobStore,
+	events *runner.EventHub,
+	snapPublisher runner.SnapshotPublisher,
+	logger *log.Logger,
+) runner.Options {
+	opts := runner.Options{
+		Store:             store,
+		AdapterClient:     adapterClient,
+		AdapterURL:        runner.DefaultAdapterURLResolver(cfg.RunnerMode, cfg.AdapterMockURL, cfg.AdapterURLTemplate),
+		VerdictEngine:     verdictEngine,
+		Blobs:             blobs,
+		Events:            events,
+		SnapshotPublisher: snapPublisher,
+		RunnerMode:        cfg.RunnerMode,
+		Logger:            logger,
+	}
+	if proxySessions != nil {
+		opts.ProxySessions = proxySessions
+	}
+	if liveEgressProxy != nil {
+		opts.LiveEgressProxy = liveEgressProxy
+	}
+	return opts
 }
 
 func buildVerdictEngine(cfg config.Config) (*verdict.Engine, error) {

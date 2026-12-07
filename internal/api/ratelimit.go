@@ -144,29 +144,65 @@ func pruneStamps(stamps []time.Time, cutoff time.Time) []time.Time {
 }
 
 // ExtractClientIP extracts the normalized client IP address from r.
-// Proxy forwarding headers (CF-Connecting-IP, X-Forwarded-For) are only honored
-// when trustProxyHeaders is true.
-func ExtractClientIP(r *http.Request, trustProxyHeaders bool) string {
-	if trustProxyHeaders {
-		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-			if addr, err := netip.ParseAddr(cfIP); err == nil {
-				return addr.Unmap().String()
-			}
-		}
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if addr, err := netip.ParseAddr(strings.TrimSpace(first)); err == nil {
-				return addr.Unmap().String()
-			}
-		}
-	}
-
+// Forwarding headers (CF-Connecting-IP, X-Forwarded-For) are ONLY inspected
+// when the immediate socket peer IP (r.RemoteAddr) falls inside trustedProxyCIDRs.
+// When reading X-Forwarded-For, hops are walked from the rightmost (trusted) end
+// skipping configured trusted proxy CIDRs and selecting the first untrusted client IP.
+func ExtractClientIP(r *http.Request, trustedProxyCIDRs []netip.Prefix) string {
 	remote := strings.TrimSpace(r.RemoteAddr)
 	if host, _, err := net.SplitHostPort(remote); err == nil {
 		remote = host
 	}
-	if addr, err := netip.ParseAddr(remote); err == nil {
-		return addr.Unmap().String()
+	peerAddr, peerErr := netip.ParseAddr(remote)
+	if peerErr != nil {
+		return remote
 	}
-	return remote
+	peerAddr = peerAddr.Unmap()
+
+	if !isTrustedProxy(peerAddr, trustedProxyCIDRs) {
+		return peerAddr.String()
+	}
+
+	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+		if addr, err := netip.ParseAddr(cfIP); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+
+	if xffHeaders := r.Header.Values("X-Forwarded-For"); len(xffHeaders) > 0 {
+		var hops []string
+		for _, hdr := range xffHeaders {
+			for _, part := range strings.Split(hdr, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					hops = append(hops, trimmed)
+				}
+			}
+		}
+		for i := len(hops) - 1; i >= 0; i-- {
+			addr, err := netip.ParseAddr(hops[i])
+			if err != nil {
+				// Fail safe to the verified peer IP on malformed X-Forwarded-For entries.
+				return peerAddr.String()
+			}
+			addr = addr.Unmap()
+			if !isTrustedProxy(addr, trustedProxyCIDRs) {
+				return addr.String()
+			}
+		}
+	}
+
+	return peerAddr.String()
+}
+
+func isTrustedProxy(addr netip.Addr, cidrs []netip.Prefix) bool {
+	if !addr.IsValid() || len(cidrs) == 0 {
+		return false
+	}
+	unmapped := addr.Unmap()
+	for _, prefix := range cidrs {
+		if prefix.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
 }
