@@ -20,11 +20,11 @@ func TestNewJevJudgeValidation(t *testing.T) {
 	}{
 		{
 			name: "missing api key",
-			cfg:  JevConfig{Model: "jev-1.14"},
+			cfg:  JevConfig{Model: "jev-1.14.0"},
 		},
 		{
 			name: "api key with newline",
-			cfg:  JevConfig{APIKey: "secret\r\nInjected: yes", Model: "jev-1.14"},
+			cfg:  JevConfig{APIKey: "secret\r\nInjected: yes", Model: "jev-1.14.0"},
 		},
 		{
 			name: "empty model",
@@ -44,19 +44,19 @@ func TestNewJevJudgeValidation(t *testing.T) {
 		},
 		{
 			name: "rejects unsupported scheme",
-			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", BaseURL: "file:///etc/passwd"},
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14.0", BaseURL: "file:///etc/passwd"},
 		},
 		{
 			name: "rejects negative timeout",
-			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: -time.Second},
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14.0", Timeout: -time.Second},
 		},
 		{
 			name: "rejects timeout exceeding 3s max",
-			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: 4 * time.Second},
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14.0", Timeout: 4 * time.Second},
 		},
 		{
 			name: "rejects negative daily cap",
-			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", DailyCap: -1},
+			cfg:  JevConfig{APIKey: "ts_test_key", Model: "jev-1.14.0", DailyCap: -1},
 		},
 	}
 
@@ -69,7 +69,7 @@ func TestNewJevJudgeValidation(t *testing.T) {
 	}
 
 	t.Run("accepts shorter timeout under 3s max", func(t *testing.T) {
-		j, err := NewJevJudge(JevConfig{APIKey: "ts_test_key", Model: "jev-1.14", Timeout: 500 * time.Millisecond})
+		j, err := NewJevJudge(JevConfig{APIKey: "ts_test_key", Model: "jev-1.14.0", Timeout: 500 * time.Millisecond})
 		if err != nil {
 			t.Fatalf("expected shorter timeout to be accepted, got: %v", err)
 		}
@@ -81,7 +81,7 @@ func TestNewJevJudgeValidation(t *testing.T) {
 
 func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 	const testAPIKey = "ts_secret_test_token_12345"
-	const testModel = "jev-1.14"
+	const testModel = "jev-1.14.0"
 
 	var capturedAuth string
 	var capturedBody jevRequest
@@ -98,7 +98,7 @@ func TestJevJudgeRequestContractAndResponseParsing(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
-			"model": "jev-1.14",
+			"model": "jev-1.14.0",
 			"answers": {
 				"verdict": {
 					"type": "choice",
@@ -214,7 +214,7 @@ func TestJevJudgeProbabilitiesFallbackAndStringNoul(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14", BaseURL: srv.URL})
+	judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
 	if err != nil {
 		t.Fatalf("NewJevJudge error: %v", err)
 	}
@@ -248,7 +248,7 @@ func TestJevJudgeRejectsRedirectsAndNeverForwardsBearer(t *testing.T) {
 
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:  "ts_super_secret_key",
-		Model:   "jev-1.14",
+		Model:   "jev-1.14.0",
 		BaseURL: redirectSrv.URL,
 		HTTPClient: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return nil },
@@ -279,7 +279,7 @@ func TestJevJudgeNon200ErrorRedactsBodyAndAPIKey(t *testing.T) {
 
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:  apiKey,
-		Model:   "jev-1.14",
+		Model:   "jev-1.14.0",
 		BaseURL: srv.URL,
 	})
 	if err != nil {
@@ -312,7 +312,7 @@ func TestJevJudgeDailyBudgetCapAndUTCDayRollover(t *testing.T) {
 
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:   "ts_key",
-		Model:    "jev-1.14",
+		Model:    "jev-1.14.0",
 		BaseURL:  srv.URL,
 		DailyCap: 2,
 		Now: func() time.Time {
@@ -382,7 +382,7 @@ func TestJevJudgeConcurrentBudgetSafety(t *testing.T) {
 
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:   "ts_key",
-		Model:    "jev-1.14",
+		Model:    "jev-1.14.0",
 		BaseURL:  srv.URL,
 		DailyCap: 5,
 	})
@@ -422,7 +422,7 @@ func TestJevJudgeRejectsOversizedResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14", BaseURL: srv.URL})
+	judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
 	if err != nil {
 		t.Fatalf("NewJevJudge error: %v", err)
 	}
@@ -440,7 +440,7 @@ func (f stubRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { r
 func TestJevJudgeTransportErrorOmitsRawUpstreamText(t *testing.T) {
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:  "ts_secret_key",
-		Model:   "jev-1.14",
+		Model:   "jev-1.14.0",
 		BaseURL: "https://api.typesafe.ai/v1/systemone",
 		HTTPClient: &http.Client{
 			Transport: stubRoundTripper(func(*http.Request) (*http.Response, error) {
@@ -527,7 +527,7 @@ func TestJevJudgePruningNeverRestoresExhaustedPastDay(t *testing.T) {
 
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:   "ts_key",
-		Model:    "jev-1.14",
+		Model:    "jev-1.14.0",
 		BaseURL:  srv.URL,
 		DailyCap: 1,
 		Now: func() time.Time {

@@ -39,6 +39,18 @@ type DailyLeaderboard struct {
 	Rows           []DailyLeaderboardRow
 }
 
+// DailyMatrix represents the latest completed daily run metadata, ranked contenders,
+// active filtered target domains, and compact domain x contender attempt cells.
+type DailyMatrix struct {
+	RunID          *string
+	RunnerLocation string
+	JudgeMode      string
+	CompletedAt    *time.Time
+	Contenders     []DailyLeaderboardRow
+	Domains        []PublicDomain
+	Cells          []MatrixCell
+}
+
 // Store wraps pgxpool for benchmark queries strictly inside the `bench` schema.
 type Store struct {
 	pool *pgxpool.Pool
@@ -75,6 +87,132 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot st
 		return nil, fmt.Errorf("query latest daily run: %w", err)
 	}
 
+	rows, err := s.loadDailyLeaderboardRows(ctx, board.RunID, category, antiBot)
+	if err != nil {
+		return nil, err
+	}
+	board.Rows = rows
+	return &board, nil
+}
+
+// LatestDailyMatrix loads the latest completed daily run matrix payload:
+// ranked contenders, active enabled target domains matching optional category and
+// anti_bot filters, and compact public-safe domain x contender cells.
+// When no completed daily run exists yet, RunID and CompletedAt are nil, Contenders
+// and Cells are empty non-nil slices, and Domains contains active filtered targets.
+// Strictly omits `visible_text_sample`, raw HTML, credentials, and `error_message`.
+func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string) (*DailyMatrix, error) {
+	if s == nil || s.pool == nil {
+		return &DailyMatrix{
+			Contenders: []DailyLeaderboardRow{},
+			Domains:    []PublicDomain{},
+			Cells:      []MatrixCell{},
+		}, nil
+	}
+
+	category = strings.TrimSpace(category)
+	antiBot = strings.TrimSpace(antiBot)
+
+	domains, err := s.listActivePublicDomains(ctx, category, antiBot)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		runID          string
+		runnerLocation string
+		judgeMode      string
+		completedAt    *time.Time
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT id::text, runner_location, judge_mode, completed_at
+		FROM bench.runs
+		WHERE run_type = 'daily' AND status = 'completed'
+		ORDER BY completed_at DESC NULLS LAST, created_at DESC
+		LIMIT 1
+	`).Scan(&runID, &runnerLocation, &judgeMode, &completedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &DailyMatrix{
+				Contenders: []DailyLeaderboardRow{},
+				Domains:    domains,
+				Cells:      []MatrixCell{},
+			}, nil
+		}
+		return nil, fmt.Errorf("query latest daily run for matrix: %w", err)
+	}
+
+	contenders, err := s.loadDailyLeaderboardRows(ctx, runID, category, antiBot)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(contenders, func(a, b DailyLeaderboardRow) int {
+		return metrics.CompareRollups(a.ContenderRollup, b.ContenderRollup)
+	})
+
+	cellRows, err := s.pool.Query(ctx, `
+		SELECT
+			a.id,
+			t.domain,
+			a.contender_slug,
+			a.verdict,
+			a.verdict_source,
+			COALESCE(a.verdict_reason, ''),
+			a.http_status,
+			a.timing_ms,
+			a.peak_memory_mb,
+			a.memory_scope,
+			a.screenshot_id
+		FROM bench.attempts a
+		JOIN bench.targets t ON t.id = a.target_id
+		WHERE a.run_id = $1::uuid
+		  AND t.enabled = TRUE
+		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
+		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
+		ORDER BY t.domain ASC, a.contender_slug ASC, a.id ASC
+	`, runID, category, antiBot)
+	if err != nil {
+		return nil, fmt.Errorf("query latest daily matrix cells: %w", err)
+	}
+	defer cellRows.Close()
+
+	cells := make([]MatrixCell, 0)
+	for cellRows.Next() {
+		var cell MatrixCell
+		if err := cellRows.Scan(
+			&cell.AttemptID,
+			&cell.Domain,
+			&cell.ContenderSlug,
+			&cell.Verdict,
+			&cell.VerdictSource,
+			&cell.VerdictReason,
+			&cell.HTTPStatus,
+			&cell.TimingMS,
+			&cell.PeakMemoryMB,
+			&cell.MemoryScope,
+			&cell.ScreenshotID,
+		); err != nil {
+			return nil, fmt.Errorf("scan latest daily matrix cell: %w", err)
+		}
+		cell.ScreenshotURL = ScreenshotPath(cell.ScreenshotID)
+		cells = append(cells, cell)
+	}
+	if err := cellRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate latest daily matrix cells: %w", err)
+	}
+
+	return &DailyMatrix{
+		RunID:          &runID,
+		RunnerLocation: runnerLocation,
+		JudgeMode:      judgeMode,
+		CompletedAt:    completedAt,
+		Contenders:     contenders,
+		Domains:        domains,
+		Cells:          cells,
+	}, nil
+}
+
+func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, antiBot string) ([]DailyLeaderboardRow, error) {
 	if category == "" && antiBot == "" {
 		rows, err := s.pool.Query(ctx, `
 			SELECT
@@ -107,13 +245,13 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot st
 				r.latency_p50_ms ASC,
 				r.memory_p50_mb ASC NULLS LAST,
 				r.contender_slug ASC
-		`, board.RunID)
+		`, runID)
 		if err != nil {
 			return nil, fmt.Errorf("query daily leaderboard rollups: %w", err)
 		}
 		defer rows.Close()
 
-		board.Rows = make([]DailyLeaderboardRow, 0)
+		out := make([]DailyLeaderboardRow, 0)
 		for rows.Next() {
 			var row DailyLeaderboardRow
 			if err := rows.Scan(
@@ -141,12 +279,12 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot st
 			); err != nil {
 				return nil, fmt.Errorf("scan daily leaderboard row: %w", err)
 			}
-			board.Rows = append(board.Rows, row)
+			out = append(out, row)
 		}
 		if err := rows.Err(); err != nil {
 			return nil, fmt.Errorf("iterate daily leaderboard rows: %w", err)
 		}
-		return &board, nil
+		return out, nil
 	}
 
 	// Filtered path: compute rollups dynamically from matching attempts (strictly omitting visible_text_sample).
@@ -173,7 +311,7 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot st
 		WHERE a.run_id = $1::uuid
 		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
 		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
-	`, board.RunID, category, antiBot)
+	`, runID, category, antiBot)
 	if err != nil {
 		return nil, fmt.Errorf("query filtered daily leaderboard attempts: %w", err)
 	}
@@ -215,13 +353,13 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot st
 	}
 
 	rollups := metrics.ComputeRollups(samples)
-	board.Rows = make([]DailyLeaderboardRow, 0, len(rollups))
+	out := make([]DailyLeaderboardRow, 0, len(rollups))
 	for _, r := range rollups {
 		row := metaBySlug[r.ContenderSlug]
 		row.ContenderRollup = r
-		board.Rows = append(board.Rows, row)
+		out = append(out, row)
 	}
-	return &board, nil
+	return out, nil
 }
 
 // DailyHistory returns completed daily benchmark rollups over the last `days` days,

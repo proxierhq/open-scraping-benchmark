@@ -7,10 +7,14 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +22,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/proxierhq/open-scraping-benchmark/internal/api"
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
 	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
@@ -748,6 +753,305 @@ func TestAdmitLiveTestConcurrencyIntegration(t *testing.T) {
 	active, err := store.CountActiveLiveRuns(ctx)
 	if err != nil || active != 2 {
 		t.Fatalf("CountActiveLiveRuns after race = (%d, %v), want 2", active, err)
+	}
+}
+
+func TestDomainsAndMatrixIntegration(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+	if _, err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	store := db.NewStore(pool)
+	handler := api.NewHandler(api.ServerOptions{
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		BenchStore:     store,
+	})
+
+	// 1. Empty DB state: GET /api/v1/domains and GET /api/v1/matrix return clean HTTP 200 with empty [] arrays and null run_id.
+	emptyDomRec := httptest.NewRecorder()
+	handler.ServeHTTP(emptyDomRec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+	if emptyDomRec.Code != http.StatusOK {
+		t.Fatalf("empty GET /api/v1/domains status = %d, want 200 (body=%s)", emptyDomRec.Code, emptyDomRec.Body.String())
+	}
+	for _, want := range []string{`"domains":[]`, `"categories":[]`, `"anti_bot_vendors":[]`} {
+		if !strings.Contains(emptyDomRec.Body.String(), want) {
+			t.Fatalf("empty domains body missing %s: %s", want, emptyDomRec.Body.String())
+		}
+	}
+
+	emptyMatRec := httptest.NewRecorder()
+	handler.ServeHTTP(emptyMatRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
+	if emptyMatRec.Code != http.StatusOK {
+		t.Fatalf("empty GET /api/v1/matrix status = %d, want 200 (body=%s)", emptyMatRec.Code, emptyMatRec.Body.String())
+	}
+	for _, want := range []string{`"run_id":null`, `"completed_at":null`, `"contenders":[]`, `"domains":[]`, `"cells":[]`} {
+		if !strings.Contains(emptyMatRec.Body.String(), want) {
+			t.Fatalf("empty matrix body missing %s: %s", want, emptyMatRec.Body.String())
+		}
+	}
+
+	// 2. Seed contenders and custom enabled + disabled targets (no completed daily run yet).
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders[:3], nil); err != nil {
+		t.Fatalf("seed.UpsertAll contenders: %v", err)
+	}
+	cFastLowMem := contenders[0].Slug
+	cFastHighMem := contenders[1].Slug
+	cTopSuccess := contenders[2].Slug
+
+	tRetailAkamai, err := store.CreateTarget(ctx, db.Target{
+		Domain:   "shop.example.com",
+		URL:      "https://shop.example.com/",
+		Category: "retail",
+		AntiBot:  "Akamai",
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTarget shop: %v", err)
+	}
+	tTravelCF, err := store.CreateTarget(ctx, db.Target{
+		Domain:   "air.example.com",
+		URL:      "https://air.example.com/",
+		Category: "travel",
+		AntiBot:  "Cloudflare",
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTarget air: %v", err)
+	}
+	tDisabled, err := store.CreateTarget(ctx, db.Target{
+		Domain:   "disabled.example.com",
+		URL:      "https://disabled.example.com/",
+		Category: "finance",
+		AntiBot:  "DataDome",
+		Enabled:  false,
+	})
+	if err != nil {
+		t.Fatalf("CreateTarget disabled: %v", err)
+	}
+
+	// GET /api/v1/domains returns only active targets ordered by domain ASC with sorted distinct facets.
+	domRec := httptest.NewRecorder()
+	handler.ServeHTTP(domRec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+	if domRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/domains status = %d, want 200", domRec.Code)
+	}
+	var domResp api.DomainsResponse
+	if err := json.Unmarshal(domRec.Body.Bytes(), &domResp); err != nil {
+		t.Fatalf("decode domains response: %v", err)
+	}
+	if len(domResp.Domains) != 2 || domResp.Domains[0].Domain != "air.example.com" || domResp.Domains[1].Domain != "shop.example.com" {
+		t.Fatalf("domains = %+v, want [air.example.com, shop.example.com]", domResp.Domains)
+	}
+	if !slices.Equal(domResp.Categories, []string{"retail", "travel"}) {
+		t.Fatalf("categories = %v, want [retail travel]", domResp.Categories)
+	}
+	if !slices.Equal(domResp.AntiBotVendors, []string{"Akamai", "Cloudflare"}) {
+		t.Fatalf("anti_bot_vendors = %v, want [Akamai Cloudflare]", domResp.AntiBotVendors)
+	}
+
+	// GET /api/v1/matrix before any completed daily run still returns active filtered domains with run_id: null.
+	noRunMatRec := httptest.NewRecorder()
+	handler.ServeHTTP(noRunMatRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix?category=retail", nil))
+	if noRunMatRec.Code != http.StatusOK {
+		t.Fatalf("no-run GET /api/v1/matrix?category=retail status = %d, want 200", noRunMatRec.Code)
+	}
+	var noRunMat api.MatrixResponse
+	if err := json.Unmarshal(noRunMatRec.Body.Bytes(), &noRunMat); err != nil {
+		t.Fatalf("decode no-run matrix: %v", err)
+	}
+	if noRunMat.RunID != nil || len(noRunMat.Contenders) != 0 || len(noRunMat.Cells) != 0 {
+		t.Fatalf("expected nil run_id and empty contenders/cells before completed run, got %+v", noRunMat)
+	}
+	if len(noRunMat.Domains) != 1 || noRunMat.Domains[0].Domain != "shop.example.com" {
+		t.Fatalf("filtered no-run domains = %+v, want [shop.example.com]", noRunMat.Domains)
+	}
+
+	// 3. Create a completed daily run with attempts containing sensitive visible_text_sample and error_message.
+	dailyRun, err := store.CreateRun(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "running",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	status200 := 200
+	status403 := 403
+	memLow := 120.0
+	memHigh := 340.0
+	ssID := "1234567890abcdef1234567890abcdef"
+	errMsgSecret := "INTERNAL_ERROR_MESSAGE_SECRET_DO_NOT_EXPOSE"
+
+	insertAttempt := func(a db.Attempt) {
+		t.Helper()
+		if _, err := store.InsertAttempt(ctx, a); err != nil {
+			t.Fatalf("InsertAttempt(%s, %s): %v", a.ContenderSlug, a.TargetURL, err)
+		}
+	}
+
+	// cTopSuccess: 2/2 pass (100%), slower latency -> ranks #1 overall.
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cTopSuccess, TargetID: &tTravelCF.ID, TargetURL: tTravelCF.URL,
+		Verdict: "pass", VerdictSource: "tier1", VerdictReason: "tier1_ok",
+		VisibleTextSample: "SENSITIVE_VISIBLE_TEXT_EVIDENCE_1",
+		HTTPStatus:        &status200, TimingMS: 900, PeakMemoryMB: &memHigh, MemoryScope: "container_cgroup",
+		ScreenshotID: &ssID,
+	})
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cTopSuccess, TargetID: &tRetailAkamai.ID, TargetURL: tRetailAkamai.URL,
+		Verdict: "pass", VerdictSource: "tier1", VerdictReason: "tier1_ok",
+		VisibleTextSample: "SENSITIVE_VISIBLE_TEXT_EVIDENCE_2",
+		HTTPStatus:        &status200, TimingMS: 900, PeakMemoryMB: &memHigh, MemoryScope: "container_cgroup",
+	})
+
+	// cFastLowMem: 1/2 pass (50%), latency p50 300ms, memory p50 120MB -> ranks #2 overall.
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cFastLowMem, TargetID: &tTravelCF.ID, TargetURL: tTravelCF.URL,
+		Verdict: "pass", VerdictSource: "tier1", VerdictReason: "tier1_ok",
+		VisibleTextSample: "SENSITIVE_VISIBLE_TEXT_EVIDENCE_3",
+		HTTPStatus:        &status200, TimingMS: 300, PeakMemoryMB: &memLow, MemoryScope: "container_cgroup",
+	})
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cFastLowMem, TargetID: &tRetailAkamai.ID, TargetURL: tRetailAkamai.URL,
+		Verdict: "error", VerdictSource: "tier1", VerdictReason: "tier1_transport_error",
+		VisibleTextSample: "SENSITIVE_VISIBLE_TEXT_EVIDENCE_4",
+		ErrorMessage:      &errMsgSecret, TimingMS: 300, PeakMemoryMB: &memLow, MemoryScope: "container_cgroup",
+	})
+
+	// cFastHighMem: 1/2 pass (50%), latency p50 300ms, memory p50 340MB -> ranks #3 overall.
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cFastHighMem, TargetID: &tTravelCF.ID, TargetURL: tTravelCF.URL,
+		Verdict: "blocked", VerdictSource: "tier1", VerdictReason: "tier1_waf",
+		VisibleTextSample: "SENSITIVE_VISIBLE_TEXT_EVIDENCE_5",
+		HTTPStatus:        &status403, TimingMS: 300, PeakMemoryMB: &memHigh, MemoryScope: "container_cgroup",
+	})
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cFastHighMem, TargetID: &tRetailAkamai.ID, TargetURL: tRetailAkamai.URL,
+		Verdict: "pass", VerdictSource: "tier1", VerdictReason: "tier1_ok",
+		VisibleTextSample: "SENSITIVE_VISIBLE_TEXT_EVIDENCE_6",
+		HTTPStatus:        &status200, TimingMS: 300, PeakMemoryMB: &memHigh, MemoryScope: "container_cgroup",
+	})
+
+	// Attempt against disabled target must NOT appear in matrix domains or cells.
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cTopSuccess, TargetID: &tDisabled.ID, TargetURL: tDisabled.URL,
+		Verdict: "pass", VerdictSource: "tier1", VerdictReason: "tier1_ok",
+		VisibleTextSample: "DISABLED_TARGET_SECRET",
+		HTTPStatus:        &status200, TimingMS: 250, PeakMemoryMB: &memLow, MemoryScope: "container_cgroup",
+	})
+
+	rollups := metrics.ComputeRollups([]metrics.AttemptSample{
+		{ContenderSlug: cTopSuccess, Verdict: "pass", TimingMS: 900, PeakMemoryMB: &memHigh},
+		{ContenderSlug: cTopSuccess, Verdict: "pass", TimingMS: 900, PeakMemoryMB: &memHigh},
+		{ContenderSlug: cFastLowMem, Verdict: "pass", TimingMS: 300, PeakMemoryMB: &memLow},
+		{ContenderSlug: cFastLowMem, Verdict: "error", TimingMS: 300, PeakMemoryMB: &memLow},
+		{ContenderSlug: cFastHighMem, Verdict: "blocked", TimingMS: 300, PeakMemoryMB: &memHigh},
+		{ContenderSlug: cFastHighMem, Verdict: "pass", TimingMS: 300, PeakMemoryMB: &memHigh},
+	})
+	if err := store.SaveRunRollups(ctx, dailyRun.ID, rollups); err != nil {
+		t.Fatalf("SaveRunRollups: %v", err)
+	}
+	if err := store.MarkRunCompleted(ctx, dailyRun.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("MarkRunCompleted: %v", err)
+	}
+
+	// 4. Unfiltered GET /api/v1/matrix verifies ranking, cells, screenshots, and zero private leakage.
+	fullMatRec := httptest.NewRecorder()
+	handler.ServeHTTP(fullMatRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
+	if fullMatRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/matrix status = %d, want 200 (body=%s)", fullMatRec.Code, fullMatRec.Body.String())
+	}
+	fullBody := fullMatRec.Body.String()
+	for _, forbidden := range []string{
+		"visible_text_sample",
+		"error_message",
+		"SENSITIVE_VISIBLE_TEXT_EVIDENCE",
+		errMsgSecret,
+		"disabled.example.com",
+	} {
+		if strings.Contains(fullBody, forbidden) {
+			t.Fatalf("GET /api/v1/matrix leaked forbidden token %q: %s", forbidden, fullBody)
+		}
+	}
+
+	var fullMat api.MatrixResponse
+	if err := json.Unmarshal(fullMatRec.Body.Bytes(), &fullMat); err != nil {
+		t.Fatalf("decode full matrix: %v", err)
+	}
+	if fullMat.RunID == nil || *fullMat.RunID != dailyRun.ID {
+		t.Fatalf("matrix run_id = %v, want %q", fullMat.RunID, dailyRun.ID)
+	}
+	gotSlugs := []string{
+		fullMat.Contenders[0].ContenderSlug,
+		fullMat.Contenders[1].ContenderSlug,
+		fullMat.Contenders[2].ContenderSlug,
+	}
+	wantSlugs := []string{cTopSuccess, cFastLowMem, cFastHighMem}
+	if !slices.Equal(gotSlugs, wantSlugs) {
+		t.Fatalf("unfiltered contender order = %v, want %v", gotSlugs, wantSlugs)
+	}
+	if len(fullMat.Domains) != 2 || len(fullMat.Cells) != 6 {
+		t.Fatalf("domains=%d cells=%d, want 2 and 6", len(fullMat.Domains), len(fullMat.Cells))
+	}
+
+	foundScreenshotURL := false
+	for _, cell := range fullMat.Cells {
+		if cell.Domain == "air.example.com" && cell.ContenderSlug == cTopSuccess {
+			wantURL := "/api/v1/screenshots/" + ssID + ".webp"
+			if cell.ScreenshotURL == nil || *cell.ScreenshotURL != wantURL {
+				t.Fatalf("expected screenshot_url %q, got %v", wantURL, cell.ScreenshotURL)
+			}
+			foundScreenshotURL = true
+		}
+	}
+	if !foundScreenshotURL {
+		t.Fatal("did not find expected cell with screenshot_url")
+	}
+
+	// 5. Filtered GET /api/v1/matrix?category=retail&anti_bot=akamai (case-insensitive) narrows domains, contenders, and cells.
+	filteredRec := httptest.NewRecorder()
+	handler.ServeHTTP(filteredRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix?category=RETAIL&anti_bot=akamai", nil))
+	if filteredRec.Code != http.StatusOK {
+		t.Fatalf("filtered GET /api/v1/matrix status = %d, want 200", filteredRec.Code)
+	}
+	if strings.Contains(filteredRec.Body.String(), "visible_text_sample") || strings.Contains(filteredRec.Body.String(), "error_message") {
+		t.Fatalf("filtered matrix leaked private field: %s", filteredRec.Body.String())
+	}
+	var filteredMat api.MatrixResponse
+	if err := json.Unmarshal(filteredRec.Body.Bytes(), &filteredMat); err != nil {
+		t.Fatalf("decode filtered matrix: %v", err)
+	}
+	if len(filteredMat.Domains) != 1 || filteredMat.Domains[0].Domain != "shop.example.com" {
+		t.Fatalf("filtered domains = %+v, want [shop.example.com]", filteredMat.Domains)
+	}
+	if len(filteredMat.Cells) != 3 {
+		t.Fatalf("filtered cells = %d, want 3", len(filteredMat.Cells))
+	}
+	// On shop.example.com: cFastHighMem passed in 300ms (100%), cTopSuccess passed in 900ms (100%), cFastLowMem errored (0%).
+	filteredSlugs := []string{
+		filteredMat.Contenders[0].ContenderSlug,
+		filteredMat.Contenders[1].ContenderSlug,
+		filteredMat.Contenders[2].ContenderSlug,
+	}
+	wantFilteredSlugs := []string{cFastHighMem, cTopSuccess, cFastLowMem}
+	if !slices.Equal(filteredSlugs, wantFilteredSlugs) {
+		t.Fatalf("filtered contender order = %v, want %v", filteredSlugs, wantFilteredSlugs)
 	}
 }
 

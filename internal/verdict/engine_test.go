@@ -63,7 +63,7 @@ func TestEnginePureTier1Mode(t *testing.T) {
 
 func TestEngineSkipsTier2OnClearOutcomes(t *testing.T) {
 	spy := &spyJudge{
-		decision: JudgeDecision{Verdict: VerdictPass, Model: "jev-1.14"},
+		decision: JudgeDecision{Verdict: VerdictPass, Model: "jev-1.14.0"},
 	}
 	engine := NewEngine(spy)
 
@@ -150,7 +150,7 @@ func TestEngineInvokesJevOnAmbiguousPage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
-			"model": "jev-1.14",
+			"model": "jev-1.14.0",
 			"answers": {
 				"verdict": {
 					"choice": "pass",
@@ -166,7 +166,7 @@ func TestEngineInvokesJevOnAmbiguousPage(t *testing.T) {
 
 	judge, err := NewJevJudge(JevConfig{
 		APIKey:  "ts_test_key",
-		Model:   "jev-1.14",
+		Model:   "jev-1.14.0",
 		BaseURL: srv.URL,
 	})
 	if err != nil {
@@ -193,8 +193,8 @@ func TestEngineInvokesJevOnAmbiguousPage(t *testing.T) {
 	if res.Reason != "jev_classified_pass" {
 		t.Errorf("Reason = %q, want jev_classified_pass", res.Reason)
 	}
-	if res.JudgeModel == nil || *res.JudgeModel != "jev-1.14" {
-		t.Errorf("JudgeModel = %v, want jev-1.14", res.JudgeModel)
+	if res.JudgeModel == nil || *res.JudgeModel != "jev-1.14.0" {
+		t.Errorf("JudgeModel = %v, want jev-1.14.0", res.JudgeModel)
 	}
 	if res.Confidence == nil || *res.Confidence != 0.91 {
 		t.Errorf("Confidence = %v, want 0.91", res.Confidence)
@@ -217,7 +217,7 @@ func TestEngineFallbackOnJevTimeoutAndBudgetExhaustion(t *testing.T) {
 
 		judge, err := NewJevJudge(JevConfig{
 			APIKey:  "ts_test_key",
-			Model:   "jev-1.14",
+			Model:   "jev-1.14.0",
 			BaseURL: srv.URL,
 			Timeout: 80 * time.Millisecond,
 		})
@@ -258,7 +258,7 @@ func TestEngineFallbackOnJevTimeoutAndBudgetExhaustion(t *testing.T) {
 
 		judge, err := NewJevJudge(JevConfig{
 			APIKey:   "ts_test_key",
-			Model:    "jev-1.14",
+			Model:    "jev-1.14.0",
 			BaseURL:  srv.URL,
 			DailyCap: 1,
 		})

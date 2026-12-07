@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,23 +48,30 @@ func (r staticResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAd
 }
 
 type fakeBenchStore struct {
-	mu               sync.Mutex
-	leaderboard      *db.DailyLeaderboard
-	history          []db.DailyHistoryRun
-	domainMatrix     map[string]*db.DomainMatrixResult
-	runs             map[string]*db.Run
-	publicAttempts   map[string][]db.PublicAttempt
-	activeLiveCount  int
-	recentLiveByHost map[string]*db.Run
-	contenders       map[string]db.Contender
-	targets          map[int64]db.Target
-	nextTargetID     int64
-	blocklist        map[string]db.BlocklistDomain
-	flags            map[int64]db.AdminFlagItem
-	nextFlagID       int64
-	createdJobs      int
-	onAfterFirstList func()
-	listCalls        int
+	mu                 sync.Mutex
+	leaderboard        *db.DailyLeaderboard
+	history            []db.DailyHistoryRun
+	publicDomains      *db.PublicDomainsCatalog
+	publicDomainsErr   error
+	dailyMatrix        *db.DailyMatrix
+	dailyMatrixErr     error
+	dailyMatrixFn      func(category, antiBot string) (*db.DailyMatrix, error)
+	lastMatrixCategory string
+	lastMatrixAntiBot  string
+	domainMatrix       map[string]*db.DomainMatrixResult
+	runs               map[string]*db.Run
+	publicAttempts     map[string][]db.PublicAttempt
+	activeLiveCount    int
+	recentLiveByHost   map[string]*db.Run
+	contenders         map[string]db.Contender
+	targets            map[int64]db.Target
+	nextTargetID       int64
+	blocklist          map[string]db.BlocklistDomain
+	flags              map[int64]db.AdminFlagItem
+	nextFlagID         int64
+	createdJobs        int
+	onAfterFirstList   func()
+	listCalls          int
 }
 
 func newFakeBenchStore() *fakeBenchStore {
@@ -89,6 +97,73 @@ func (f *fakeBenchStore) DailyHistory(_ context.Context, _ int, _, _ string) ([]
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.history, nil
+}
+
+func (f *fakeBenchStore) ListPublicDomains(_ context.Context) (*db.PublicDomainsCatalog, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.publicDomainsErr != nil {
+		return nil, f.publicDomainsErr
+	}
+	if f.publicDomains != nil {
+		return f.publicDomains, nil
+	}
+	domains := make([]db.PublicDomain, 0, len(f.targets))
+	catSet := make(map[string]struct{})
+	vendorSet := make(map[string]struct{})
+	for _, t := range f.targets {
+		if !t.Enabled {
+			continue
+		}
+		domains = append(domains, db.PublicDomain{
+			Domain:   t.Domain,
+			URL:      t.URL,
+			Category: t.Category,
+			AntiBot:  t.AntiBot,
+		})
+		if cat := strings.TrimSpace(t.Category); cat != "" {
+			catSet[cat] = struct{}{}
+		}
+		if vendor := strings.TrimSpace(t.AntiBot); vendor != "" {
+			vendorSet[vendor] = struct{}{}
+		}
+	}
+	slices.SortFunc(domains, func(a, b db.PublicDomain) int {
+		return strings.Compare(a.Domain, b.Domain)
+	})
+	categories := make([]string, 0, len(catSet))
+	for cat := range catSet {
+		categories = append(categories, cat)
+	}
+	slices.Sort(categories)
+	vendors := make([]string, 0, len(vendorSet))
+	for vendor := range vendorSet {
+		vendors = append(vendors, vendor)
+	}
+	slices.Sort(vendors)
+	return &db.PublicDomainsCatalog{
+		Domains:        domains,
+		Categories:     categories,
+		AntiBotVendors: vendors,
+	}, nil
+}
+
+func (f *fakeBenchStore) LatestDailyMatrix(_ context.Context, category, antiBot string) (*db.DailyMatrix, error) {
+	f.mu.Lock()
+	f.lastMatrixCategory = category
+	f.lastMatrixAntiBot = antiBot
+	err := f.dailyMatrixErr
+	fn := f.dailyMatrixFn
+	mat := f.dailyMatrix
+	f.mu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	if fn != nil {
+		return fn(category, antiBot)
+	}
+	return mat, nil
 }
 
 func (f *fakeBenchStore) DomainMatrix(_ context.Context, domain string) (*db.DomainMatrixResult, error) {
@@ -474,10 +549,10 @@ func TestLiveTestSafetyPipeline(t *testing.T) {
 		Blocklist: ssrf.NewStaticBlocklist("opted-out.example.com"),
 		Resolver: staticResolver{
 			ips: map[string][]net.IPAddr{
-				"public.example.com":     {{IP: net.ParseIP("93.184.216.34")}},
-				"cached.example.com":     {{IP: net.ParseIP("93.184.216.34")}},
-				"internal.example.com":   {{IP: net.ParseIP("127.0.0.1")}},
-				"opted-out.example.com":  {{IP: net.ParseIP("93.184.216.34")}},
+				"public.example.com":    {{IP: net.ParseIP("93.184.216.34")}},
+				"cached.example.com":    {{IP: net.ParseIP("93.184.216.34")}},
+				"internal.example.com":  {{IP: net.ParseIP("127.0.0.1")}},
+				"opted-out.example.com": {{IP: net.ParseIP("93.184.216.34")}},
 			},
 		},
 	})
@@ -1207,4 +1282,318 @@ func TestSSEShutdownCtxCancelsOpenStreamPromptly(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("open SSE stream did not terminate promptly on ShutdownCtx cancellation")
 	}
+}
+
+func TestPublicDomainsEndpoint(t *testing.T) {
+	t.Run("empty state serializes empty arrays never null", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			store BenchStore
+		}{
+			{name: "nil store", store: nil},
+			{name: "empty store", store: newFakeBenchStore()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewHandler(ServerOptions{BenchStore: tc.store})
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+				}
+				body := rec.Body.String()
+				for _, want := range []string{`"domains":[]`, `"categories":[]`, `"anti_bot_vendors":[]`} {
+					if !strings.Contains(body, want) {
+						t.Errorf("response body missing %s: %s", want, body)
+					}
+				}
+				if strings.Contains(body, "null") {
+					t.Errorf("empty domains response unexpectedly contained null: %s", body)
+				}
+			})
+		}
+	})
+
+	t.Run("active targets ordered deterministically with sorted distinct facets and public fields only", func(t *testing.T) {
+		store := newFakeBenchStore()
+		store.targets[1] = db.Target{ID: 1, Domain: "walgreens.com", URL: "https://www.walgreens.com/", Category: "retail", AntiBot: "Akamai", Enabled: true}
+		store.targets[2] = db.Target{ID: 2, Domain: "aa.com", URL: "https://www.aa.com/", Category: "travel", AntiBot: "Cloudflare", Enabled: true}
+		store.targets[3] = db.Target{ID: 3, Domain: "kohls.com", URL: "https://www.kohls.com/", Category: "retail", AntiBot: "Akamai", Enabled: true}
+		store.targets[4] = db.Target{ID: 4, Domain: "disabled.example.com", URL: "https://disabled.example.com/", Category: "finance", AntiBot: "DataDome", Enabled: false}
+		store.targets[5] = db.Target{ID: 5, Domain: "blank-facets.example.com", URL: "https://blank-facets.example.com/", Category: "  ", AntiBot: "", Enabled: true}
+
+		handler := NewHandler(ServerOptions{BenchStore: store})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		// Verify only public fields are serialized on domain items.
+		var raw struct {
+			Domains        []map[string]any `json:"domains"`
+			Categories     []string         `json:"categories"`
+			AntiBotVendors []string         `json:"anti_bot_vendors"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode domains response: %v", err)
+		}
+		if len(raw.Domains) != 4 {
+			t.Fatalf("len(domains) = %d, want 4 (%+v)", len(raw.Domains), raw.Domains)
+		}
+
+		wantDomains := []string{"aa.com", "blank-facets.example.com", "kohls.com", "walgreens.com"}
+		for i, want := range wantDomains {
+			if got := raw.Domains[i]["domain"]; got != want {
+				t.Errorf("domains[%d].domain = %v, want %q", i, got, want)
+			}
+			if len(raw.Domains[i]) != 4 {
+				t.Errorf("domains[%d] has %d keys (%v), want strictly 4 (domain, url, category, anti_bot)", i, len(raw.Domains[i]), raw.Domains[i])
+			}
+			for _, forbidden := range []string{"id", "enabled", "created_at", "updated_at"} {
+				if _, exists := raw.Domains[i][forbidden]; exists {
+					t.Errorf("domains[%d] unexpectedly exposed internal field %q", i, forbidden)
+				}
+			}
+		}
+
+		wantCategories := []string{"retail", "travel"}
+		if !slices.Equal(raw.Categories, wantCategories) {
+			t.Errorf("categories = %v, want %v", raw.Categories, wantCategories)
+		}
+		wantVendors := []string{"Akamai", "Cloudflare"}
+		if !slices.Equal(raw.AntiBotVendors, wantVendors) {
+			t.Errorf("anti_bot_vendors = %v, want %v", raw.AntiBotVendors, wantVendors)
+		}
+	})
+
+	t.Run("store error returns 500", func(t *testing.T) {
+		store := newFakeBenchStore()
+		store.publicDomainsErr = errors.New("db unavailable")
+		handler := NewHandler(ServerOptions{BenchStore: store})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+}
+
+func TestPublicMatrixEndpoint(t *testing.T) {
+	t.Run("no completed daily run returns 200 with null run_id, empty contenders/cells, and active filtered domains", func(t *testing.T) {
+		store := newFakeBenchStore()
+		store.dailyMatrix = &db.DailyMatrix{
+			RunID:      nil,
+			Contenders: []db.DailyLeaderboardRow{},
+			Domains: []db.PublicDomain{
+				{Domain: "aa.com", URL: "https://www.aa.com/", Category: "travel", AntiBot: "Akamai"},
+			},
+			Cells: []db.MatrixCell{},
+		}
+
+		handler := NewHandler(ServerOptions{
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+			BenchStore:     store,
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		for _, want := range []string{`"run_id":null`, `"completed_at":null`, `"contenders":[]`, `"cells":[]`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("body missing %s: %s", want, body)
+			}
+		}
+
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
+			t.Fatalf("decode top-level matrix JSON: %v", err)
+		}
+		if _, hasCat := top["category"]; hasCat {
+			t.Errorf("expected top-level category to be omitted when empty, got %s", string(top["category"]))
+		}
+		if _, hasAB := top["anti_bot"]; hasAB {
+			t.Errorf("expected top-level anti_bot to be omitted when empty, got %s", string(top["anti_bot"]))
+		}
+
+		var resp MatrixResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode MatrixResponse: %v", err)
+		}
+		if resp.RunID != nil || resp.CompletedAt != nil {
+			t.Errorf("expected nil RunID and CompletedAt, got %v / %v", resp.RunID, resp.CompletedAt)
+		}
+		if resp.RunnerLocation != "EU (Helsinki)" || resp.JudgeMode != "none" {
+			t.Errorf("metadata = (%q, %q), want (EU (Helsinki), none)", resp.RunnerLocation, resp.JudgeMode)
+		}
+		if len(resp.Domains) != 1 || resp.Domains[0].Domain != "aa.com" {
+			t.Errorf("domains = %+v, want [aa.com]", resp.Domains)
+		}
+	})
+
+	t.Run("populated matrix enforces 3-tier ranking, trims filters, formats screenshots, and omits private fields", func(t *testing.T) {
+		now := time.Date(2026, 12, 7, 3, 0, 0, 0, time.UTC)
+		runID := "22222222-2222-2222-2222-222222222222"
+		memLow := 110.5
+		memHigh := 285.0
+		status200 := 200
+		status403 := 403
+		ssID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+		store := newFakeBenchStore()
+		store.dailyMatrix = &db.DailyMatrix{
+			RunID:          &runID,
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "jev",
+			CompletedAt:    &now,
+			// Intentionally unsorted to verify 3-tier CompareRollups sorting.
+			Contenders: []db.DailyLeaderboardRow{
+				{
+					ContenderRollup: metrics.ContenderRollup{
+						ContenderSlug: "tie-high-mem",
+						TotalAttempts: 2,
+						PassCount:     1,
+						BlockedCount:  1,
+						SuccessRate:   50.0,
+						LatencyP50MS:  400,
+						MemoryP50MB:   &memHigh,
+					},
+					DisplayName: "Tie High Mem",
+					Kind:        "browser",
+					MemoryScope: "container_cgroup",
+				},
+				{
+					ContenderRollup: metrics.ContenderRollup{
+						ContenderSlug: "tie-low-mem",
+						TotalAttempts: 2,
+						PassCount:     1,
+						BlockedCount:  1,
+						SuccessRate:   50.0,
+						LatencyP50MS:  400,
+						MemoryP50MB:   &memLow,
+					},
+					DisplayName: "Tie Low Mem",
+					Kind:        "browser",
+					MemoryScope: "container_cgroup",
+				},
+				{
+					ContenderRollup: metrics.ContenderRollup{
+						ContenderSlug: "top-contender",
+						TotalAttempts: 2,
+						PassCount:     2,
+						SuccessRate:   100.0,
+						LatencyP50MS:  900,
+						MemoryP50MB:   &memHigh,
+					},
+					DisplayName: "Top Contender",
+					Kind:        "browser",
+					MemoryScope: "container_cgroup",
+				},
+			},
+			Domains: []db.PublicDomain{
+				{Domain: "kohls.com", URL: "https://www.kohls.com/", Category: "retail", AntiBot: "Akamai"},
+				{Domain: "walgreens.com", URL: "https://www.walgreens.com/", Category: "retail", AntiBot: "Akamai"},
+			},
+			Cells: []db.MatrixCell{
+				{
+					AttemptID:     101,
+					Domain:        "kohls.com",
+					ContenderSlug: "top-contender",
+					Verdict:       "pass",
+					VerdictSource: "tier1",
+					VerdictReason: "tier1_ok",
+					HTTPStatus:    &status200,
+					TimingMS:      880,
+					PeakMemoryMB:  &memHigh,
+					MemoryScope:   "container_cgroup",
+					ScreenshotID:  &ssID,
+				},
+				{
+					AttemptID:     102,
+					Domain:        "walgreens.com",
+					ContenderSlug: "tie-low-mem",
+					Verdict:       "blocked",
+					VerdictSource: "tier1",
+					VerdictReason: "tier1_waf",
+					HTTPStatus:    &status403,
+					TimingMS:      390,
+					PeakMemoryMB:  &memLow,
+					MemoryScope:   "container_cgroup",
+				},
+			},
+		}
+
+		handler := NewHandler(ServerOptions{
+			RunnerLocation: "fallback",
+			JudgeMode:      "none",
+			BenchStore:     store,
+		})
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix?category=%20retail%20&anti_bot=%20Akamai%20", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if store.lastMatrixCategory != "retail" || store.lastMatrixAntiBot != "Akamai" {
+			t.Errorf("trimmed query filters passed to store = (%q, %q), want (retail, Akamai)", store.lastMatrixCategory, store.lastMatrixAntiBot)
+		}
+
+		body := rec.Body.String()
+		for _, forbidden := range []string{"visible_text_sample", "error_message", "screenshot_id", "<html"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("matrix JSON unexpectedly contained forbidden field/token %q: %s", forbidden, body)
+			}
+		}
+
+		var resp MatrixResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode MatrixResponse: %v", err)
+		}
+		if resp.RunID == nil || *resp.RunID != runID {
+			t.Fatalf("run_id = %v, want %q", resp.RunID, runID)
+		}
+		if resp.Category != "retail" || resp.AntiBot != "Akamai" {
+			t.Errorf("filters in response = (%q, %q), want (retail, Akamai)", resp.Category, resp.AntiBot)
+		}
+		if resp.RunnerLocation != "EU (Helsinki)" || resp.JudgeMode != "jev" {
+			t.Errorf("run metadata = (%q, %q), want (EU (Helsinki), jev)", resp.RunnerLocation, resp.JudgeMode)
+		}
+
+		gotOrder := make([]string, len(resp.Contenders))
+		for i, c := range resp.Contenders {
+			gotOrder[i] = c.ContenderSlug
+		}
+		wantOrder := []string{"top-contender", "tie-low-mem", "tie-high-mem"}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("contender order = %v, want %v", gotOrder, wantOrder)
+		}
+
+		if len(resp.Cells) != 2 {
+			t.Fatalf("len(cells) = %d, want 2", len(resp.Cells))
+		}
+		wantSSURL := "/api/v1/screenshots/" + ssID + ".webp"
+		if resp.Cells[0].ScreenshotURL == nil || *resp.Cells[0].ScreenshotURL != wantSSURL {
+			t.Errorf("cells[0].screenshot_url = %v, want %q", resp.Cells[0].ScreenshotURL, wantSSURL)
+		}
+		if resp.Cells[1].ScreenshotURL != nil {
+			t.Errorf("cells[1].screenshot_url = %v, want nil", *resp.Cells[1].ScreenshotURL)
+		}
+	})
+
+	t.Run("store error returns 500", func(t *testing.T) {
+		store := newFakeBenchStore()
+		store.dailyMatrixErr = errors.New("query failed")
+		handler := NewHandler(ServerOptions{BenchStore: store})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
 }

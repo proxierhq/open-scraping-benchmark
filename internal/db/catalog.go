@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -199,6 +200,80 @@ func (s *Store) ListTargets(ctx context.Context, enabledOnly bool) ([]Target, er
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate targets: %w", err)
+	}
+	return out, nil
+}
+
+// ListPublicDomains returns active enabled target domains ordered by domain ASC
+// along with distinct sorted non-empty category and anti_bot_vendor facets.
+func (s *Store) ListPublicDomains(ctx context.Context) (*PublicDomainsCatalog, error) {
+	if s == nil || s.pool == nil {
+		return &PublicDomainsCatalog{
+			Domains:        []PublicDomain{},
+			Categories:     []string{},
+			AntiBotVendors: []string{},
+		}, nil
+	}
+
+	domains, err := s.listActivePublicDomains(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
+
+	catSet := make(map[string]struct{})
+	vendorSet := make(map[string]struct{})
+	for _, d := range domains {
+		if cat := strings.TrimSpace(d.Category); cat != "" {
+			catSet[cat] = struct{}{}
+		}
+		if vendor := strings.TrimSpace(d.AntiBot); vendor != "" {
+			vendorSet[vendor] = struct{}{}
+		}
+	}
+
+	categories := make([]string, 0, len(catSet))
+	for cat := range catSet {
+		categories = append(categories, cat)
+	}
+	slices.Sort(categories)
+
+	vendors := make([]string, 0, len(vendorSet))
+	for vendor := range vendorSet {
+		vendors = append(vendors, vendor)
+	}
+	slices.Sort(vendors)
+
+	return &PublicDomainsCatalog{
+		Domains:        domains,
+		Categories:     categories,
+		AntiBotVendors: vendors,
+	}, nil
+}
+
+func (s *Store) listActivePublicDomains(ctx context.Context, category, antiBot string) ([]PublicDomain, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT domain, url, category, anti_bot
+		FROM bench.targets
+		WHERE enabled = TRUE
+		  AND ($1 = '' OR LOWER(category) = LOWER($1))
+		  AND ($2 = '' OR LOWER(anti_bot) = LOWER($2))
+		ORDER BY domain ASC
+	`, strings.TrimSpace(category), strings.TrimSpace(antiBot))
+	if err != nil {
+		return nil, fmt.Errorf("list public domains: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]PublicDomain, 0)
+	for rows.Next() {
+		var d PublicDomain
+		if err := rows.Scan(&d.Domain, &d.URL, &d.Category, &d.AntiBot); err != nil {
+			return nil, fmt.Errorf("scan public domain: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate public domains: %w", err)
 	}
 	return out, nil
 }
