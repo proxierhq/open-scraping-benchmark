@@ -940,3 +940,103 @@ test("playwright cleanup barrier blocks next proxy session until prior context t
     await closeServer(upstreamProxy);
   }
 });
+
+test("rejected barrier HTTP 404 with stalled body aborts and closes response stream promptly", async () => {
+  const upstreamProxy = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok");
+  });
+  const upAddr = await listenServer(upstreamProxy);
+
+  const gw = createFirecrawlProxyGateway({ bindHost: "127.0.0.1", port: 0 });
+  const gwAddr = await gw.start();
+
+  let openBarrierStreams = 0;
+  let totalBarrierRequests = 0;
+  const stalledBarrierServer = http.createServer((req, res) => {
+    totalBarrierRequests += 1;
+    openBarrierStreams += 1;
+    let closed = false;
+    const markClosed = () => {
+      if (!closed) {
+        closed = true;
+        openBarrierStreams -= 1;
+      }
+    };
+    res.on("close", markClosed);
+    req.socket.on("close", markClosed);
+    // Send 404 headers and intentionally stall the body forever.
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.flushHeaders();
+  });
+  const barrierAddr = await listenServer(stalledBarrierServer);
+
+  const hybridFetch = async (url, opts) => {
+    if (String(url).startsWith(`http://127.0.0.1:${barrierAddr.port}`)) {
+      return globalThis.fetch(url, opts);
+    }
+    const body = JSON.parse(opts.body);
+    await sendProxyHttpGet({
+      proxyHost: gwAddr.host,
+      proxyPort: gwAddr.port,
+      targetUrl: body.url,
+    });
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          success: true,
+          data: {
+            html: "<html><title>OK</title><body>ok</body></html>",
+            metadata: { statusCode: 200, sourceURL: body.url, title: "OK" },
+          },
+        }),
+    };
+  };
+
+  try {
+    const scrape = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      playwrightCleanupUrl: `http://127.0.0.1:${barrierAddr.port}/scrape`,
+      proxyEnforcedGatewayUrl: "",
+      proxyGateway: gw,
+      fetchImpl: hybridFetch,
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+      cleanupBarrierTimeoutMs: 150,
+    });
+
+    // First attempt triggers barrier -> gets stalled 404 -> marks dirty.
+    await scrape({
+      url: "http://example.com/stall-1",
+      proxy_url: `http://s1:p1@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    // Next 3 attempts retry the barrier before opening a new session and fail closed.
+    for (let i = 2; i <= 4; i += 1) {
+      const r = await scrape({
+        url: `http://example.com/stall-${i}`,
+        proxy_url: `http://s${i}:p${i}@127.0.0.1:${upAddr.port}`,
+        timeout_ms: 5000,
+        capture_screenshot: false,
+      });
+      assert.equal(r.http_status, 0);
+      assert.equal(r.error_kind, "proxy_error");
+    }
+
+    assert.equal(totalBarrierRequests, 4);
+
+    // Wait briefly for TCP FIN/RST delivery; all 4 rejected streams must be closed.
+    const deadline = Date.now() + 500;
+    while (openBarrierStreams > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(openBarrierStreams, 0);
+  } finally {
+    await gw.close();
+    await closeServer(stalledBarrierServer);
+    await closeServer(upstreamProxy);
+  }
+});

@@ -136,6 +136,12 @@ export function createFirecrawlScrapeFn({
       // 502/503/504, non-JSON, or truncated/stalled bodies so the gateway never
       // reopens after a failed or misrouted barrier probe.
       if (resp.status !== 200 && resp.status !== 500) {
+        controller.abort();
+        try {
+          await resp.body?.cancel?.();
+        } catch {
+          // ignore body cancel error on rejected status
+        }
         return false;
       }
       const bodyText = await resp.text();
