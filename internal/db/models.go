@@ -302,6 +302,7 @@ type AdminFlagItem struct {
 type ResolveFlagInput struct {
 	Status          string  `json:"status"`
 	OverrideVerdict *string `json:"override_verdict"`
+	SetReviewerNote bool    `json:"-"`
 	ReviewerNote    *string `json:"reviewer_note"`
 	ResolvedBy      string  `json:"resolved_by"`
 }

@@ -6,9 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
@@ -138,8 +143,13 @@ func New(opts Options) (*Runner, error) {
 	if mode == "" {
 		mode = config.DefaultRunnerMode
 	}
-	if mode == "live" && opts.ProxySessions == nil {
-		return nil, errors.New("runner: proxy session provider is required in live mode")
+	if mode == "live" {
+		if opts.ProxySessions == nil {
+			return nil, errors.New("runner: proxy session provider is required in live mode")
+		}
+		if err := validateLiveEgressProxy(opts.LiveEgressProxy); err != nil {
+			return nil, err
+		}
 	}
 
 	adapterURL := opts.AdapterURL
@@ -178,9 +188,58 @@ func New(opts Options) (*Runner, error) {
 }
 
 type runTarget struct {
-	ID     *int64
-	Domain string
-	URL    string
+	ID          *int64
+	Domain      string
+	StoredURL   string
+	DispatchURL string
+}
+
+// ValidateLiveEgressAddr verifies that an egress proxy advertise address is a
+// valid, non-empty, non-loopback, non-unspecified host:port with a valid TCP port.
+func ValidateLiveEgressAddr(raw string) error {
+	adv := strings.TrimSpace(raw)
+	if adv == "" {
+		return errors.New("egress proxy advertise address is required in live mode")
+	}
+	host, portStr, err := net.SplitHostPort(adv)
+	if err != nil {
+		return fmt.Errorf("invalid egress proxy advertise address %q: must be host:port", adv)
+	}
+	host = strings.TrimSpace(host)
+	portStr = strings.TrimSpace(portStr)
+	if host == "" || portStr == "" {
+		return fmt.Errorf("invalid egress proxy advertise address %q: empty host or port", adv)
+	}
+	if strings.IndexFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
+		return fmt.Errorf("invalid egress proxy advertise address %q: host contains whitespace or control characters", adv)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid egress proxy advertise address %q: port must be 1..65535", adv)
+	}
+	cleanHost := strings.TrimSuffix(host, ".")
+	if cleanHost == "" || strings.EqualFold(cleanHost, "localhost") || strings.HasSuffix(strings.ToLower(cleanHost), ".localhost") {
+		return fmt.Errorf("invalid egress proxy advertise address %q: loopback host is not allowed in live mode", adv)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLoopback() || unmapped.IsUnspecified() {
+			return fmt.Errorf("invalid egress proxy advertise address %q: loopback or unspecified IP is not allowed in live mode", adv)
+		}
+	}
+	return nil
+}
+
+func validateLiveEgressProxy(ep LiveEgressProxy) error {
+	if ep == nil {
+		return errors.New("runner: live egress SSRF proxy is required in live mode")
+	}
+	if addrProvider, ok := ep.(interface{ Addr() string }); ok {
+		if err := ValidateLiveEgressAddr(addrProvider.Addr()); err != nil {
+			return fmt.Errorf("runner: %w", err)
+		}
+	}
+	return nil
 }
 
 type attemptWorkKey struct {
@@ -228,6 +287,15 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		return nil
 	}
 
+	if r.runnerMode == "live" {
+		if r.proxySessions == nil {
+			return errors.New("runner: proxy session provider is required in live mode")
+		}
+		if err := validateLiveEgressProxy(r.liveEgressProxy); err != nil {
+			return err
+		}
+	}
+
 	if err := r.store.MarkRunRunning(ctx, run.ID, r.now().UTC()); err != nil {
 		return fmt.Errorf("runner: mark run %s running: %w", run.ID, err)
 	}
@@ -272,7 +340,7 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 				if ctx.Err() != nil {
 					return
 				}
-				if _, alreadyDone := completedWork[makeWorkKey(contender.Slug, target.ID, target.URL)]; alreadyDone {
+				if _, alreadyDone := completedWork[makeWorkKey(contender.Slug, target.ID, target.StoredURL)]; alreadyDone {
 					continue
 				}
 
@@ -428,9 +496,11 @@ func (r *Runner) resolveTargets(ctx context.Context, run *db.Run) ([]runTarget, 
 		if run.NormalizedHost != nil {
 			domain = *run.NormalizedHost
 		}
+		rawURL := strings.TrimSpace(*run.TargetURL)
 		return []runTarget{{
-			Domain: domain,
-			URL:    strings.TrimSpace(*run.TargetURL),
+			Domain:      domain,
+			StoredURL:   rawURL,
+			DispatchURL: rawURL,
 		}}, nil
 	}
 
@@ -442,9 +512,10 @@ func (r *Runner) resolveTargets(ctx context.Context, run *db.Run) ([]runTarget, 
 	for _, t := range dbTargets {
 		id := t.ID
 		rt := runTarget{
-			ID:     &id,
-			Domain: t.Domain,
-			URL:    t.URL,
+			ID:          &id,
+			Domain:      t.Domain,
+			StoredURL:   t.URL,
+			DispatchURL: t.URL,
 		}
 		if r.validator != nil {
 			normURL, valErr := r.validateTarget(ctx, rt)
@@ -458,7 +529,7 @@ func (r *Runner) resolveTargets(ctx context.Context, run *db.Run) ([]runTarget, 
 				}
 				return nil, fmt.Errorf("runner: validate daily target %q: %w", t.Domain, valErr)
 			}
-			rt.URL = normURL
+			rt.DispatchURL = normURL
 		}
 		out = append(out, rt)
 	}
@@ -466,15 +537,19 @@ func (r *Runner) resolveTargets(ctx context.Context, run *db.Run) ([]runTarget, 
 }
 
 func (r *Runner) validateTarget(ctx context.Context, target runTarget) (string, error) {
+	rawURL := target.DispatchURL
+	if rawURL == "" {
+		rawURL = target.StoredURL
+	}
 	if r.validator == nil {
-		return target.URL, nil
+		return rawURL, nil
 	}
 	if dom := strings.TrimSpace(target.Domain); dom != "" {
 		if err := r.validator.CheckPolicy(ctx, dom); err != nil {
 			return "", err
 		}
 	}
-	norm, _, err := r.validator.ValidateURL(ctx, target.URL)
+	norm, _, err := r.validator.ValidateURL(ctx, rawURL)
 	if err != nil {
 		return "", err
 	}
@@ -488,7 +563,6 @@ func isSSRFPolicyRejection(err error) bool {
 		errors.Is(err, ssrf.ErrIPAddressNotAllowed) ||
 		errors.Is(err, ssrf.ErrRestrictedDomain) ||
 		errors.Is(err, ssrf.ErrBlocklistedDomain) ||
-		errors.Is(err, ssrf.ErrDNSResolutionFailed) ||
 		errors.Is(err, ssrf.ErrDisallowedIP) ||
 		errors.Is(err, ssrf.ErrTooManyRedirects)
 }
@@ -500,6 +574,10 @@ func (r *Runner) executeAttempt(
 	baseURL string,
 	target runTarget,
 ) (*db.PublicAttempt, bool, error) {
+	dispatchURL := target.DispatchURL
+	if dispatchURL == "" {
+		dispatchURL = target.StoredURL
+	}
 	if r.validator != nil {
 		normURL, valErr := r.validateTarget(ctx, target)
 		if valErr != nil {
@@ -512,7 +590,7 @@ func (r *Runner) executeAttempt(
 			}
 			return nil, false, fmt.Errorf("runner: validate target %q: %w", target.Domain, valErr)
 		}
-		target.URL = normURL
+		dispatchURL = normURL
 	}
 
 	var upstreamProxyURL string
@@ -524,20 +602,37 @@ func (r *Runner) executeAttempt(
 		}
 	}
 
-	adapterProxyURL := upstreamProxyURL
-	if r.liveEgressProxy != nil {
+	var adapterProxyURL string
+	if r.runnerMode == "live" {
+		if err := validateLiveEgressProxy(r.liveEgressProxy); err != nil {
+			return nil, false, err
+		}
+		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
+		if err != nil {
+			return nil, false, fmt.Errorf("runner: register egress proxy session: %w", err)
+		}
+		defer cleanup()
+		parsedEgress, parseErr := url.Parse(strings.TrimSpace(egressURL))
+		if parseErr != nil || (parsedEgress.Scheme != "http" && parsedEgress.Scheme != "https") {
+			return nil, false, errors.New("runner: egress proxy returned invalid session URL")
+		}
+		if addrErr := ValidateLiveEgressAddr(parsedEgress.Host); addrErr != nil {
+			return nil, false, fmt.Errorf("runner: egress proxy returned invalid session host: %w", addrErr)
+		}
+		adapterProxyURL = egressURL
+	} else if r.liveEgressProxy != nil {
 		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
 		if err != nil {
 			return nil, false, fmt.Errorf("runner: register egress proxy session: %w", err)
 		}
 		defer cleanup()
 		adapterProxyURL = egressURL
-	} else if run.RunType == "live" && r.runnerMode == "live" {
-		return nil, false, errors.New("runner: live egress SSRF proxy is required for live tests in live mode")
+	} else {
+		adapterProxyURL = upstreamProxyURL
 	}
 
 	scrapeReq := adapter.ScrapeRequest{
-		URL:               target.URL,
+		URL:               dispatchURL,
 		ProxyURL:          adapterProxyURL,
 		TimeoutMS:         r.attemptTimeoutMS,
 		CaptureScreenshot: contender.SupportsScreenshots,
@@ -573,7 +668,7 @@ func (r *Runner) executeAttempt(
 	}
 
 	vRes := r.verdictEngine.Evaluate(ctx, verdict.Input{
-		TargetURL:           target.URL,
+		TargetURL:           dispatchURL,
 		FinalURL:            resp.FinalURL,
 		HTTPStatus:          resp.HTTPStatus,
 		Title:               resp.Title,
@@ -631,7 +726,7 @@ func (r *Runner) executeAttempt(
 		RunID:               run.ID,
 		ContenderSlug:       contender.Slug,
 		TargetID:            target.ID,
-		TargetURL:           target.URL,
+		TargetURL:           target.StoredURL,
 		Verdict:             string(vRes.Verdict),
 		VerdictSource:       string(vRes.Source),
 		VerdictReason:       vRes.Reason,

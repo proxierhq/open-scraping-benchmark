@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -410,6 +411,25 @@ func (s *server) handleAdminListFlags(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"flags": items})
 }
 
+type optionalString struct {
+	Set   bool
+	Value *string
+}
+
+func (o *optionalString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if string(bytes.TrimSpace(data)) == "null" {
+		o.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	o.Value = &s
+	return nil
+}
+
 func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 	if s.opts.BenchStore == nil {
 		writeError(w, http.StatusServiceUnavailable, "benchmark store unavailable")
@@ -422,10 +442,10 @@ func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Status          string  `json:"status"`
-		OverrideVerdict *string `json:"override_verdict"`
-		ReviewerNote    *string `json:"reviewer_note"`
-		ResolvedBy      string  `json:"resolved_by"`
+		Status          string         `json:"status"`
+		OverrideVerdict *string        `json:"override_verdict"`
+		ReviewerNote    optionalString `json:"reviewer_note"`
+		ResolvedBy      string         `json:"resolved_by"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -433,8 +453,8 @@ func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var reviewerNote *string
-	if req.ReviewerNote != nil {
-		trimmed := strings.TrimSpace(*req.ReviewerNote)
+	if req.ReviewerNote.Set && req.ReviewerNote.Value != nil {
+		trimmed := strings.TrimSpace(*req.ReviewerNote.Value)
 		if utf8.RuneCountInString(trimmed) > db.MaxFlagNoteRunes {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("reviewer_note must be at most %d characters", db.MaxFlagNoteRunes))
 			return
@@ -447,6 +467,7 @@ func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 	updated, err := s.opts.BenchStore.ResolveFlag(r.Context(), flagID, db.ResolveFlagInput{
 		Status:          req.Status,
 		OverrideVerdict: req.OverrideVerdict,
+		SetReviewerNote: req.ReviewerNote.Set,
 		ReviewerNote:    reviewerNote,
 		ResolvedBy:      req.ResolvedBy,
 	})

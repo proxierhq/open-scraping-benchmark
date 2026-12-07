@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -263,7 +264,7 @@ func (s *stubLiveEgressProxy) RegisterSession(upstreamProxyURL string) (string, 
 		s.cleanedUp++
 		s.mu.Unlock()
 	}
-	return "http://live:ephemeraltoken" + string(rune('0'+idx)) + "@127.0.0.1:18081", cleanup, nil
+	return fmt.Sprintf("http://live:ephemeraltoken%d@engine-egress:18081", idx), cleanup, nil
 }
 
 func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) {
@@ -359,6 +360,7 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) 
 
 	fixedNow := time.Date(2026, 6, 1, 2, 0, 0, 0, time.UTC)
 	snapPub := &captureSnapshotPublisher{}
+	egressStub := &stubLiveEgressProxy{}
 
 	r, err := New(Options{
 		Store:         store,
@@ -370,6 +372,7 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) 
 			return httpSrv.URL
 		},
 		ProxySessions:     proxyBuilder,
+		LiveEgressProxy:   egressStub,
 		VerdictEngine:     verdict.NewEngine(nil),
 		Blobs:             blobs,
 		SnapshotPublisher: snapPub,
@@ -392,14 +395,37 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) 
 		t.Errorf("http contender max in-flight = %d, want 1", maxInflightHTTP.Load())
 	}
 
-	// Verify 6 unique fresh -session- proxy URLs (2 enabled contenders x 3 targets).
+	// Verify adapters received strictly 6 unique ephemeral egress proxy URLs and NEVER raw upstream credentials.
 	if len(seenProxies) != 6 {
-		t.Fatalf("unique proxy URLs = %d, want 6", len(seenProxies))
+		t.Fatalf("unique adapter egress proxy URLs = %d, want 6", len(seenProxies))
 	}
 	for pURL, count := range seenProxies {
-		if count != 1 || !strings.Contains(pURL, "-session-") || strings.Contains(pURL, "{session}") {
-			t.Errorf("invalid or reused proxy URL %q (count=%d)", pURL, count)
+		if count != 1 || !strings.HasPrefix(pURL, "http://live:ephemeraltoken") {
+			t.Errorf("invalid or reused adapter egress proxy URL %q (count=%d)", pURL, count)
 		}
+		if strings.Contains(pURL, "pass123") || strings.Contains(pURL, "proxy.example.com") {
+			t.Errorf("adapter proxy URL leaked upstream credentials: %q", pURL)
+		}
+	}
+
+	// Verify 6 unique fresh -session- upstream residential proxy URLs were chained through the egress proxy.
+	egressStub.mu.Lock()
+	upstreamSessions := make(map[string]int, len(egressStub.registeredUpstream))
+	for _, u := range egressStub.registeredUpstream {
+		upstreamSessions[u]++
+	}
+	cleanedUp := egressStub.cleanedUp
+	egressStub.mu.Unlock()
+	if len(upstreamSessions) != 6 {
+		t.Fatalf("unique upstream proxy URLs = %d, want 6", len(upstreamSessions))
+	}
+	for u, count := range upstreamSessions {
+		if count != 1 || !strings.Contains(u, "-session-") || strings.Contains(u, "{session}") {
+			t.Errorf("invalid or reused upstream proxy URL %q (count=%d)", u, count)
+		}
+	}
+	if cleanedUp != 6 {
+		t.Fatalf("egress session cleanups = %d, want 6", cleanedUp)
 	}
 
 	// Verify attempts & zero leftover staged screenshot deletions after successful inserts.
@@ -1181,4 +1207,264 @@ func TestRunnerDailyRunSSRFBlocklistAndEgressProxyEnforcement(t *testing.T) {
 			t.Fatal("expected ExecuteRun to fail closed when blocklist lookup errors")
 		}
 	})
+
+	t.Run("live mode fails closed on missing or invalid egress config and never leaks upstream credentials", func(t *testing.T) {
+		proxyBuilder, err := proxy.NewSessionBuilder("http://user-session-{session}-country-US:topsecretpass@proxy.example.com:8000")
+		if err != nil {
+			t.Fatalf("NewSessionBuilder: %v", err)
+		}
+		store := newMemRunStore()
+		runID := "88888888-8888-8888-8888-888888888888"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "allowed.example.com", URL: "https://allowed.example.com/", Enabled: true},
+		}
+
+		var adapterCalls atomic.Int32
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			adapterCalls.Add(1)
+			http.Error(w, "adapter should not have been called", http.StatusInternalServerError)
+		}))
+		defer adapterSrv.Close()
+
+		// 1. Nil LiveEgressProxy in live mode fails closed at runner.New.
+		if _, err := New(Options{
+			Store:         store,
+			AdapterClient: adapter.NewClient(nil),
+			AdapterURL:    func(db.Contender) string { return adapterSrv.URL },
+			ProxySessions: proxyBuilder,
+			RunnerMode:    "live",
+		}); err == nil {
+			t.Fatal("expected runner.New to fail closed in live mode when LiveEgressProxy is nil")
+		}
+
+		// 2. Real egressproxy.Server with loopback/empty AdvertiseAddr fails closed at runner.New.
+		badEgress, err := egressproxy.NewServer(egressproxy.Options{
+			Validator:     ssrf.NewValidator(ssrf.ValidatorOptions{}),
+			AdvertiseAddr: "127.0.0.1:9090",
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			ProxySessions:   proxyBuilder,
+			LiveEgressProxy: badEgress,
+			RunnerMode:      "live",
+		}); err == nil {
+			t.Fatal("expected runner.New to fail closed in live mode when egress proxy AdvertiseAddr is loopback")
+		}
+
+		// 3. Even if ExecuteRun is invoked when RegisterSession fails, fail closed with 0 adapter calls.
+		failingEgress := failingLiveEgressProxy{err: errors.New("egress unavailable")}
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			ProxySessions:   proxyBuilder,
+			LiveEgressProxy: failingEgress,
+			RunnerMode:      "live",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+		if err := r.ExecuteRun(context.Background(), runID); err == nil {
+			t.Fatal("expected ExecuteRun to fail closed when RegisterSession fails")
+		}
+		if adapterCalls.Load() != 0 {
+			t.Fatalf("adapter was called %d times on failing egress config, want 0", adapterCalls.Load())
+		}
+	})
+
+	t.Run("DNS timeout or resolver outage fails daily run instead of skipping all targets", func(t *testing.T) {
+		timeoutResolver := failingResolver{
+			err: &net.DNSError{
+				Err:       "i/o timeout",
+				Name:      "allowed.example.com",
+				IsTimeout: true,
+			},
+		}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: timeoutResolver,
+		})
+
+		store := newMemRunStore()
+		runID := "99999999-9999-9999-9999-999999999999"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "allowed.example.com", URL: "https://allowed.example.com/", Enabled: true},
+			{ID: 2, Domain: "second.example.com", URL: "https://second.example.com/", Enabled: true},
+		}
+
+		snapPub := &captureSnapshotPublisher{}
+		r, err := New(Options{
+			Store:             store,
+			AdapterClient:     adapter.NewClient(nil),
+			Validator:         validator,
+			SnapshotPublisher: snapPub,
+			RunnerMode:        "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		execErr := r.ExecuteRun(context.Background(), runID)
+		if execErr == nil {
+			t.Fatal("expected ExecuteRun to fail on DNS timeout/outage instead of silently completing")
+		}
+		if !errors.Is(execErr, ssrf.ErrDNSResolutionFailed) {
+			t.Fatalf("ExecuteRun error = %v, want wrapped ssrf.ErrDNSResolutionFailed", execErr)
+		}
+		var netErr net.Error
+		if !errors.As(execErr, &netErr) || !netErr.Timeout() {
+			t.Fatalf("ExecuteRun error did not preserve net.Error timeout: %v", execErr)
+		}
+		if store.runs[runID].Status == "completed" {
+			t.Fatalf("run unexpectedly marked completed during DNS outage")
+		}
+		if len(store.enqueuedJobs) != 0 {
+			t.Fatalf("unexpected snapshot job enqueued during DNS outage: %+v", store.enqueuedJobs)
+		}
+	})
+
+	t.Run("resume deduplication preserves stored target URL key when dispatch URL is normalized", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			scrapedURLs []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			scrapedURLs = append(scrapedURLs, req.URL)
+			mu.Unlock()
+			mem := 48.0
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        200,
+				FinalURL:          req.URL,
+				Title:             "Normalized Target Page",
+				ContentType:       "text/html",
+				BodyBytes:         18000,
+				VisibleTextSample: "Substantial article text verifying a valid Tier 1 pass result.",
+				TimingMS:          90,
+				PeakMemoryMB:      &mem,
+				MemoryScope:       "container_cgroup",
+			})
+		}))
+		defer srv.Close()
+
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: testStaticResolver{
+				ips: map[string][]net.IPAddr{
+					"one.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+					"two.example.com": {{IP: net.ParseIP("93.184.216.35")}},
+				},
+			},
+		})
+
+		store := newMemRunStore()
+		store.failInsertAfter = 1
+		runID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "EU (Helsinki)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true},
+		}
+		// Stored URLs differ from normalized dispatch URLs (uppercase host, explicit :443, fragment).
+		storedURL1 := "HTTPS://One.Example.COM:443/Article#top"
+		storedURL2 := "HTTPS://Two.Example.COM:443/Page"
+		store.targets = []db.Target{
+			{ID: 1, Domain: "one.example.com", URL: storedURL1, Enabled: true},
+			{ID: 2, Domain: "two.example.com", URL: storedURL2, Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:         store,
+			AdapterClient: adapter.NewClient(nil),
+			AdapterURL:    func(db.Contender) string { return srv.URL },
+			Validator:     validator,
+			VerdictEngine: verdict.NewEngine(nil),
+			RunnerMode:    "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		// Phase 1: persists target #1 under its stored URL, fails inserting target #2.
+		if err := r.ExecuteRun(context.Background(), runID); err == nil {
+			t.Fatal("expected phase 1 ExecuteRun to fail on simulated DB error")
+		}
+		if len(store.attempts) != 1 || store.attempts[0].TargetURL != storedURL1 {
+			t.Fatalf("phase 1 attempts = %+v, want 1 attempt with stored URL %q", store.attempts, storedURL1)
+		}
+
+		mu.Lock()
+		scrapedBeforeRetry := len(scrapedURLs)
+		mu.Unlock()
+
+		// Phase 2 (retry): must NOT re-scrape target #1 even though storedURL1 != normalized dispatch URL!
+		if err := r.ExecuteRun(context.Background(), runID); err != nil {
+			t.Fatalf("phase 2 ExecuteRun retry failed: %v", err)
+		}
+
+		mu.Lock()
+		retryScrapes := append([]string(nil), scrapedURLs[scrapedBeforeRetry:]...)
+		allScrapes := append([]string(nil), scrapedURLs...)
+		mu.Unlock()
+
+		if len(retryScrapes) != 1 || retryScrapes[0] != "https://two.example.com/Page" {
+			t.Fatalf("retry scraped URLs = %v, want strictly [https://two.example.com/Page]", retryScrapes)
+		}
+		if allScrapes[0] != "https://one.example.com/Article" {
+			t.Fatalf("phase 1 dispatched URL = %q, want normalized https://one.example.com/Article", allScrapes[0])
+		}
+		if len(store.attempts) != 2 {
+			t.Fatalf("total persisted attempts = %d, want strictly 2 (zero duplicates)", len(store.attempts))
+		}
+		if store.attempts[0].TargetURL != storedURL1 || store.attempts[1].TargetURL != storedURL2 {
+			t.Fatalf("persisted attempt TargetURLs = [%q, %q], want stored URLs [%q, %q]",
+				store.attempts[0].TargetURL, store.attempts[1].TargetURL, storedURL1, storedURL2)
+		}
+	})
+}
+
+type failingLiveEgressProxy struct {
+	err error
+}
+
+func (f failingLiveEgressProxy) RegisterSession(_ string) (string, func(), error) {
+	return "", nil, f.err
+}
+
+type failingResolver struct {
+	err error
+}
+
+func (f failingResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	return nil, f.err
 }

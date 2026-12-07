@@ -320,12 +320,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, upstreamP
 		upBufReader *bufio.Reader
 	)
 	if upstreamProxyURL != "" {
-		// Upstream residential proxies resolve target hostnames at their exit
-		// nodes by design for HTTPS CONNECT host:port tunnels; our pre-tunnel
-		// ssrf.Validator check above already enforces hostname normalization,
-		// restricted TLDs (.gov/.mil), blocklist, port 80/443, and local DNS
-		// public-IP validation before tunneling.
-		upConn, upBufReader, err = s.dialUpstreamConnect(r.Context(), upstreamProxyURL, normalizedHost, port)
+		// Pin the upstream proxy CONNECT target to a locally validated public IP
+		// so the upstream proxy never re-resolves DNS after validation; the
+		// adapter's tunneled TLS ClientHello still sends the original hostname SNI.
+		upConn, upBufReader, err = s.dialUpstreamConnectPinned(r.Context(), upstreamProxyURL, addrs, port)
 		if err != nil {
 			http.Error(w, "upstream proxy tunnel failed", http.StatusBadGateway)
 			return
@@ -397,10 +395,16 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 		return
 	}
 
+	hostHeader := target.Host
+	if (target.Scheme == "http" && target.Port != "" && target.Port != "80") ||
+		(target.Scheme == "https" && target.Port != "" && target.Port != "443") {
+		hostHeader = net.JoinHostPort(target.Host, target.Port)
+	}
+
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
 	outReq.URL = parsedTarget
-	outReq.Host = target.Host
+	outReq.Host = hostHeader
 	stripHopByHopHeaders(outReq.Header)
 
 	var tr *http.Transport
@@ -410,9 +414,17 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 			http.Error(w, "upstream proxy misconfigured", http.StatusBadGateway)
 			return
 		}
+		var tlsCfg *tls.Config
+		if strings.EqualFold(parsedTarget.Scheme, "https") {
+			tlsCfg = &tls.Config{
+				ServerName: target.Host,
+				MinVersion: tls.VersionTLS12,
+			}
+		}
 		tr = &http.Transport{
 			Proxy:              http.ProxyURL(parsedUpstream),
 			DialContext:        s.upstreamDialContext,
+			TLSClientConfig:    tlsCfg,
 			DisableKeepAlives:  true,
 			DisableCompression: true,
 		}
@@ -430,7 +442,53 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 	}
 	defer tr.CloseIdleConnections()
 
-	resp, err := tr.RoundTrip(outReq)
+	var resp *http.Response
+	if upstreamProxyURL != "" {
+		canRetryBody := r.Body == nil || r.Body == http.NoBody
+		var lastErr error
+		for i, ip := range addrs {
+			if valErr := ssrf.ValidateAddr(ip); valErr != nil {
+				http.Error(w, "destination blocked by SSRF policy", http.StatusForbidden)
+				return
+			}
+			pinnedHost := net.JoinHostPort(ip.String(), target.Port)
+			pinnedURL := *parsedTarget
+			pinnedURL.Host = pinnedHost
+			if strings.EqualFold(pinnedURL.Scheme, "http") {
+				// Go's net/http Request.WriteProxy overwrites the proxy request-URI host
+				// with req.Host unless URL.Opaque is set. Setting Opaque to "//<ip>:<port><path>"
+				// sends the pinned IP in the absolute-form proxy request line while keeping
+				// the original target hostname in the Host header.
+				escapedPath := pinnedURL.EscapedPath()
+				if escapedPath == "" {
+					escapedPath = "/"
+				}
+				pinnedURL.Opaque = "//" + pinnedHost + escapedPath
+			}
+
+			attemptReq := outReq
+			if i > 0 {
+				attemptReq = r.Clone(r.Context())
+				attemptReq.RequestURI = ""
+				stripHopByHopHeaders(attemptReq.Header)
+			}
+			attemptReq.URL = &pinnedURL
+			attemptReq.Host = hostHeader
+
+			resp, err = tr.RoundTrip(attemptReq)
+			if err == nil {
+				lastErr = nil
+				break
+			}
+			lastErr = err
+			if !canRetryBody {
+				break
+			}
+		}
+		err = lastErr
+	} else {
+		resp, err = tr.RoundTrip(outReq)
+	}
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
@@ -438,10 +496,19 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, upstreamProx
 	defer resp.Body.Close()
 
 	if isRedirectStatus(resp.StatusCode) {
-		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
-			if _, _, redirErr := s.validator.ResolveAndValidateRedirect(r.Context(), target.URL, loc, 1); redirErr != nil {
-				http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
-				return
+		locs := resp.Header.Values("Location")
+		if len(locs) > 1 {
+			http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
+			return
+		}
+		if len(locs) == 1 {
+			if loc := strings.TrimSpace(locs[0]); loc != "" {
+				validated, _, redirErr := s.validator.ResolveAndValidateRedirect(r.Context(), target.URL, loc, 1)
+				if redirErr != nil {
+					http.Error(w, "redirect destination blocked by SSRF policy", http.StatusForbidden)
+					return
+				}
+				resp.Header.Set("Location", validated.URL)
 			}
 		}
 	}
@@ -476,6 +543,27 @@ func (s *Server) dialPinned(ctx context.Context, network string, addrs []netip.A
 		return nil, lastErr
 	}
 	return nil, errors.New("egressproxy: no reachable validated IP addresses")
+}
+
+func (s *Server) dialUpstreamConnectPinned(ctx context.Context, upstreamProxyURL string, addrs []netip.Addr, targetPort string) (net.Conn, *bufio.Reader, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, s.dialTimeout)
+	defer cancel()
+
+	var lastErr error
+	for _, ip := range addrs {
+		if err := ssrf.ValidateAddr(ip); err != nil {
+			return nil, nil, err
+		}
+		conn, br, err := s.dialUpstreamConnect(dialCtx, upstreamProxyURL, ip.String(), targetPort)
+		if err == nil {
+			return conn, br, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, nil, lastErr
+	}
+	return nil, nil, errors.New("egressproxy: no reachable validated IP addresses")
 }
 
 func (s *Server) dialUpstreamConnect(ctx context.Context, upstreamProxyURL, targetHost, targetPort string) (net.Conn, *bufio.Reader, error) {
@@ -530,7 +618,11 @@ func (s *Server) dialUpstreamConnect(ctx context.Context, upstreamProxyURL, targ
 	}
 	sb.WriteString("\r\n")
 
-	_ = conn.SetDeadline(time.Now().Add(s.dialTimeout))
+	if dl, ok := dialCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(s.dialTimeout))
+	}
 	if _, err := io.WriteString(conn, sb.String()); err != nil {
 		_ = conn.Close()
 		return nil, nil, errors.New("egressproxy: write upstream CONNECT failed")
@@ -580,16 +672,7 @@ func stripHopByHopHeaders(h http.Header) {
 }
 
 func isRedirectStatus(code int) bool {
-	switch code {
-	case http.StatusMovedPermanently,
-		http.StatusFound,
-		http.StatusSeeOther,
-		http.StatusTemporaryRedirect,
-		http.StatusPermanentRedirect:
-		return true
-	default:
-		return false
-	}
+	return code >= 300 && code <= 399
 }
 
 func closeWrite(c net.Conn) {

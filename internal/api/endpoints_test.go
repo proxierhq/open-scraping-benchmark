@@ -327,7 +327,7 @@ func (f *fakeBenchStore) ListFlagsForAdmin(_ context.Context, status string, _ i
 	return out, nil
 }
 
-func (f *fakeBenchStore) ResolveFlag(_ context.Context, flagID int64, input db.ResolveFlagInput) (*db.FlaggedVerdict, error) {
+func (f *fakeBenchStore) ResolveFlag(_ context.Context, flagID int64, input db.ResolveFlagInput) (*db.AdminFlagItem, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	item, ok := f.flags[flagID]
@@ -340,15 +340,17 @@ func (f *fakeBenchStore) ResolveFlag(_ context.Context, flagID int64, input db.R
 	now := time.Now().UTC()
 	item.Status = input.Status
 	item.OverrideVerdict = input.OverrideVerdict
-	if input.ReviewerNote != nil {
-		trimmed := strings.TrimSpace(*input.ReviewerNote)
-		if trimmed != "" {
-			item.ReviewerNote = &trimmed
+	if input.SetReviewerNote || input.ReviewerNote != nil {
+		if input.ReviewerNote != nil {
+			trimmed := strings.TrimSpace(*input.ReviewerNote)
+			if trimmed != "" {
+				item.ReviewerNote = &trimmed
+			} else {
+				item.ReviewerNote = nil
+			}
 		} else {
 			item.ReviewerNote = nil
 		}
-	} else {
-		item.ReviewerNote = nil
 	}
 	if input.ResolvedBy != "" {
 		rb := input.ResolvedBy
@@ -361,7 +363,7 @@ func (f *fakeBenchStore) ResolveFlag(_ context.Context, flagID int64, input db.R
 	}
 	item.ScreenshotPinned = false
 	f.flags[flagID] = item
-	cp := item.FlaggedVerdict
+	cp := item
 	return &cp, nil
 }
 
@@ -952,7 +954,8 @@ func TestFlagsAndAdminInternalAPI(t *testing.T) {
 		t.Fatalf("overlong reviewer_note status = %d, want 400 (body=%s)", badResolveRec.Code, badResolveRec.Body.String())
 	}
 
-	// Admin PATCH /internal/v1/flags/1 resolves, overrides verdict, trims reviewer_note, and returns it.
+	// Admin PATCH /internal/v1/flags/1 resolves, overrides verdict, trims reviewer_note,
+	// and returns the full AdminFlagItem evidence projection.
 	override := "pass"
 	resolveRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
 		"status":           "resolved",
@@ -963,12 +966,49 @@ func TestFlagsAndAdminInternalAPI(t *testing.T) {
 	if resolveRec.Code != http.StatusOK {
 		t.Fatalf("admin resolve flag status = %d, want 200 (body=%s)", resolveRec.Code, resolveRec.Body.String())
 	}
-	var resolvedFlag db.FlaggedVerdict
+	var resolvedFlag db.AdminFlagItem
 	if err := json.Unmarshal(resolveRec.Body.Bytes(), &resolvedFlag); err != nil {
 		t.Fatalf("decode resolved flag: %v", err)
 	}
 	if resolvedFlag.ReviewerNote == nil || *resolvedFlag.ReviewerNote != "Verified real article rendered cleanly in screenshot." {
 		t.Fatalf("PATCH reviewer_note = %v, want trimmed note", resolvedFlag.ReviewerNote)
+	}
+	if resolvedFlag.JudgeModel == nil || *resolvedFlag.JudgeModel != "jev-1.14.0" {
+		t.Fatalf("PATCH judge_model = %v, want jev-1.14.0", resolvedFlag.JudgeModel)
+	}
+	if resolvedFlag.Confidence == nil || *resolvedFlag.Confidence != 0.91 {
+		t.Fatalf("PATCH confidence = %v, want 0.91", resolvedFlag.Confidence)
+	}
+	if resolvedFlag.TimingMS != 412 {
+		t.Fatalf("PATCH timing_ms = %d, want 412", resolvedFlag.TimingMS)
+	}
+	if resolvedFlag.PeakMemoryMB == nil || *resolvedFlag.PeakMemoryMB != 184.25 {
+		t.Fatalf("PATCH peak_memory_mb = %v, want 184.25", resolvedFlag.PeakMemoryMB)
+	}
+	if resolvedFlag.MemoryScope != "container_cgroup" {
+		t.Fatalf("PATCH memory_scope = %q, want container_cgroup", resolvedFlag.MemoryScope)
+	}
+	if resolvedFlag.VisibleTextSample == nil || *resolvedFlag.VisibleTextSample != "ADMIN_ONLY_VISIBLE_TEXT_EVIDENCE" {
+		t.Fatalf("PATCH visible_text_sample = %v, want ADMIN_ONLY_VISIBLE_TEXT_EVIDENCE", resolvedFlag.VisibleTextSample)
+	}
+	if resolvedFlag.Verdict != "pass" || resolvedFlag.VerdictSource != "admin_override" {
+		t.Fatalf("PATCH verdict/source = (%q, %q), want (pass, admin_override)", resolvedFlag.Verdict, resolvedFlag.VerdictSource)
+	}
+
+	// Second PATCH omitting reviewer_note MUST preserve the existing reviewer_note.
+	omitNoteRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
+		"status":      "resolved",
+		"resolved_by": "admin@proxier.com",
+	})
+	if omitNoteRec.Code != http.StatusOK {
+		t.Fatalf("PATCH omitting reviewer_note status = %d, want 200 (body=%s)", omitNoteRec.Code, omitNoteRec.Body.String())
+	}
+	var preservedFlag db.AdminFlagItem
+	if err := json.Unmarshal(omitNoteRec.Body.Bytes(), &preservedFlag); err != nil {
+		t.Fatalf("decode preserved flag: %v", err)
+	}
+	if preservedFlag.ReviewerNote == nil || *preservedFlag.ReviewerNote != "Verified real article rendered cleanly in screenshot." {
+		t.Fatalf("PATCH omitting reviewer_note cleared/changed note: got %v", preservedFlag.ReviewerNote)
 	}
 
 	// Subsequent GET /internal/v1/flags?status=resolved returns persisted reviewer_note + full evidence.
@@ -980,7 +1020,7 @@ func TestFlagsAndAdminInternalAPI(t *testing.T) {
 		t.Fatalf("GET resolved flags missing reviewer_note: %s", resolvedListRec.Body.String())
 	}
 
-	// Whitespace-only reviewer_note stores NULL (serialized as null).
+	// Explicit whitespace-only reviewer_note clears to NULL (serialized as null).
 	clearNoteRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
 		"status":        "dismissed",
 		"reviewer_note": "   \t\n  ",
@@ -991,6 +1031,27 @@ func TestFlagsAndAdminInternalAPI(t *testing.T) {
 	}
 	if !strings.Contains(clearNoteRec.Body.String(), `"reviewer_note":null`) {
 		t.Fatalf("whitespace reviewer_note did not store null: %s", clearNoteRec.Body.String())
+	}
+
+	// Set note again, then explicit JSON null clears it to NULL.
+	setAgainRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
+		"status":        "resolved",
+		"reviewer_note": "Temporary reviewer note",
+		"resolved_by":   "admin@proxier.com",
+	})
+	if setAgainRec.Code != http.StatusOK || !strings.Contains(setAgainRec.Body.String(), `"reviewer_note":"Temporary reviewer note"`) {
+		t.Fatalf("re-set reviewer_note failed: code=%d body=%s", setAgainRec.Code, setAgainRec.Body.String())
+	}
+	clearNullRec := doAdmin(http.MethodPatch, "/internal/v1/flags/1", map[string]any{
+		"status":        "dismissed",
+		"reviewer_note": nil,
+		"resolved_by":   "admin@proxier.com",
+	})
+	if clearNullRec.Code != http.StatusOK {
+		t.Fatalf("clear reviewer_note with null status = %d, want 200 (body=%s)", clearNullRec.Code, clearNullRec.Body.String())
+	}
+	if !strings.Contains(clearNullRec.Body.String(), `"reviewer_note":null`) {
+		t.Fatalf("explicit null reviewer_note did not clear to null: %s", clearNullRec.Body.String())
 	}
 
 	// Admin GET /internal/v1/runs exposes persisted attempt_count for both daily and live runs.

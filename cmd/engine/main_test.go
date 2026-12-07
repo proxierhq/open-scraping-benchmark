@@ -188,6 +188,8 @@ func TestIsLiveEgressProtected(t *testing.T) {
 		{name: "live mode rejects loopback IPv6", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "[::1]:9090"}, ep: ep, want: false},
 		{name: "live mode rejects localhost", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "localhost:9090"}, ep: ep, want: false},
 		{name: "live mode rejects unspecified bind", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "0.0.0.0:9090"}, ep: ep, want: false},
+		{name: "live mode rejects malformed port", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "engine:notaport"}, ep: ep, want: false},
+		{name: "live mode rejects zero port", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "engine:0"}, ep: ep, want: false},
 		{name: "live mode accepts internal container DNS addr", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "engine:9090"}, ep: ep, want: true},
 		{name: "live mode accepts private bridge IP", cfg: config.Config{RunnerMode: "live", EgressProxyAdvertiseAddr: "172.20.0.2:9090"}, ep: ep, want: true},
 	}
@@ -219,4 +221,103 @@ func TestBuildRunnerOptionsWiresValidatorAndEgressProxy(t *testing.T) {
 	if opts.LiveEgressProxy != ep {
 		t.Fatalf("opts.LiveEgressProxy = %v, want %v", opts.LiveEgressProxy, ep)
 	}
+}
+
+func TestStartEgressProxyFailsClosedInLiveModeOnMissingOrInvalidConfig(t *testing.T) {
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{})
+
+	badCases := []struct {
+		name string
+		cfg  config.Config
+	}{
+		{
+			name: "missing bind addr",
+			cfg: config.Config{
+				RunnerMode:               "live",
+				EgressProxyBindAddr:      "",
+				EgressProxyAdvertiseAddr: "engine:9090",
+			},
+		},
+		{
+			name: "missing advertise addr",
+			cfg: config.Config{
+				RunnerMode:               "live",
+				EgressProxyBindAddr:      "127.0.0.1:0",
+				EgressProxyAdvertiseAddr: "",
+			},
+		},
+		{
+			name: "loopback advertise addr",
+			cfg: config.Config{
+				RunnerMode:               "live",
+				EgressProxyBindAddr:      "127.0.0.1:0",
+				EgressProxyAdvertiseAddr: "127.0.0.1:9090",
+			},
+		},
+		{
+			name: "localhost advertise addr",
+			cfg: config.Config{
+				RunnerMode:               "live",
+				EgressProxyBindAddr:      "127.0.0.1:0",
+				EgressProxyAdvertiseAddr: "localhost:9090",
+			},
+		},
+		{
+			name: "malformed advertise addr",
+			cfg: config.Config{
+				RunnerMode:               "live",
+				EgressProxyBindAddr:      "127.0.0.1:0",
+				EgressProxyAdvertiseAddr: "engine-without-port",
+			},
+		},
+		{
+			name: "unspecified advertise addr",
+			cfg: config.Config{
+				RunnerMode:               "live",
+				EgressProxyBindAddr:      "127.0.0.1:0",
+				EgressProxyAdvertiseAddr: "0.0.0.0:9090",
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, err := startEgressProxy(tc.cfg, validator, nil)
+			if err == nil {
+				if ep != nil {
+					_ = ep.Close(context.Background())
+				}
+				t.Fatalf("startEgressProxy(%s) unexpectedly succeeded", tc.name)
+			}
+		})
+	}
+
+	t.Run("valid live egress config starts cleanly", func(t *testing.T) {
+		ep, err := startEgressProxy(config.Config{
+			RunnerMode:               "live",
+			EgressProxyBindAddr:      "127.0.0.1:0",
+			EgressProxyAdvertiseAddr: "engine:9090",
+		}, validator, nil)
+		if err != nil {
+			t.Fatalf("startEgressProxy(valid live): %v", err)
+		}
+		defer func() { _ = ep.Close(context.Background()) }()
+		if ep == nil || ep.Addr() != "engine:9090" {
+			t.Fatalf("ep.Addr() = %q, want engine:9090", ep.Addr())
+		}
+	})
+
+	t.Run("mock mode succeeds without advertise addr", func(t *testing.T) {
+		ep, err := startEgressProxy(config.Config{
+			RunnerMode:          "mock",
+			EgressProxyBindAddr: "127.0.0.1:0",
+		}, validator, nil)
+		if err != nil {
+			t.Fatalf("startEgressProxy(mock): %v", err)
+		}
+		defer func() { _ = ep.Close(context.Background()) }()
+		if ep == nil {
+			t.Fatal("expected egress proxy server in mock mode when bind addr is set")
+		}
+	})
 }

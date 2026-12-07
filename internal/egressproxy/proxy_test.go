@@ -252,7 +252,18 @@ func TestEgressProxyTunnelsToUpstreamProxyWithoutLeakingCredentials(t *testing.T
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(upstreamUser+":"+upstreamPass))
 
 	// Local TLS origin bound strictly to 127.0.0.1.
+	var (
+		originMu      sync.Mutex
+		gotOriginHost string
+		gotOriginSNI  string
+	)
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originMu.Lock()
+		gotOriginHost = r.Host
+		if r.TLS != nil {
+			gotOriginSNI = r.TLS.ServerName
+		}
+		originMu.Unlock()
 		_, _ = io.WriteString(w, "via-upstream-ok")
 	}))
 	defer origin.Close()
@@ -364,8 +375,148 @@ func TestEgressProxyTunnelsToUpstreamProxyWithoutLeakingCredentials(t *testing.T
 	if gotUpstreamAuth != wantAuth {
 		t.Errorf("upstream Proxy-Authorization mismatch")
 	}
-	if gotTarget != "public.example.com:443" {
-		t.Errorf("upstream CONNECT target = %q, want public.example.com:443", gotTarget)
+	if gotTarget != "93.184.216.34:443" {
+		t.Errorf("upstream CONNECT target = %q, want pinned IP 93.184.216.34:443", gotTarget)
+	}
+
+	originMu.Lock()
+	defer originMu.Unlock()
+	if gotOriginHost != "public.example.com" {
+		t.Errorf("origin Host header = %q, want public.example.com", gotOriginHost)
+	}
+	if gotOriginSNI != "public.example.com" {
+		t.Errorf("origin TLS SNI = %q, want public.example.com", gotOriginSNI)
+	}
+}
+
+func TestEgressProxyPinsValidatedIPForPlainHTTPViaUpstreamProxy(t *testing.T) {
+	const upstreamUser = "acct-session-http123"
+	const upstreamPass = "super_secret_http_password"
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(upstreamUser+":"+upstreamPass))
+
+	// Use a raw TCP listener on 127.0.0.1 so we can inspect the exact wire
+	// request line AND Host header without net/http.ReadRequest overwriting r.Host
+	// with r.URL.Host for absolute-form proxy requests (RFC 7230 §5.3).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock upstream proxy: %v", err)
+	}
+	defer ln.Close()
+
+	var (
+		mu              sync.Mutex
+		gotRequestLine  string
+		gotUpstreamAuth string
+		gotWireHostHdr  string
+	)
+	doneSrv := make(chan struct{})
+	go func() {
+		defer close(doneSrv)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		br := bufio.NewReader(conn)
+		reqLine, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		var authHdr, hostHdr string
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				break
+			}
+			k, v, ok := strings.Cut(trimmed, ":")
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "proxy-authorization":
+				authHdr = strings.TrimSpace(v)
+			case "host":
+				hostHdr = strings.TrimSpace(v)
+			}
+		}
+		mu.Lock()
+		gotRequestLine = strings.TrimRight(reqLine, "\r\n")
+		gotUpstreamAuth = authHdr
+		gotWireHostHdr = hostHdr
+		mu.Unlock()
+
+		if authHdr != wantAuth {
+			_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		body := "via-upstream-http-ok"
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 20\r\nConnection: close\r\n\r\n"+body)
+	}()
+
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+		Resolver: staticResolver{
+			ips: map[string][]net.IPAddr{
+				"public.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+			},
+		},
+	})
+
+	egressSrv, err := NewServer(Options{
+		Validator:          validator,
+		RequireSessionAuth: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = egressSrv.Close(context.Background()) }()
+
+	upstreamURL := "http://" + upstreamUser + ":" + upstreamPass + "@" + ln.Addr().String()
+
+	sessionProxyURL, cleanup, err := egressSrv.RegisterSession(upstreamURL)
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	defer cleanup()
+
+	if strings.Contains(sessionProxyURL, upstreamUser) || strings.Contains(sessionProxyURL, upstreamPass) {
+		t.Fatalf("session proxy URL leaked upstream credentials: %q", sessionProxyURL)
+	}
+
+	parsedSession, _ := url.Parse(sessionProxyURL)
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(parsedSession)},
+	}
+	resp, err := client.Get("http://public.example.com/articles/1?page=2")
+	if err != nil {
+		t.Fatalf("HTTP GET via egress->upstream proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "via-upstream-http-ok" {
+		t.Fatalf("response = (%d, %q), want (200, via-upstream-http-ok)", resp.StatusCode, string(body))
+	}
+	<-doneSrv
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotUpstreamAuth != wantAuth {
+		t.Errorf("upstream Proxy-Authorization mismatch")
+	}
+	wantReqLine := "GET http://93.184.216.34:80/articles/1?page=2 HTTP/1.1"
+	if gotRequestLine != wantReqLine {
+		t.Errorf("upstream HTTP request line = %q, want %q", gotRequestLine, wantReqLine)
+	}
+	if gotWireHostHdr != "public.example.com" {
+		t.Errorf("upstream HTTP wire Host header = %q, want preserved public.example.com", gotWireHostHdr)
 	}
 }
 
@@ -572,8 +723,116 @@ func TestEgressProxyBlocksRedirectsToBlocklistedAndDisallowedDestinations(t *tes
 		t.Fatalf("upstream CONNECT count = %d (%v), want strictly 2 (initial start.example.com only)", len(upstreamTargets), upstreamTargets)
 	}
 	for _, target := range upstreamTargets {
-		if target != "start.example.com:443" {
-			t.Errorf("upstream proxy received forbidden CONNECT target %q", target)
+		if target != "93.184.216.34:443" {
+			t.Errorf("upstream proxy received unexpected CONNECT target %q, want pinned IP 93.184.216.34:443", target)
 		}
 	}
+}
+
+func TestEgressProxyBlocks300AndDuplicateLocationHeaders(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		statusCode  int
+		locationHdr []string
+	)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		code := statusCode
+		locs := append([]string(nil), locationHdr...)
+		mu.Unlock()
+		for _, loc := range locs {
+			w.Header().Add("Location", loc)
+		}
+		w.WriteHeader(code)
+	}))
+	defer origin.Close()
+	originAddr := strings.TrimPrefix(origin.URL, "http://")
+
+	validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+		Resolver: staticResolver{
+			ips: map[string][]net.IPAddr{
+				"start.example.com":   {{IP: net.ParseIP("93.184.216.34")}},
+				"private.example.com": {{IP: net.ParseIP("10.0.0.5")}},
+			},
+		},
+	})
+
+	proxySrv, err := NewServer(Options{
+		Validator:          validator,
+		RequireSessionAuth: false,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "93.184.216.34:80" {
+				return (&net.Dialer{}).DialContext(ctx, network, originAddr)
+			}
+			return nil, errors.New("unexpected dial: " + addr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	proxyAddr, err := proxySrv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = proxySrv.Close(context.Background()) }()
+
+	parsedProxy, _ := url.Parse("http://" + proxyAddr)
+	noFollowClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	t.Run("HTTP 300 with blocked Location is rejected with 403", func(t *testing.T) {
+		mu.Lock()
+		statusCode = http.StatusMultipleChoices
+		locationHdr = []string{"http://169.254.169.254/latest/meta-data/"}
+		mu.Unlock()
+
+		resp, err := noFollowClient.Get("http://start.example.com/choices")
+		if err != nil {
+			t.Fatalf("GET 300: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("HTTP 300 blocked Location status = %d, want 403", resp.StatusCode)
+		}
+	})
+
+	t.Run("duplicate Location headers on 3xx are rejected with 403", func(t *testing.T) {
+		mu.Lock()
+		statusCode = http.StatusFound
+		locationHdr = []string{"http://start.example.com/ok", "http://169.254.169.254/latest/meta-data/"}
+		mu.Unlock()
+
+		resp, err := noFollowClient.Get("http://start.example.com/dup-loc")
+		if err != nil {
+			t.Fatalf("GET duplicate Location: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("duplicate Location status = %d, want 403", resp.StatusCode)
+		}
+	})
+
+	t.Run("HTTP 300 with allowed Location normalizes and forwards single Location header", func(t *testing.T) {
+		mu.Lock()
+		statusCode = http.StatusMultipleChoices
+		locationHdr = []string{"/safe-choice#frag"}
+		mu.Unlock()
+
+		resp, err := noFollowClient.Get("http://start.example.com/choices")
+		if err != nil {
+			t.Fatalf("GET 300 allowed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusMultipleChoices {
+			t.Fatalf("HTTP 300 allowed Location status = %d, want 300", resp.StatusCode)
+		}
+		if got := resp.Header.Values("Location"); len(got) != 1 || got[0] != "http://start.example.com/safe-choice" {
+			t.Fatalf("forwarded Location headers = %v, want [http://start.example.com/safe-choice]", got)
+		}
+	})
 }

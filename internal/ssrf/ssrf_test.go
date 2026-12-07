@@ -575,12 +575,21 @@ func TestValidatorPostDNSGuard(t *testing.T) {
 		}
 	})
 
-	t.Run("DNS error rejected", func(t *testing.T) {
+	t.Run("DNS error rejected and preserves underlying resolver error", func(t *testing.T) {
+		cause := &net.DNSError{Err: "i/o timeout", Name: "public.example.com", IsTimeout: true}
 		vErr := NewValidator(ValidatorOptions{
-			Resolver: fakeResolver{err: errors.New("SERVFAIL")},
+			Resolver: fakeResolver{err: cause},
 		})
-		if _, _, err := vErr.ValidateURL(ctx, "https://public.example.com/"); !errors.Is(err, ErrDNSResolutionFailed) {
+		_, _, err := vErr.ValidateURL(ctx, "https://public.example.com/")
+		if !errors.Is(err, ErrDNSResolutionFailed) {
 			t.Fatalf("ValidateURL(dns err) error = %v, want ErrDNSResolutionFailed", err)
+		}
+		if !errors.Is(err, cause) {
+			t.Fatalf("ValidateURL(dns err) did not preserve underlying resolver error: %v", err)
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("ValidateURL(dns err) did not preserve net.Error timeout: %v", err)
 		}
 	})
 }

@@ -633,12 +633,14 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	}
 
 	// Resolve flag1 with admin override ("blocked" -> "pass") and reviewer_note -> att1 stays pinned because flag2 is open,
-	// AND bench.run_contender_rollups updates atomically so unfiltered and filtered leaderboard + history agree!
+	// AND bench.run_contender_rollups updates atomically so unfiltered and filtered leaderboard + history agree,
+	// AND ResolveFlag returns the full AdminFlagItem evidence projection!
 	overridePass := "pass"
 	rawReviewerNote := "  Verified screenshot shows full article content.  "
 	resolvedFlag1, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
 		Status:          "resolved",
 		OverrideVerdict: &overridePass,
+		SetReviewerNote: true,
 		ReviewerNote:    &rawReviewerNote,
 		ResolvedBy:      "admin@proxier.com",
 	})
@@ -648,10 +650,66 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if resolvedFlag1.ReviewerNote == nil || *resolvedFlag1.ReviewerNote != "Verified screenshot shows full article content." {
 		t.Fatalf("ResolveFlag #1 reviewer_note = %v, want trimmed note", resolvedFlag1.ReviewerNote)
 	}
+	if resolvedFlag1.JudgeModel == nil || *resolvedFlag1.JudgeModel != judgeModel {
+		t.Fatalf("ResolveFlag #1 judge_model = %v, want %q", resolvedFlag1.JudgeModel, judgeModel)
+	}
+	if resolvedFlag1.Confidence == nil || *resolvedFlag1.Confidence != confidence {
+		t.Fatalf("ResolveFlag #1 confidence = %v, want %v", resolvedFlag1.Confidence, confidence)
+	}
+	if resolvedFlag1.TimingMS != 350 {
+		t.Fatalf("ResolveFlag #1 timing_ms = %d, want 350", resolvedFlag1.TimingMS)
+	}
+	if resolvedFlag1.PeakMemoryMB == nil || *resolvedFlag1.PeakMemoryMB != memVal {
+		t.Fatalf("ResolveFlag #1 peak_memory_mb = %v, want %v", resolvedFlag1.PeakMemoryMB, memVal)
+	}
+	if resolvedFlag1.MemoryScope != "container_cgroup" {
+		t.Fatalf("ResolveFlag #1 memory_scope = %q, want container_cgroup", resolvedFlag1.MemoryScope)
+	}
+	if resolvedFlag1.VisibleTextSample == nil || len(*resolvedFlag1.VisibleTextSample) != 500 {
+		t.Fatalf("ResolveFlag #1 visible_text_sample = %v, want 500-rune sample", resolvedFlag1.VisibleTextSample)
+	}
+	if resolvedFlag1.Verdict != "pass" || resolvedFlag1.VerdictSource != "admin_override" || !resolvedFlag1.ScreenshotPinned {
+		t.Fatalf("ResolveFlag #1 verdict/source/pinned = (%q, %q, %v), want (pass, admin_override, true)",
+			resolvedFlag1.Verdict, resolvedFlag1.VerdictSource, resolvedFlag1.ScreenshotPinned)
+	}
+	if resolvedFlag1.ScreenshotURL == nil || !strings.HasSuffix(*resolvedFlag1.ScreenshotURL, pinnedBlobID+".webp") {
+		t.Fatalf("ResolveFlag #1 screenshot_url = %v, want path ending with %s.webp", resolvedFlag1.ScreenshotURL, pinnedBlobID)
+	}
+
+	// Second ResolveFlag omitting reviewer_note (SetReviewerNote == false, ReviewerNote == nil) MUST preserve existing reviewer_note!
+	preservedFlag1, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
+		Status:          "resolved",
+		OverrideVerdict: &overridePass,
+		SetReviewerNote: false,
+		ReviewerNote:    nil,
+		ResolvedBy:      "admin@proxier.com",
+	})
+	if err != nil {
+		t.Fatalf("ResolveFlag #1 omit reviewer_note: %v", err)
+	}
+	if preservedFlag1.ReviewerNote == nil || *preservedFlag1.ReviewerNote != "Verified screenshot shows full article content." {
+		t.Fatalf("ResolveFlag omitting reviewer_note changed note to %v", preservedFlag1.ReviewerNote)
+	}
+
 	resolvedAdminFlags, err := store.ListFlagsForAdmin(ctx, "resolved", 10)
 	if err != nil || len(resolvedAdminFlags) != 1 || resolvedAdminFlags[0].ReviewerNote == nil ||
 		*resolvedAdminFlags[0].ReviewerNote != "Verified screenshot shows full article content." {
 		t.Fatalf("ListFlagsForAdmin(resolved) reviewer_note mismatch: (%+v, %v)", resolvedAdminFlags, err)
+	}
+
+	// Explicit null clear (SetReviewerNote == true, ReviewerNote == nil) clears reviewer_note to NULL.
+	clearedNullFlag1, err := store.ResolveFlag(ctx, flag1.ID, db.ResolveFlagInput{
+		Status:          "resolved",
+		OverrideVerdict: &overridePass,
+		SetReviewerNote: true,
+		ReviewerNote:    nil,
+		ResolvedBy:      "admin@proxier.com",
+	})
+	if err != nil {
+		t.Fatalf("ResolveFlag #1 explicit null clear: %v", err)
+	}
+	if clearedNullFlag1.ReviewerNote != nil {
+		t.Fatalf("ResolveFlag explicit null clear reviewer_note = %v, want nil", clearedNullFlag1.ReviewerNote)
 	}
 	var verdictAfter, sourceAfter string
 	var pinnedAfterFirst bool
@@ -710,19 +768,23 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("history mismatch after verdict override: unfiltered=%+v filtered=%+v", uHist, fHist)
 	}
 
-	// Dismiss flag2 (last open flag) with whitespace-only reviewer_note -> stores NULL,
-	// att1 unpins and janitor sweep #2 deletes pinnedBlobID!
+	// Dismiss flag2 (last open flag) with explicit whitespace-only reviewer_note -> stores NULL,
+	// att1 unpins (reflected directly on returned AdminFlagItem) and janitor sweep #2 deletes pinnedBlobID!
 	blankReviewerNote := "   \t\n  "
 	dismissedFlag2, err := store.ResolveFlag(ctx, flag2.ID, db.ResolveFlagInput{
-		Status:       "dismissed",
-		ReviewerNote: &blankReviewerNote,
-		ResolvedBy:   "admin@proxier.com",
+		Status:          "dismissed",
+		SetReviewerNote: true,
+		ReviewerNote:    &blankReviewerNote,
+		ResolvedBy:      "admin@proxier.com",
 	})
 	if err != nil {
 		t.Fatalf("ResolveFlag #2: %v", err)
 	}
 	if dismissedFlag2.ReviewerNote != nil {
 		t.Fatalf("ResolveFlag #2 whitespace reviewer_note = %v, want nil", dismissedFlag2.ReviewerNote)
+	}
+	if dismissedFlag2.ScreenshotPinned {
+		t.Fatal("ResolveFlag #2 returned ScreenshotPinned=true, want false once all open flags are closed")
 	}
 	var pinnedAfterAll bool
 	if err := pool.QueryRow(ctx, `SELECT screenshot_pinned FROM bench.attempts WHERE id = $1`, att1ID).Scan(&pinnedAfterAll); err != nil {
