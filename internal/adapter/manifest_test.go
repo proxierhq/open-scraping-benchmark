@@ -33,12 +33,18 @@ type composeService struct {
 	PIDsLimit     string
 	HasPorts      bool
 	Networks      []string
+	Environment   map[string]string
+}
+
+type composeNetwork struct {
+	Name     string
+	Internal bool
 }
 
 type composeManifest struct {
 	Name     string
 	Services map[string]*composeService
-	Networks map[string]string
+	Networks map[string]*composeNetwork
 }
 
 func repoRoot(t *testing.T) string {
@@ -61,7 +67,7 @@ func parseComposeManifest(t *testing.T, path string) *composeManifest {
 
 	m := &composeManifest{
 		Services: map[string]*composeService{},
-		Networks: map[string]string{},
+		Networks: map[string]*composeNetwork{},
 	}
 
 	section := ""
@@ -118,7 +124,10 @@ func parseComposeManifest(t *testing.T, path string) *composeManifest {
 				if _, exists := m.Services[svcName]; exists {
 					t.Fatalf("%s:%d duplicate service %q", path, lineNo, svcName)
 				}
-				curSvc = &composeService{Name: svcName}
+				curSvc = &composeService{
+					Name:        svcName,
+					Environment: map[string]string{},
+				}
 				m.Services[svcName] = curSvc
 				subSection = ""
 				continue
@@ -167,6 +176,12 @@ func parseComposeManifest(t *testing.T, path string) *composeManifest {
 					case "dockerfile":
 						curSvc.Dockerfile = val
 					}
+				case "environment":
+					key, val, ok := strings.Cut(trimmed, ":")
+					if !ok {
+						t.Fatalf("%s:%d invalid environment property: %q", path, lineNo, trimmed)
+					}
+					curSvc.Environment[strings.TrimSpace(key)] = strings.Trim(strings.TrimSpace(val), `"'`)
 				case "networks":
 					if strings.HasPrefix(trimmed, "- ") {
 						curSvc.Networks = append(curSvc.Networks, strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
@@ -183,11 +198,18 @@ func parseComposeManifest(t *testing.T, path string) *composeManifest {
 					t.Fatalf("%s:%d invalid network entry: %q", path, lineNo, trimmed)
 				}
 				curNet = strings.TrimSpace(key)
-				m.Networks[curNet] = curNet
+				m.Networks[curNet] = &composeNetwork{Name: curNet}
 			} else if indent == 4 && curNet != "" {
 				key, val, ok := strings.Cut(trimmed, ":")
-				if ok && strings.TrimSpace(key) == "name" {
-					m.Networks[curNet] = strings.Trim(strings.TrimSpace(val), `"'`)
+				if ok {
+					k := strings.TrimSpace(key)
+					v := strings.Trim(strings.TrimSpace(val), `"'`)
+					switch k {
+					case "name":
+						m.Networks[curNet].Name = v
+					case "internal":
+						m.Networks[curNet].Internal = strings.EqualFold(v, "true")
+					}
 				}
 			}
 		}
@@ -221,6 +243,12 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 	}
 	if _, ok := compose.Networks["proxier-adapters-net"]; !ok {
 		t.Errorf("compose.adapters.yaml missing network proxier-adapters-net")
+	}
+	fcInternalNet, ok := compose.Networks["proxier-firecrawl-internal"]
+	if !ok {
+		t.Errorf("compose.adapters.yaml missing network proxier-firecrawl-internal")
+	} else if !fcInternalNet.Internal {
+		t.Errorf("proxier-firecrawl-internal must set internal: true to air-gap Firecrawl sidecars")
 	}
 
 	// Verify every contender has Dockerfile, entrypoint, deps, Xvfb alignment, and compose service.
@@ -379,15 +407,16 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		t.Errorf("expected at least one workflow file in .github/workflows")
 	}
 
-	// Verify all required self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names
-	// and never reference anonymous-denied GHCR images.
-	for _, sidecar := range []string{
-		"firecrawl-api",
-		"firecrawl-playwright",
-		"firecrawl-redis",
-		"firecrawl-rabbitmq",
-		"firecrawl-nuq-postgres",
-	} {
+	// Verify all required self-hosted Firecrawl sidecars exist with proxier-firecrawl-* container names,
+	// never reference anonymous-denied GHCR images, and are strictly air-gapped on proxier-firecrawl-internal.
+	firecrawlSidecars := map[string]bool{
+		"firecrawl-api":          true,
+		"firecrawl-playwright":   true,
+		"firecrawl-redis":        true,
+		"firecrawl-rabbitmq":     true,
+		"firecrawl-nuq-postgres": true,
+	}
+	for sidecar := range firecrawlSidecars {
 		svc, ok := compose.Services[sidecar]
 		if !ok {
 			t.Errorf("compose.adapters.yaml missing Firecrawl sidecar %q", sidecar)
@@ -398,6 +427,52 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		}
 		if strings.Contains(svc.Image, "ghcr.io/mendableai/") {
 			t.Errorf("sidecar %s image %q uses anonymous-denied GHCR registry", sidecar, svc.Image)
+		}
+		if len(svc.Networks) != 1 || svc.Networks[0] != "proxier-firecrawl-internal" {
+			t.Errorf("sidecar %s networks = %v, want strictly [proxier-firecrawl-internal]", sidecar, svc.Networks)
+		}
+	}
+
+	// Verify per-service Firecrawl proxy gateway wiring on adapter-firecrawl, firecrawl-api, and firecrawl-playwright.
+	if fcAdapter := compose.Services["adapter-firecrawl"]; fcAdapter != nil {
+		hasAdaptersNet, hasInternalNet := false, false
+		for _, n := range fcAdapter.Networks {
+			if n == "proxier-adapters-net" {
+				hasAdaptersNet = true
+			}
+			if n == "proxier-firecrawl-internal" {
+				hasInternalNet = true
+			}
+		}
+		if !hasAdaptersNet || !hasInternalNet {
+			t.Errorf("adapter-firecrawl must attach to both proxier-adapters-net and proxier-firecrawl-internal, got %v", fcAdapter.Networks)
+		}
+		if fcAdapter.Environment["FIRECRAWL_PROXY_GATEWAY_BIND_ADDR"] == "" {
+			t.Errorf("adapter-firecrawl missing FIRECRAWL_PROXY_GATEWAY_BIND_ADDR")
+		}
+		if _, hasToken := fcAdapter.Environment["FIRECRAWL_PROXY_GATEWAY_TOKEN"]; !hasToken {
+			t.Errorf("adapter-firecrawl missing FIRECRAWL_PROXY_GATEWAY_TOKEN")
+		}
+		if _, hasExternal := fcAdapter.Environment["FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL"]; !hasExternal {
+			t.Errorf("adapter-firecrawl missing FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL")
+		}
+	}
+	for _, clientSvcName := range []string{"firecrawl-api", "firecrawl-playwright"} {
+		clientSvc := compose.Services[clientSvcName]
+		if clientSvc == nil {
+			continue
+		}
+		wantProxy := "${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}"
+		if clientSvc.Environment["PROXY_SERVER"] != wantProxy {
+			t.Errorf("%s PROXY_SERVER = %q, want %q", clientSvcName, clientSvc.Environment["PROXY_SERVER"], wantProxy)
+		}
+		if !strings.Contains(clientSvc.Environment["PROXY_PASSWORD"], "FIRECRAWL_PROXY_GATEWAY_TOKEN") {
+			t.Errorf("%s PROXY_PASSWORD = %q must pair with FIRECRAWL_PROXY_GATEWAY_TOKEN", clientSvcName, clientSvc.Environment["PROXY_PASSWORD"])
+		}
+	}
+	if fcAPI := compose.Services["firecrawl-api"]; fcAPI != nil {
+		if fcAPI.Environment["ALLOW_LOCAL_WEBHOOKS"] != "true" {
+			t.Errorf("firecrawl-api ALLOW_LOCAL_WEBHOOKS = %q, want \"true\"", fcAPI.Environment["ALLOW_LOCAL_WEBHOOKS"])
 		}
 	}
 
@@ -417,6 +492,9 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 		}
 		if svc.PIDsLimit == "" {
 			t.Errorf("service %s missing pids_limit cap", name)
+		}
+		if firecrawlSidecars[name] {
+			continue
 		}
 		onPrivateNet := false
 		for _, n := range svc.Networks {
@@ -447,8 +525,7 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read compose.adapters.yaml: %v", err)
 	}
-	composeRaw := string(composeRawBytes)
-	composeLower := strings.ToLower(composeRaw)
+	composeLower := strings.ToLower(string(composeRawBytes))
 	for _, disallowed := range []string{
 		"\n    ports:",
 		"env_file:",
@@ -459,16 +536,6 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 	} {
 		if strings.Contains(composeLower, disallowed) {
 			t.Errorf("compose.adapters.yaml contains disallowed directive %q", disallowed)
-		}
-	}
-	for _, required := range []string{
-		"FIRECRAWL_PROXY_GATEWAY_BIND_ADDR:",
-		"FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL:",
-		"PROXY_SERVER: \"${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}\"",
-		"ALLOW_LOCAL_WEBHOOKS: \"true\"",
-	} {
-		if !strings.Contains(composeRaw, required) {
-			t.Errorf("compose.adapters.yaml missing required Firecrawl proxy wiring %q", required)
 		}
 	}
 }

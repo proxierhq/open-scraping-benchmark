@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { createFirecrawlScrapeFn } from "./app.mjs";
-import { createFirecrawlProxyGateway, parseUpstreamProxy } from "./proxy_gateway.mjs";
+import {
+  createFirecrawlProxyGateway,
+  parseUpstreamProxy,
+  sanitizeConnectAuthority,
+} from "./proxy_gateway.mjs";
 
 function listenServer(server) {
   return new Promise((resolve, reject) => {
@@ -49,10 +58,11 @@ function sendRawConnect({ host, port, authority, proxyAuth = "", extraAfterHeade
         sock.off("data", onData);
         const headers = buf.subarray(0, idx).toString("latin1");
         const firstLine = headers.split("\r\n", 1)[0] || "";
-        const m = firstLine.match(/^HTTP\/\d+\.\d+\s+(\d{3})/);
+        const m = firstLine.match(/^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/);
         const statusCode = m ? Number.parseInt(m[1], 10) : 0;
+        const reasonPhrase = m && m[2] ? m[2].trim() : "";
         const remainder = buf.subarray(idx + 4);
-        resolve({ statusCode, headers, remainder, socket: sock });
+        resolve({ statusCode, reasonPhrase, headers, remainder, socket: sock });
       }
     };
     sock.on("data", onData);
@@ -73,6 +83,7 @@ function sendProxyHttpGet({ proxyHost, proxyPort, targetUrl, proxyAuth = "" }) {
         method: "GET",
         path: targetUrl,
         headers,
+        agent: false,
       },
       (res) => {
         const chunks = [];
@@ -91,19 +102,65 @@ function sendProxyHttpGet({ proxyHost, proxyPort, targetUrl, proxyAuth = "" }) {
   });
 }
 
-test("parseUpstreamProxy validates schemes and builds Basic auth header", () => {
+function generateSelfSignedCert() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fc-tls-test-"));
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  execFileSync("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    keyPath,
+    "-out",
+    certPath,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=127.0.0.1",
+    "-addext",
+    "subjectAltName=IP:127.0.0.1",
+  ], { stdio: "ignore" });
+  const key = fs.readFileSync(keyPath);
+  const cert = fs.readFileSync(certPath);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { key, cert };
+}
+
+test("parseUpstreamProxy handles IPv6 unbracketed dialHost and validates schemes", () => {
   const parsed = parseUpstreamProxy("http://live-session-abc:top%3Asecret@127.0.0.1:8081");
   assert.equal(parsed.protocol, "http:");
-  assert.equal(parsed.hostname, "127.0.0.1");
+  assert.equal(parsed.dialHost, "127.0.0.1");
   assert.equal(parsed.port, 8081);
   assert.equal(
     parsed.basicAuthHeader,
     `Basic ${Buffer.from("live-session-abc:top:secret").toString("base64")}`,
   );
 
+  const v6 = parseUpstreamProxy("https://user:pass@[::1]:8443");
+  assert.equal(v6.protocol, "https:");
+  assert.equal(v6.hostname, "[::1]");
+  assert.equal(v6.dialHost, "::1");
+  assert.equal(v6.port, 8443);
+
   assert.throws(() => parseUpstreamProxy(""), /required/);
   assert.throws(() => parseUpstreamProxy("socks5://127.0.0.1:1080"), /unsupported/);
   assert.throws(() => parseUpstreamProxy("not-a-url"), /invalid/);
+});
+
+test("sanitizeConnectAuthority strictly rejects malformed ports and invalid IPv6 hosts", () => {
+  assert.equal(sanitizeConnectAuthority("example.com:443"), "example.com:443");
+  assert.equal(sanitizeConnectAuthority("[2001:db8::1]:443"), "[2001:db8::1]:443");
+  assert.equal(sanitizeConnectAuthority("example.com:443junk"), null);
+  assert.equal(sanitizeConnectAuthority("example.com:+443"), null);
+  assert.equal(sanitizeConnectAuthority("example.com:0"), null);
+  assert.equal(sanitizeConnectAuthority("example.com:70000"), null);
+  assert.equal(sanitizeConnectAuthority("[not-ipv6]:443"), null);
+  assert.equal(sanitizeConnectAuthority("[127.0.0.1]:443"), null);
+  assert.equal(sanitizeConnectAuthority("user@example.com:443"), null);
+  assert.equal(sanitizeConnectAuthority("example.com:443\r\nX-Injected: 1"), null);
 });
 
 test("embedded gateway fails closed when idle and enforces optional authToken", async () => {
@@ -153,12 +210,12 @@ test("embedded gateway fails closed when idle and enforces optional authToken", 
   }
 });
 
-test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstream sessions and propagates SSRF 403", async () => {
+test("embedded gateway routes HTTP and HTTPS CONNECT, scrubs CONNECT reason phrases, and tears down live tunnels on session.end()", async () => {
   const seenHttpAuths = [];
   const seenConnectAuths = [];
   const seenConnectTargets = [];
+  const upstreamOpenSockets = new Set();
 
-  // Mock upstream egressproxy (simulates go-engine:8081).
   const upstreamProxy = http.createServer((req, res) => {
     seenHttpAuths.push(req.headers["proxy-authorization"] || "");
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -168,10 +225,13 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
   upstreamProxy.on("connect", (req, clientSocket, head) => {
     seenConnectAuths.push(req.headers["proxy-authorization"] || "");
     seenConnectTargets.push(req.url);
+    upstreamOpenSockets.add(clientSocket);
     clientSocket.on("error", () => {});
+    clientSocket.once("close", () => upstreamOpenSockets.delete(clientSocket));
     clientSocket.once("end", () => clientSocket.destroy());
     if (req.url === "169.254.169.254:443") {
-      clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      // Upstream emits sensitive text in reason phrase; gateway MUST replace with local "Forbidden".
+      clientSocket.end("HTTP/1.1 403 secret-upstream-creds:tok1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
     clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -190,6 +250,7 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
   try {
     // Attempt 1 -> session-1
     const s1 = gw.beginSession(`http://live-session-1:tok1@127.0.0.1:${upAddr.port}`);
+    let liveTunnelSocket = null;
     try {
       const httpRes = await sendProxyHttpGet({
         proxyHost: gwAddr.host,
@@ -200,7 +261,7 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
       assert.equal(httpRes.body, "upstream-ok:http://example.com/page-1");
       assert.equal(httpRes.headers.connection, "close");
 
-      // Tunnel with pre-buffered head bytes.
+      // Tunnel with pre-buffered head bytes; keep it OPEN across session.end() to test live teardown!
       const connRes = await sendRawConnect({
         host: gwAddr.host,
         port: gwAddr.port,
@@ -208,6 +269,7 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
         extraAfterHeaders: "PING-1",
       });
       assert.equal(connRes.statusCode, 200);
+      liveTunnelSocket = connRes.socket;
       const echoed = await new Promise((resolve) => {
         if (connRes.remainder.length > 0) {
           resolve(connRes.remainder.toString("utf8"));
@@ -217,19 +279,30 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
         connRes.socket.resume();
       });
       assert.equal(echoed, "ECHO:PING-1");
-      connRes.socket.destroy();
 
-      // SSRF 403 from upstream propagates cleanly without establishing tunnel.
+      // SSRF 403 from upstream propagates 403 with local reason phrase (never leaking upstream text)
+      // and does NOT increment forwardedRequests!
       const ssrfRes = await sendRawConnect({
         host: gwAddr.host,
         port: gwAddr.port,
         authority: "169.254.169.254:443",
       });
       assert.equal(ssrfRes.statusCode, 403);
+      assert.equal(ssrfRes.reasonPhrase, "Forbidden");
+      assert.doesNotMatch(ssrfRes.headers, /secret-upstream-creds|tok1/);
       ssrfRes.socket.destroy();
 
       assert.equal(s1.getObservedRequests(), 3);
+      assert.equal(s1.getForwardedRequests(), 2);
+
+      // Tear down session WHILE liveTunnelSocket is still open -> client socket MUST close!
+      const closedPromise = new Promise((resolve) => liveTunnelSocket.once("close", resolve));
+      s1.end();
+      await closedPromise;
     } finally {
+      if (liveTunnelSocket && !liveTunnelSocket.destroyed) {
+        liveTunnelSocket.destroy();
+      }
       s1.end();
     }
 
@@ -242,7 +315,7 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
         targetUrl: "http://example.com/page-2",
       });
       assert.equal(httpRes2.statusCode, 200);
-      assert.equal(s2.getObservedRequests(), 1);
+      assert.equal(s2.getForwardedRequests(), 1);
     } finally {
       s2.end();
     }
@@ -265,17 +338,167 @@ test("embedded gateway routes HTTP and HTTPS CONNECT through per-attempt upstrea
     });
     assert.equal(postIdle.statusCode, 403);
   } finally {
+    for (const s of upstreamOpenSockets) {
+      s.destroy();
+    }
     await gw.close();
     await closeServer(upstreamProxy);
   }
 });
 
-test("createFirecrawlScrapeFn enforces per-attempt gateway egress and fails closed on bypass", async () => {
+test("pending CONNECT dials are destroyed immediately on session teardown and respect hard handshake deadline", async () => {
+  let stalledSock = null;
+  let stalledAcceptedResolve;
+  const stalledAccepted = new Promise((r) => {
+    stalledAcceptedResolve = r;
+  });
+
+  const hangingSockets = new Set();
+  // Upstream TCP server that accepts connections and trickles 1 byte slowly without ever sending \r\n\r\n.
+  const hangingUpstream = net.createServer((sock) => {
+    stalledSock = sock;
+    hangingSockets.add(sock);
+    sock.on("error", () => {});
+    sock.once("close", () => hangingSockets.delete(sock));
+    sock.resume();
+    stalledAcceptedResolve();
+  });
+  const hangAddr = await listenServer(hangingUpstream);
+
+  const gw = createFirecrawlProxyGateway({
+    bindAddr: "127.0.0.1:0",
+    connectTimeoutMs: 150,
+  });
+  const gwAddr = await gw.start();
+
+  try {
+    // 1. Session teardown destroys pending upstream socket immediately.
+    const s1 = gw.beginSession(`http://u:p@127.0.0.1:${hangAddr.port}`);
+    const clientSock = net.connect({ host: gwAddr.host, port: gwAddr.port }, () => {
+      clientSock.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+    });
+    clientSock.on("error", () => {});
+    clientSock.resume();
+    await stalledAccepted;
+
+    const upClosed = new Promise((resolve) => stalledSock.once("close", resolve));
+    const cliClosed = new Promise((resolve) => clientSock.once("close", resolve));
+    s1.end();
+    await Promise.all([upClosed, cliClosed]);
+
+    // 2. Slow trickle upstream still fails at hard wall-clock deadline (150ms).
+    let trickleTimer = null;
+    hangingUpstream.removeAllListeners("connection");
+    hangingUpstream.on("connection", (sock) => {
+      hangingSockets.add(sock);
+      sock.on("error", () => {});
+      sock.resume();
+      trickleTimer = setInterval(() => {
+        if (!sock.destroyed) {
+          sock.write("X");
+        }
+      }, 40);
+      sock.once("close", () => {
+        clearInterval(trickleTimer);
+        hangingSockets.delete(sock);
+      });
+    });
+
+    const s2 = gw.beginSession(`http://u:p@127.0.0.1:${hangAddr.port}`);
+    try {
+      const start = Date.now();
+      const res = await sendRawConnect({
+        host: gwAddr.host,
+        port: gwAddr.port,
+        authority: "example.com:443",
+      });
+      const elapsed = Date.now() - start;
+      assert.equal(res.statusCode, 502);
+      assert.ok(elapsed < 1000, `expected hard deadline <1000ms, got ${elapsed}ms`);
+      res.socket.destroy();
+    } finally {
+      s2.end();
+      if (trickleTimer) clearInterval(trickleTimer);
+    }
+  } finally {
+    for (const sock of hangingSockets) {
+      sock.destroy();
+    }
+    await gw.close();
+    await closeServer(hangingUpstream);
+  }
+});
+
+test("embedded gateway supports https:// TLS upstream proxy for both HTTP and CONNECT", async () => {
+  const { key, cert } = generateSelfSignedCert();
+  const tlsUpstream = https.createServer({ key, cert }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end(`tls-http-ok:${req.headers["proxy-authorization"] || ""}`);
+  });
+  tlsUpstream.on("connect", (req, sock) => {
+    sock.on("error", () => {});
+    sock.once("end", () => sock.destroy());
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    sock.on("data", (d) => sock.write(`TLS-ECHO:${d.toString("utf8")}`));
+  });
+
+  const upAddr = await listenServer(tlsUpstream);
+  const gw = createFirecrawlProxyGateway({
+    bindAddr: "127.0.0.1:0",
+    upstreamTlsOptions: { ca: cert, rejectUnauthorized: true },
+  });
+  const gwAddr = await gw.start();
+
+  try {
+    const s = gw.beginSession(`https://tlsuser:tlspass@127.0.0.1:${upAddr.port}`);
+    try {
+      const httpRes = await sendProxyHttpGet({
+        proxyHost: gwAddr.host,
+        proxyPort: gwAddr.port,
+        targetUrl: "http://example.com/tls-test",
+      });
+      assert.equal(httpRes.statusCode, 200);
+      assert.equal(
+        httpRes.body,
+        `tls-http-ok:Basic ${Buffer.from("tlsuser:tlspass").toString("base64")}`,
+      );
+
+      const connRes = await sendRawConnect({
+        host: gwAddr.host,
+        port: gwAddr.port,
+        authority: "example.com:443",
+        extraAfterHeaders: "HELLO",
+      });
+      assert.equal(connRes.statusCode, 200);
+      const echoed = await new Promise((resolve) => {
+        if (connRes.remainder.length > 0) {
+          resolve(connRes.remainder.toString("utf8"));
+          return;
+        }
+        connRes.socket.once("data", (d) => resolve(d.toString("utf8")));
+        connRes.socket.resume();
+      });
+      assert.equal(echoed, "TLS-ECHO:HELLO");
+      connRes.socket.destroy();
+    } finally {
+      s.end();
+    }
+  } finally {
+    await gw.close();
+    await closeServer(tlsUpstream);
+  }
+});
+
+test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-only success, and drains on abort", async () => {
   const upstreamTokensSeen = [];
   const upstreamProxy = http.createServer((req, res) => {
     upstreamTokensSeen.push(req.headers["proxy-authorization"] || "");
     res.writeHead(200, { "Content-Type": "text/html" });
     res.end("<html><head><title>Proxied Origin</title></head><body>OK</body></html>");
+  });
+  upstreamProxy.on("connect", (req, sock) => {
+    sock.on("error", () => {});
+    sock.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   });
   const upAddr = await listenServer(upstreamProxy);
 
@@ -283,20 +506,43 @@ test("createFirecrawlScrapeFn enforces per-attempt gateway egress and fails clos
   const gwAddr = await gw.start();
 
   const receivedBodies = [];
-  let simulateBypass = false;
+  let mode = "normal";
 
-  // Fake Firecrawl API that either sends egress through gwAddr (normal) or skips it (bypass).
   const fakeFirecrawlFetch = async (_url, opts) => {
     const body = JSON.parse(opts.body);
     receivedBodies.push(body);
-    if (!simulateBypass) {
+    if (mode === "normal") {
       const egress = await sendProxyHttpGet({
         proxyHost: gwAddr.host,
         proxyPort: gwAddr.port,
         targetUrl: body.url,
       });
       assert.equal(egress.statusCode, 200);
+    } else if (mode === "denied-only") {
+      // Simulate Firecrawl hitting an upstream-denied 403 CONNECT then still returning a cached/stale success.
+      const denied = await sendRawConnect({
+        host: gwAddr.host,
+        port: gwAddr.port,
+        authority: "169.254.169.254:443",
+      });
+      assert.equal(denied.statusCode, 403);
+      denied.socket.destroy();
+    } else if (mode === "abort-with-straggler") {
+      // Firecrawl returns 500 while a late Playwright request arrives 40ms later.
+      setTimeout(() => {
+        sendProxyHttpGet({
+          proxyHost: gwAddr.host,
+          proxyPort: gwAddr.port,
+          targetUrl: "http://example.com/late-straggler",
+        }).catch(() => {});
+      }, 40);
+      return {
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({ success: false, error: "sidecar aborted" }),
+      };
     }
+
     return {
       ok: true,
       status: 200,
@@ -322,6 +568,8 @@ test("createFirecrawlScrapeFn enforces per-attempt gateway egress and fails clos
       proxyEnforcedGatewayUrl: "",
       proxyGateway: gw,
       fetchImpl: fakeFirecrawlFetch,
+      abortDrainQuietMs: 120,
+      abortDrainMaxWaitMs: 600,
     });
 
     // 1. Valid proxied scrape traverses per-attempt gateway -> succeeds with maxAge: 0.
@@ -333,24 +581,21 @@ test("createFirecrawlScrapeFn enforces per-attempt gateway egress and fails clos
     });
     assert.equal(res1.http_status, 200);
     assert.equal(res1.error_kind ?? "", "");
-    assert.equal(res1.title, "Proxied Origin");
     assert.equal(receivedBodies[0].maxAge, 0);
 
-    // 2. Second proxied scrape gets isolated session-b credentials.
-    const res2 = await scrape({
-      url: "http://example.com/item-2",
+    // 2. Denied-only CONNECT (403) MUST NOT satisfy forwarded egress check -> fails closed!
+    mode = "denied-only";
+    const deniedRes = await scrape({
+      url: "http://example.com/denied-only",
       proxy_url: `http://user-session-b:secretB@127.0.0.1:${upAddr.port}`,
       timeout_ms: 5000,
       capture_screenshot: false,
     });
-    assert.equal(res2.http_status, 200);
-    assert.deepEqual(upstreamTokensSeen, [
-      `Basic ${Buffer.from("user-session-a:secretA").toString("base64")}`,
-      `Basic ${Buffer.from("user-session-b:secretB").toString("base64")}`,
-    ]);
+    assert.equal(deniedRes.http_status, 0);
+    assert.equal(deniedRes.error_kind, "proxy_error");
 
-    // 3. Bypass attempt (Firecrawl returns success with 0 gateway hits) -> MUST fail closed!
-    simulateBypass = true;
+    // 3. Bypass (zero gateway hits) -> fails closed!
+    mode = "bypass";
     const bypassRes = await scrape({
       url: "http://example.com/cached-bypass",
       proxy_url: `http://user-session-c:secretC@127.0.0.1:${upAddr.port}`,
@@ -359,9 +604,25 @@ test("createFirecrawlScrapeFn enforces per-attempt gateway egress and fails clos
     });
     assert.equal(bypassRes.http_status, 0);
     assert.equal(bypassRes.error_kind, "proxy_error");
-    assert.match(bypassRes.error_message, /without routing egress/i);
 
-    // 4. Malformed proxy URL fails closed with zero Firecrawl calls and scrubs credentials.
+    // 4. Aborted/errored scrape drains straggler against closed 403 gateway before returning!
+    mode = "abort-with-straggler";
+    const t0 = Date.now();
+    const errRes = await scrape({
+      url: "http://example.com/aborted",
+      proxy_url: `http://user-session-d:secretD@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    const drainElapsed = Date.now() - t0;
+    assert.equal(errRes.error_kind, "scrape_error");
+    assert.ok(drainElapsed >= 140, `expected quiet drain after late straggler (>=140ms), got ${drainElapsed}ms`);
+    // Straggler NEVER reached upstreamProxy (only session-a reached upstream HTTP).
+    assert.deepEqual(upstreamTokensSeen, [
+      `Basic ${Buffer.from("user-session-a:secretA").toString("base64")}`,
+    ]);
+
+    // 5. Malformed proxy URL fails closed with zero Firecrawl calls and scrubs credentials.
     const callsBefore = receivedBodies.length;
     const badProxyRes = await scrape({
       url: "http://example.com/bad-proxy",

@@ -95,6 +95,7 @@ services:
     pids_limit: 64
     networks:
       - proxier-adapters-net
+      - proxier-firecrawl-internal
 
   firecrawl-redis:
     image: redis:7-alpine
@@ -105,7 +106,7 @@ services:
     mem_limit: 256m
     pids_limit: 64
     networks:
-      - proxier-adapters-net
+      - proxier-firecrawl-internal
 
   firecrawl-rabbitmq:
     image: rabbitmq:3-alpine
@@ -121,7 +122,7 @@ services:
     mem_limit: 512m
     pids_limit: 128
     networks:
-      - proxier-adapters-net
+      - proxier-firecrawl-internal
 
   firecrawl-nuq-postgres:
     image: proxier-firecrawl-nuq-postgres:v2.8.0
@@ -143,7 +144,7 @@ services:
     mem_limit: 512m
     pids_limit: 128
     networks:
-      - proxier-adapters-net
+      - proxier-firecrawl-internal
 
   firecrawl-playwright:
     image: proxier-firecrawl-playwright:v2.8.0
@@ -154,14 +155,16 @@ services:
     environment:
       PORT: "3000"
       PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}"
-      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-}"
-      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-}"
+      # Paired with adapter-firecrawl FIRECRAWL_PROXY_GATEWAY_TOKEN so setting the
+      # gateway token automatically authenticates both Firecrawl sidecars.
+      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-firecrawl}"
+      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-${FIRECRAWL_PROXY_GATEWAY_TOKEN:-}}"
     shm_size: 256m
     cpus: "1.0"
     mem_limit: 1536m
     pids_limit: 256
     networks:
-      - proxier-adapters-net
+      - proxier-firecrawl-internal
 
   firecrawl-api:
     image: proxier-firecrawl-api:v2.8.0
@@ -182,8 +185,8 @@ services:
       POSTGRES_DB: "${FIRECRAWL_POSTGRES_DB:-postgres}"
       PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
       PROXY_SERVER: "${FIRECRAWL_PROXY_SERVER:-http://adapter-firecrawl:8091}"
-      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-}"
-      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-}"
+      PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-firecrawl}"
+      PROXY_PASSWORD: "${FIRECRAWL_PROXY_PASSWORD:-${FIRECRAWL_PROXY_GATEWAY_TOKEN:-}}"
       # Required so Firecrawl's undici ProxyAgent can dial the internal Docker
       # egress gateway (`adapter-firecrawl:8091`); SSRF + blocklist enforcement
       # is performed upstream by go-engine's egressproxy on every destination.
@@ -202,7 +205,7 @@ services:
     mem_limit: 1024m
     pids_limit: 128
     networks:
-      - proxier-adapters-net
+      - proxier-firecrawl-internal
 
   # ---------------------------------------------------------------------------
   # Python Browser Adapters (12)
@@ -454,3 +457,9 @@ networks:
   proxier-adapters-net:
     name: proxier-adapters-net
     driver: bridge
+  # Air-gapped internal network for Firecrawl sidecars (zero direct internet route;
+  # all egress must traverse adapter-firecrawl:8091 -> go-engine egressproxy).
+  proxier-firecrawl-internal:
+    name: proxier-firecrawl-internal
+    driver: bridge
+    internal: true

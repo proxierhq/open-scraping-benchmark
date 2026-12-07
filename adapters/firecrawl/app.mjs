@@ -7,14 +7,12 @@
  *   cgroup file is readable (otherwise downgrading cleanly to "container_cgroup"
  *   or "process_fallback").
  *
- * Proxy enforcement (per-attempt egress gateway + fail-closed):
+ * Proxy enforcement (per-attempt egress gateway + network air-gap + fail-closed):
  *   Self-hosted Firecrawl v2.8.0 configures proxies statically via PROXY_SERVER
  *   on both `firecrawl-api` (undici ProxyAgent) and `firecrawl-playwright`.
- *   When `FIRECRAWL_PROXY_GATEWAY_BIND_ADDR` is configured (default `:8091` in
- *   Compose), this adapter runs an embedded per-attempt forward proxy gateway
- *   that bridges Firecrawl's static `PROXY_SERVER` to the active attempt's
- *   ephemeral `req.proxy_url` (e.g., go-engine's SSRF-enforcing egressproxy
- *   backed by a per-attempt residential `-session-{session}` upstream).
+ *   In Compose, all Firecrawl sidecars attach strictly to an `internal: true`
+ *   Docker network (`proxier-firecrawl-internal`) with zero direct internet
+ *   route, so 100% of outbound traffic must traverse `adapter-firecrawl:8091`.
  *
  *   Fail-closed guarantees:
  *     1. Without either an active embedded proxy gateway OR an explicit
@@ -24,9 +22,13 @@
  *     2. When idle (between attempts), the embedded gateway rejects all
  *        outbound traffic with HTTP 403.
  *     3. After a proxied scrape completes via the embedded gateway, if zero
- *        outbound requests traversed the gateway (e.g. misconfigured sidecar
- *        or cache hit bypassing egress), the adapter fails closed with
- *        `error_kind = "proxy_error"`.
+ *        upstream-accepted requests traversed the gateway (e.g., cache hit,
+ *        misconfigured sidecar, or upstream-denied 403 only), the adapter
+ *        fails closed with `error_kind = "proxy_error"`.
+ *     4. If a scrape aborts or errors before confirmed sidecar cleanup, the
+ *        adapter closes the session (destroying all active sockets) and drains
+ *        any late sidecar connections against the closed 403 gateway before
+ *        releasing the concurrency-1 mutex for the next attempt.
  */
 
 import { pathToFileURL } from "node:url";
@@ -92,6 +94,8 @@ export function createFirecrawlScrapeFn({
   proxyEnforcedGatewayUrl = process.env.FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL || "",
   proxyGateway = null,
   fetchImpl = fetch,
+  abortDrainQuietMs = 300,
+  abortDrainMaxWaitMs = 2000,
 } = {}) {
   const normalizedApiUrl = String(apiUrl).replace(/\/+$/, "");
   const normalizedGatewayUrl = String(proxyEnforcedGatewayUrl || "").trim().replace(/\/+$/, "");
@@ -136,12 +140,19 @@ export function createFirecrawlScrapeFn({
       }
     }
 
+    let cleanSidecarCompletion = false;
     try {
       const endpoint = `${targetBaseUrl}/v1/scrape`;
+      // Give Firecrawl slightly less time than our HTTP client abort timeout so
+      // Firecrawl's playwright sidecar finishes closing its BrowserContext cleanly
+      // before our HTTP request aborts.
+      const sidecarTimeoutMs = req.timeout_ms > 3000 ? req.timeout_ms - 1500 : req.timeout_ms;
+      const clientAbortMs = req.timeout_ms + 2500;
+
       const baseBody = {
         url: req.url,
         formats: req.capture_screenshot ? ["html", "screenshot"] : ["html"],
-        timeout: req.timeout_ms,
+        timeout: sidecarTimeoutMs,
         maxAge: 0,
       };
 
@@ -149,7 +160,7 @@ export function createFirecrawlScrapeFn({
         endpoint,
         baseBody,
         requestHeaders,
-        req.timeout_ms + 2000,
+        clientAbortMs,
         fetchImpl,
       );
 
@@ -157,9 +168,9 @@ export function createFirecrawlScrapeFn({
       if (req.capture_screenshot && (!res.ok || !res.json?.success)) {
         res = await callFirecrawl(
           endpoint,
-          { url: req.url, formats: ["html"], timeout: req.timeout_ms, maxAge: 0 },
+          { url: req.url, formats: ["html"], timeout: sidecarTimeoutMs, maxAge: 0 },
           requestHeaders,
-          req.timeout_ms + 2000,
+          clientAbortMs,
           fetchImpl,
         );
       }
@@ -174,15 +185,17 @@ export function createFirecrawlScrapeFn({
         };
       }
 
+      cleanSidecarCompletion = true;
+
       // Fail closed if Firecrawl returned a successful scrape for a proxied attempt
-      // without ever sending egress through our per-attempt proxy gateway.
-      if (gatewaySession && gatewaySession.getObservedRequests() === 0) {
+      // without at least one upstream-accepted request traversing the proxy gateway.
+      if (gatewaySession && gatewaySession.getForwardedRequests() === 0) {
         return {
           http_status: 0,
           final_url: req.url,
           error_kind: "proxy_error",
           error_message:
-            "firecrawl completed scrape without routing egress through enforced per-attempt proxy gateway",
+            "firecrawl completed scrape without upstream-accepted egress through enforced per-attempt proxy gateway",
         };
       }
 
@@ -215,6 +228,12 @@ export function createFirecrawlScrapeFn({
     } finally {
       if (gatewaySession) {
         gatewaySession.end();
+        if (!cleanSidecarCompletion && proxyGateway && typeof proxyGateway.waitForQuiet === "function") {
+          await proxyGateway.waitForQuiet({
+            quietMs: abortDrainQuietMs,
+            maxWaitMs: abortDrainMaxWaitMs,
+          });
+        }
       }
     }
   };

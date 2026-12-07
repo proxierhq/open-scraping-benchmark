@@ -12,10 +12,14 @@
  * Security invariants:
  *   - Strictly fail-closed: rejects all traffic with 403 when no proxied attempt
  *     session is active (never dials target origins directly).
- *   - Tracks per-attempt observed request count so `adapter-firecrawl` can fail
- *     closed if Firecrawl somehow returns success without traversing the gateway.
- *   - Tears down any lingering sockets when a session ends so background requests
- *     cannot bleed across attempts.
+ *   - Tracks upstream-accepted (`forwardedRequests`) vs total (`observedRequests`)
+ *     requests separately so an upstream-denied 403 never satisfies the adapter's
+ *     egress verification.
+ *   - Tracks every client AND upstream socket from creation (including pending
+ *     CONNECT handshakes) and destroys them immediately on session teardown.
+ *   - Enforces a hard wall-clock handshake deadline on CONNECT handshakes.
+ *   - Generates CONNECT error reason phrases locally (never echoes upstream text).
+ *   - Supports IPv4, IPv6 (unbracketed dial host), and `https://` upstream proxies.
  *   - Optional constant-time Basic auth token enforcement (`authToken`).
  *   - Never echoes upstream proxy credentials in responses, errors, or logs.
  */
@@ -50,6 +54,14 @@ function safeDecode(value) {
   }
 }
 
+export function stripIPv6Brackets(hostname) {
+  const h = String(hostname || "").trim();
+  if (h.startsWith("[") && h.endsWith("]")) {
+    return h.slice(1, -1);
+  }
+  return h;
+}
+
 export function parseUpstreamProxy(rawUrl) {
   const cleaned = String(rawUrl || "").trim();
   if (!cleaned) {
@@ -66,6 +78,10 @@ export function parseUpstreamProxy(rawUrl) {
     throw new Error(`unsupported upstream proxy scheme: ${protocol}`);
   }
   if (!parsed.hostname) {
+    throw new Error("upstream proxy URL missing host");
+  }
+  const dialHost = stripIPv6Brackets(parsed.hostname);
+  if (!dialHost) {
     throw new Error("upstream proxy URL missing host");
   }
   const port = parsed.port
@@ -86,6 +102,7 @@ export function parseUpstreamProxy(rawUrl) {
     raw: cleaned,
     protocol,
     hostname: parsed.hostname,
+    dialHost,
     port,
     basicAuthHeader,
   };
@@ -129,7 +146,7 @@ function isValidGatewayAuth(proxyAuthHeader, expectedToken) {
   return passMatch || userMatch;
 }
 
-function sanitizeConnectAuthority(rawAuthority) {
+export function sanitizeConnectAuthority(rawAuthority) {
   const auth = String(rawAuthority || "").trim();
   if (!auth || /[\r\n\s]/.test(auth)) {
     return null;
@@ -141,8 +158,12 @@ function sanitizeConnectAuthority(rawAuthority) {
       return null;
     }
     const host = auth.slice(1, endBracket);
-    const port = Number.parseInt(auth.slice(endBracket + 2), 10);
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    const portStr = auth.slice(endBracket + 2);
+    if (!net.isIPv6(host) || !/^\d{1,5}$/.test(portStr)) {
+      return null;
+    }
+    const port = Number.parseInt(portStr, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return null;
     }
     return `[${host}]:${port}`;
@@ -152,8 +173,16 @@ function sanitizeConnectAuthority(rawAuthority) {
     return null;
   }
   const host = auth.slice(0, sep);
-  const port = Number.parseInt(auth.slice(sep + 1), 10);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const portStr = auth.slice(sep + 1);
+  if (!/^\d{1,5}$/.test(portStr)) {
+    return null;
+  }
+  const port = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  // Reject brackets, colons, path/userinfo delimiters, or invalid hostname chars.
+  if (!host || !/^[a-zA-Z0-9.-]+$/.test(host) || host.startsWith(".") || host.endsWith(".")) {
     return null;
   }
   return `${host}:${port}`;
@@ -185,48 +214,96 @@ function stripHopByHopHeaders(headers) {
   return out;
 }
 
-function writeSocketHttpError(socket, statusCode, statusText) {
+function localReasonPhrase(statusCode) {
+  const code = Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599
+    ? statusCode
+    : 502;
+  return { code, text: http.STATUS_CODES[code] || "Bad Gateway" };
+}
+
+function writeSocketHttpError(socket, statusCode) {
+  const { code, text } = localReasonPhrase(statusCode);
   if (!socket.destroyed && socket.writable) {
-    socket.end(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.end(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   } else if (!socket.destroyed) {
     socket.destroy();
   }
 }
 
-function connectViaUpstreamProxy({ upstream, authority, timeoutMs }) {
+function connectViaUpstreamProxy({
+  upstream,
+  authority,
+  timeoutMs,
+  upstreamTlsOptions = undefined,
+  onSocket = undefined,
+  clientSocket = undefined,
+}) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finishErr = (err, sock) => {
-      if (settled) {
-        return;
+    let deadlineTimer = null;
+
+    const cleanupTimer = () => {
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
       }
-      settled = true;
-      if (sock && !sock.destroyed) {
-        sock.destroy();
-      }
-      reject(err);
     };
 
     const socket = upstream.protocol === "https:"
       ? tls.connect({
-          host: upstream.hostname,
+          host: upstream.dialHost,
           port: upstream.port,
-          servername: upstream.hostname,
+          servername: net.isIP(upstream.dialHost) ? undefined : upstream.dialHost,
+          ...(upstreamTlsOptions || {}),
         })
       : net.connect({
-          host: upstream.hostname,
+          host: upstream.dialHost,
           port: upstream.port,
         });
 
-    socket.setTimeout(timeoutMs, () => {
-      finishErr(new Error("upstream proxy CONNECT timed out"), socket);
-    });
+    if (typeof onSocket === "function") {
+      onSocket(socket);
+    }
+
+    const finishErr = (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanupTimer();
+      if (clientSocket) {
+        clientSocket.off("close", onClientClosedEarly);
+      }
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      reject(err);
+    };
+
+    const onClientClosedEarly = () => {
+      finishErr(new Error("client closed connection during upstream CONNECT handshake"));
+    };
+    if (clientSocket) {
+      if (clientSocket.destroyed) {
+        onClientClosedEarly();
+        return;
+      }
+      clientSocket.once("close", onClientClosedEarly);
+    }
+
+    // Hard wall-clock deadline covering TCP connect, TLS handshake, and CONNECT response headers.
+    deadlineTimer = setTimeout(() => {
+      finishErr(new Error("upstream proxy CONNECT handshake exceeded deadline"));
+    }, timeoutMs);
 
     socket.on("error", (err) => {
-      finishErr(err, socket);
+      finishErr(err);
     });
 
     const onConnected = () => {
+      if (settled || socket.destroyed) {
+        return;
+      }
       let reqStr = `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n`;
       if (upstream.basicAuthHeader) {
         reqStr += `Proxy-Authorization: ${upstream.basicAuthHeader}\r\n`;
@@ -247,33 +324,38 @@ function connectViaUpstreamProxy({ upstream, authority, timeoutMs }) {
       const headerEnd = headerBuf.indexOf("\r\n\r\n");
       if (headerEnd === -1) {
         if (headerBuf.length > MAX_CONNECT_HEADER_BYTES) {
-          finishErr(new Error("upstream proxy CONNECT response headers too large"), socket);
+          finishErr(new Error("upstream proxy CONNECT response headers too large"));
         }
         return;
       }
 
       socket.pause();
       socket.off("data", onData);
-      socket.setTimeout(0);
+      cleanupTimer();
+      if (clientSocket) {
+        clientSocket.off("close", onClientClosedEarly);
+      }
 
       const headerText = headerBuf.subarray(0, headerEnd).toString("latin1");
       const remainder = headerBuf.subarray(headerEnd + 4);
       const firstLine = headerText.split("\r\n", 1)[0] || "";
       const match = firstLine.match(/^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/i);
       if (!match) {
-        finishErr(new Error("malformed upstream proxy CONNECT response"), socket);
+        finishErr(new Error("malformed upstream proxy CONNECT response"));
         return;
       }
       const statusCode = Number.parseInt(match[1], 10);
-      const statusText = (match[2] || "").trim() || "Upstream Error";
 
       settled = true;
-      resolve({ socket, statusCode, statusText, remainder });
+      resolve({ socket, statusCode, remainder });
     };
 
     socket.on("data", onData);
     socket.once("end", () => {
-      finishErr(new Error("upstream proxy closed connection during CONNECT"), socket);
+      finishErr(new Error("upstream proxy closed connection during CONNECT"));
+    });
+    socket.once("close", () => {
+      finishErr(new Error("upstream proxy socket closed during CONNECT"));
     });
   });
 }
@@ -282,14 +364,22 @@ export function createFirecrawlProxyGateway({
   bindAddr = "127.0.0.1:0",
   authToken = "",
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  upstreamTlsOptions = undefined,
 } = {}) {
   const normalizedToken = String(authToken || "").trim();
   let activeSession = null;
   let sessionSeq = 0;
   let running = false;
   let boundAddress = null;
+  let lastIdleRejectionAt = 0;
 
   const trackSocket = (session, sock) => {
+    if (session.ended) {
+      if (!sock.destroyed) {
+        sock.destroy();
+      }
+      return;
+    }
     session.sockets.add(sock);
     const untrack = () => session.sockets.delete(sock);
     sock.once("close", untrack);
@@ -307,7 +397,8 @@ export function createFirecrawlProxyGateway({
     }
 
     const session = activeSession;
-    if (!session) {
+    if (!session || session.ended) {
+      lastIdleRejectionAt = Date.now();
       res.writeHead(403, {
         "Content-Type": "text/plain; charset=utf-8",
         Connection: "close",
@@ -346,24 +437,37 @@ export function createFirecrawlProxyGateway({
     }
 
     const transport = upstream.protocol === "https:" ? https : http;
-    const upReq = transport.request(
-      {
-        host: upstream.hostname,
-        port: upstream.port,
-        servername: upstream.protocol === "https:" ? upstream.hostname : undefined,
-        method: req.method,
-        path: targetUrl.toString(),
-        headers: outHeaders,
-        agent: false,
-        timeout: connectTimeoutMs,
-      },
-      (upRes) => {
-        const cleanHeaders = stripHopByHopHeaders(upRes.headers);
-        cleanHeaders.connection = "close";
-        res.writeHead(upRes.statusCode || 502, cleanHeaders);
-        upRes.pipe(res);
-      },
-    );
+    const reqOpts = {
+      host: upstream.dialHost,
+      port: upstream.port,
+      method: req.method,
+      path: targetUrl.toString(),
+      headers: outHeaders,
+      agent: false,
+      timeout: connectTimeoutMs,
+    };
+    if (upstream.protocol === "https:") {
+      // Explicit servername prevents Node's https.request from deriving SNI /
+      // cert hostname from the target's `Host` header (e.g., example.com) instead
+      // of the upstream proxy's own host/IP.
+      reqOpts.servername = net.isIP(upstream.dialHost) ? "" : upstream.dialHost;
+      if (upstreamTlsOptions) {
+        Object.assign(reqOpts, upstreamTlsOptions);
+      }
+    }
+
+    const upReq = transport.request(reqOpts, (upRes) => {
+      const code = upRes.statusCode || 502;
+      // Only count responses that were not proxy-level rejections (407/502/503)
+      // or SSRF gateway denials as forwarded origin traffic.
+      if (code !== 407 && code !== 502 && code !== 503 && !(code === 403 && upRes.headers["x-proxier-ssrf-blocked"])) {
+        session.forwardedRequests += 1;
+      }
+      const cleanHeaders = stripHopByHopHeaders(upRes.headers);
+      cleanHeaders.connection = "close";
+      res.writeHead(code, cleanHeaders);
+      upRes.pipe(res);
+    });
 
     upReq.on("socket", (sock) => trackSocket(session, sock));
 
@@ -404,14 +508,15 @@ export function createFirecrawlProxyGateway({
     }
 
     const session = activeSession;
-    if (!session) {
-      writeSocketHttpError(clientSocket, 403, "Forbidden");
+    if (!session || session.ended) {
+      lastIdleRejectionAt = Date.now();
+      writeSocketHttpError(clientSocket, 403);
       return;
     }
 
     const authority = sanitizeConnectAuthority(req.url);
     if (!authority) {
-      writeSocketHttpError(clientSocket, 400, "Bad Request");
+      writeSocketHttpError(clientSocket, 400);
       return;
     }
 
@@ -419,27 +524,30 @@ export function createFirecrawlProxyGateway({
     trackSocket(session, clientSocket);
 
     try {
-      const { socket: upSocket, statusCode, statusText, remainder } = await connectViaUpstreamProxy({
+      const { socket: upSocket, statusCode, remainder } = await connectViaUpstreamProxy({
         upstream: session.parsedUpstream,
         authority,
         timeoutMs: connectTimeoutMs,
+        upstreamTlsOptions,
+        clientSocket,
+        onSocket: (sock) => trackSocket(session, sock),
       });
 
-      if (activeSession !== session || clientSocket.destroyed) {
+      if (activeSession !== session || session.ended || clientSocket.destroyed) {
         upSocket.destroy();
         if (!clientSocket.destroyed) {
-          writeSocketHttpError(clientSocket, 503, "Service Unavailable");
+          writeSocketHttpError(clientSocket, 503);
         }
         return;
       }
 
-      trackSocket(session, upSocket);
-
       if (statusCode !== 200) {
         upSocket.destroy();
-        writeSocketHttpError(clientSocket, statusCode, statusText);
+        writeSocketHttpError(clientSocket, statusCode);
         return;
       }
+
+      session.forwardedRequests += 1;
 
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head && head.length > 0) {
@@ -465,7 +573,9 @@ export function createFirecrawlProxyGateway({
       upSocket.resume();
       clientSocket.resume();
     } catch {
-      writeSocketHttpError(clientSocket, 502, "Bad Gateway");
+      if (!clientSocket.destroyed) {
+        writeSocketHttpError(clientSocket, 502);
+      }
     }
   });
 
@@ -512,6 +622,30 @@ export function createFirecrawlProxyGateway({
       return boundAddress;
     },
 
+    /**
+     * Wait for any straggling sidecar connections after an aborted/errored scrape
+     * to hit the closed gateway (403) and go quiet before the next attempt begins.
+     */
+    async waitForQuiet({ quietMs = 300, maxWaitMs = 2000 } = {}) {
+      const start = Date.now();
+      const deadline = start + Math.max(quietMs, maxWaitMs);
+      let quietSince = Math.max(start, lastIdleRejectionAt);
+      while (Date.now() < deadline) {
+        if (lastIdleRejectionAt > quietSince) {
+          quietSince = lastIdleRejectionAt;
+        }
+        const elapsedQuiet = Date.now() - quietSince;
+        if (elapsedQuiet >= quietMs) {
+          return;
+        }
+        const remaining = Math.min(quietMs - elapsedQuiet, deadline - Date.now(), 50);
+        if (remaining <= 0) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, remaining));
+      }
+    },
+
     beginSession(upstreamProxyUrl) {
       if (!running) {
         throw new Error("firecrawl proxy gateway is not running");
@@ -521,20 +655,24 @@ export function createFirecrawlProxyGateway({
         id: ++sessionSeq,
         parsedUpstream,
         observedRequests: 0,
+        forwardedRequests: 0,
         sockets: new Set(),
+        ended: false,
       };
       activeSession = session;
 
-      let ended = false;
       return {
         getObservedRequests() {
           return session.observedRequests;
         },
+        getForwardedRequests() {
+          return session.forwardedRequests;
+        },
         end() {
-          if (ended) {
+          if (session.ended) {
             return;
           }
-          ended = true;
+          session.ended = true;
           if (activeSession === session) {
             activeSession = null;
           }
@@ -551,6 +689,7 @@ export function createFirecrawlProxyGateway({
     async close() {
       running = false;
       if (activeSession) {
+        activeSession.ended = true;
         for (const sock of activeSession.sockets) {
           if (!sock.destroyed) {
             sock.destroy();
