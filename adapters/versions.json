@@ -1,0 +1,190 @@
+[
+  {
+    "slug": "curl-cffi",
+    "source": "pypi",
+    "package": "curl-cffi",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/curl-cffi/requirements.txt", "package": "curl-cffi" }
+    ]
+  },
+  {
+    "slug": "scrapy",
+    "source": "pypi",
+    "package": "Scrapy",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/scrapy/requirements.txt", "package": "Scrapy" }
+    ]
+  },
+  {
+    "slug": "playwright",
+    "source": "npm",
+    "package": "playwright",
+    "frozen": false,
+    "updates": [
+      { "type": "package_json_dep", "file": "adapters/playwright/package.json", "package": "playwright" },
+      { "type": "package_json_dep", "file": "adapters/crawlee-js/package.json", "package": "playwright" }
+    ]
+  },
+  {
+    "slug": "patchright",
+    "source": "pypi",
+    "package": "patchright",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/patchright/requirements.txt", "package": "patchright" }
+    ]
+  },
+  {
+    "slug": "camoufox",
+    "source": "pypi",
+    "package": "camoufox",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/camoufox/requirements.txt", "package": "camoufox" }
+    ]
+  },
+  {
+    "slug": "scrapling",
+    "source": "pypi",
+    "package": "scrapling",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/scrapling/requirements.txt", "package": "scrapling" }
+    ]
+  },
+  {
+    "slug": "crawlee-python",
+    "source": "pypi",
+    "package": "crawlee",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/crawlee-python/requirements.txt", "package": "crawlee" }
+    ]
+  },
+  {
+    "slug": "crawlee-js",
+    "source": "npm",
+    "package": "crawlee",
+    "frozen": false,
+    "updates": [
+      { "type": "package_json_dep", "file": "adapters/crawlee-js/package.json", "package": "crawlee" }
+    ]
+  },
+  {
+    "slug": "botasaurus",
+    "source": "pypi",
+    "package": "botasaurus-driver",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/botasaurus/requirements.txt", "package": "botasaurus-driver" }
+    ]
+  },
+  {
+    "slug": "crawl4ai",
+    "source": "pypi",
+    "package": "crawl4ai",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/crawl4ai/requirements.txt", "package": "crawl4ai" }
+    ]
+  },
+  {
+    "slug": "shardbrowser",
+    "source": "pypi",
+    "package": "shardx",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/shardbrowser/requirements.txt", "package": "shardx" }
+    ]
+  },
+  {
+    "slug": "clearcote",
+    "source": "pypi",
+    "package": "clearcote",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/clearcote/requirements.txt", "package": "clearcote" }
+    ]
+  },
+  {
+    "slug": "invisible-playwright",
+    "source": "pypi",
+    "package": "invisible-playwright",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/invisible-playwright/requirements.txt", "package": "invisible-playwright" }
+    ]
+  },
+  {
+    "slug": "lightpanda",
+    "source": "github_release",
+    "repo": "lightpanda-io/browser",
+    "tag_prefix": "",
+    "frozen": false,
+    "updates": [
+      { "type": "dockerfile_arg", "file": "adapters/lightpanda/Dockerfile", "arg": "LIGHTPANDA_VERSION" }
+    ]
+  },
+  {
+    "slug": "obscura",
+    "source": "github_release",
+    "repo": "h4ckf0r0day/obscura",
+    "tag_prefix": "v",
+    "frozen": false,
+    "updates": [
+      { "type": "dockerfile_arg", "file": "adapters/obscura/Dockerfile", "arg": "OBSCURA_VERSION" }
+    ]
+  },
+  {
+    "slug": "chrome-cdp",
+    "source": "chrome_for_testing",
+    "channel": "Stable",
+    "platform": "Linux",
+    "download_platform": "linux64",
+    "frozen": false,
+    "updates": [
+      { "type": "dockerfile_arg", "file": "adapters/chrome-cdp/Dockerfile", "arg": "CHROMIUM_VERSION" }
+    ]
+  },
+  {
+    "slug": "firecrawl",
+    "source": "github_release",
+    "repo": "firecrawl/firecrawl",
+    "tag_prefix": "v",
+    "frozen": false,
+    "updates": [
+      { "type": "compose_firecrawl_tag", "file": "compose.adapters.yaml" }
+    ]
+  },
+  {
+    "slug": "cloakbrowser",
+    "source": "pypi",
+    "package": "cloakbrowser",
+    "frozen": true,
+    "frozen_version": "0.6.5",
+    "frozen_reason": "Strictly pinned to 0.6.5 (last keyless release under CloakBrowser Binary License v1.3).",
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/cloakbrowser/requirements.txt", "package": "cloakbrowser" }
+    ]
+  },
+  {
+    "slug": "seleniumbase",
+    "source": "pypi",
+    "package": "seleniumbase",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/seleniumbase/requirements.txt", "package": "seleniumbase" }
+    ]
+  },
+  {
+    "slug": "zendriver",
+    "source": "pypi",
+    "package": "zendriver",
+    "frozen": false,
+    "updates": [
+      { "type": "requirements_pin", "file": "adapters/zendriver/requirements.txt", "package": "zendriver" }
+    ]
+  }
+]

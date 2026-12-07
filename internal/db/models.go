@@ -141,6 +141,7 @@ type Contender struct {
 	License             string    `json:"license"`
 	RepoURL             string    `json:"repo_url"`
 	VersionPin          *string   `json:"version_pin"`
+	InstalledVersion    *string   `json:"installed_version"`
 	Notes               *string   `json:"notes"`
 	Enabled             bool      `json:"enabled"`
 	LiveTestEnabled     bool      `json:"live_test_enabled"`

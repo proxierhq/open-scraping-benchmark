@@ -6,6 +6,7 @@ import { chromium } from "playwright";
 import {
   filterHeadersSubset,
   parseProxyUrl,
+  resolvePackageVersion,
   serveAdapter,
 } from "./_shared/node_runtime.mjs";
 
@@ -72,4 +73,5 @@ serveAdapter({
   adapterSlug: "playwright",
   scrapeFn: scrape,
   supportsScreenshots: true,
+  toolVersion: resolvePackageVersion("playwright"),
 });

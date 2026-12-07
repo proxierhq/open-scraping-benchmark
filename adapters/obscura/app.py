@@ -8,6 +8,7 @@ import subprocess
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
+    resolve_command_version,
     scrub_proxy_credentials,
     serve_adapter,
 )
@@ -64,4 +65,12 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
 
 if __name__ == "__main__":
-    serve_adapter("obscura", scrape, supports_screenshots=False)
+    serve_adapter(
+        "obscura",
+        scrape,
+        supports_screenshots=False,
+        tool_version=resolve_command_version(
+            [OBSCURA_BIN, "--version"],
+            fallback=os.environ.get("OBSCURA_VERSION", ""),
+        ),
+    )

@@ -13,8 +13,10 @@
  *   - Optional PNG/JPEG -> WebP (quality=75) screenshot encoding via sharp
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 
 export const DEFAULT_BIND_ADDR = "127.0.0.1:8090";
 export const DEFAULT_TIMEOUT_MS = 30000;
@@ -47,6 +49,68 @@ export const ALLOWED_HEADERS = new Set([
 ]);
 
 const URL_CREDENTIALS_RE = /((?:https?|socks[45]h?):\/\/)([^/\s@]+)@/gi;
+const VERSION_TOKEN_RE = /\b(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9._-]+)?)\b/;
+export const MAX_TOOL_VERSION_CHARS = 64;
+
+export function normalizeToolVersion(raw) {
+  let cleaned = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (/^[vV]\d/.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+  cleaned = cleaned.replace(/[^\x20-\x7e]/g, "");
+  return cleaned.slice(0, MAX_TOOL_VERSION_CHARS).trim();
+}
+
+export function resolvePackageVersion(pkgName, { baseDir = process.cwd(), fallback = "" } = {}) {
+  const name = String(pkgName || "").trim();
+  if (name) {
+    try {
+      const pkgJsonPath = path.join(baseDir, "node_modules", ...name.split("/"), "package.json");
+      const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      const ver = normalizeToolVersion(parsed?.version);
+      if (ver) {
+        return ver;
+      }
+    } catch {
+      // Fall back to reading direct dependency pin from local package.json if installed node_modules is absent.
+    }
+    try {
+      const localPkg = JSON.parse(fs.readFileSync(path.join(baseDir, "package.json"), "utf8"));
+      const rawSpec = localPkg?.dependencies?.[name] ?? localPkg?.devDependencies?.[name];
+      if (typeof rawSpec === "string") {
+        const stripped = rawSpec.trim().replace(/^[~^=><\s]+/, "");
+        const ver = normalizeToolVersion(stripped);
+        if (ver) {
+          return ver;
+        }
+      }
+    } catch {
+      // Ignore missing package.json.
+    }
+  }
+  return normalizeToolVersion(fallback);
+}
+
+export function resolveCommandVersion(binPath, args = ["--version"], { fallback = "", timeoutMs = 3000 } = {}) {
+  try {
+    const out = execFileSync(binPath, args, {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const match = String(out || "").match(VERSION_TOKEN_RE);
+    if (match) {
+      return normalizeToolVersion(match[1]);
+    }
+  } catch (err) {
+    const combined = `${err?.stdout || ""}\n${err?.stderr || ""}`;
+    const match = combined.match(VERSION_TOKEN_RE);
+    if (match) {
+      return normalizeToolVersion(match[1]);
+    }
+  }
+  return normalizeToolVersion(fallback);
+}
 
 const NAMED_ENTITIES = Object.freeze({
   amp: "&",
@@ -705,15 +769,30 @@ export function createAdapterServer({
   extraCgroupPaths = [],
   sampleIntervalMs = DEFAULT_SAMPLE_INTERVAL_MS,
   cgroupScope = DEFAULT_MEMORY_SCOPE,
+  toolVersion = "",
   sharpLoader,
 }) {
   const mutex = new AsyncMutex();
+  const staticToolVersion =
+    typeof toolVersion === "function" ? "" : normalizeToolVersion(toolVersion);
 
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url || "/").split("?")[0];
 
     if (req.method === "GET" && pathname === "/healthz") {
-      writeJson(res, 200, { status: "ok", adapter: adapterSlug });
+      const payload = { status: "ok", adapter: adapterSlug };
+      let currentVersion = staticToolVersion;
+      if (typeof toolVersion === "function") {
+        try {
+          currentVersion = normalizeToolVersion(await toolVersion());
+        } catch {
+          currentVersion = "";
+        }
+      }
+      if (currentVersion) {
+        payload.tool_version = currentVersion;
+      }
+      writeJson(res, 200, payload);
       return;
     }
 
@@ -830,6 +909,7 @@ export function serveAdapter({
   supportsScreenshots = false,
   cgroupScope = DEFAULT_MEMORY_SCOPE,
   extraCgroupPaths = [],
+  toolVersion = "",
 }) {
   const { host, port } = parseBindAddr(process.env.ADAPTER_BIND_ADDR);
   const server = createAdapterServer({
@@ -838,6 +918,7 @@ export function serveAdapter({
     supportsScreenshots,
     cgroupScope,
     extraCgroupPaths,
+    toolVersion,
   });
 
   const shutdown = (sig) => {

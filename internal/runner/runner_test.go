@@ -40,18 +40,20 @@ func makeValidWebPBytes() []byte {
 }
 
 type memRunStore struct {
-	mu                sync.Mutex
-	runs              map[string]*db.Run
-	contenders        []db.Contender
-	targets           []db.Target
-	attempts          []db.Attempt
-	rollups           map[string][]metrics.ContenderRollup
-	enqueuedJobs      []*db.Job
-	stagedScreenshots map[string]bool
-	failInsertAfter   int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
-	failInsertOnce    bool
-	nextAttID         int64
-	nextJobID         int64
+	mu                    sync.Mutex
+	runs                  map[string]*db.Run
+	contenders            []db.Contender
+	targets               []db.Target
+	attempts              []db.Attempt
+	rollups               map[string][]metrics.ContenderRollup
+	enqueuedJobs          []*db.Job
+	stagedScreenshots     map[string]bool
+	failInsertAfter       int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
+	failInsertOnce        bool
+	failMarkCompletedOnce bool
+	listRunVersionsErr    error
+	nextAttID             int64
+	nextJobID             int64
 }
 
 func newMemRunStore() *memRunStore {
@@ -85,6 +87,10 @@ func (m *memRunStore) MarkRunRunning(_ context.Context, runID string, startedAt 
 func (m *memRunStore) MarkRunCompleted(_ context.Context, runID string, completedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failMarkCompletedOnce {
+		m.failMarkCompletedOnce = false
+		return errors.New("simulated transient mark completed failure")
+	}
 	r := m.runs[runID]
 	r.Status = "completed"
 	r.CompletedAt = &completedAt
@@ -210,10 +216,53 @@ func (m *memRunStore) InsertAttemptIdempotent(_ context.Context, a db.Attempt) (
 func (m *memRunStore) SaveRunRollups(_ context.Context, runID string, rollups []metrics.ContenderRollup) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	existingVers := make(map[string]*string)
+	for _, old := range m.rollups[runID] {
+		if old.InstalledVersion != nil {
+			v := *old.InstalledVersion
+			existingVers[old.ContenderSlug] = &v
+		}
+	}
 	cp := make([]metrics.ContenderRollup, len(rollups))
 	copy(cp, rollups)
+	for i := range cp {
+		if prev, ok := existingVers[cp[i].ContenderSlug]; ok {
+			cp[i].InstalledVersion = prev
+		}
+	}
 	m.rollups[runID] = cp
 	return nil
+}
+
+func (m *memRunStore) UpdateContenderInstalledVersion(_ context.Context, slug, version string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return nil
+	}
+	for i := range m.contenders {
+		if m.contenders[i].Slug == slug {
+			cp := v
+			m.contenders[i].InstalledVersion = &cp
+		}
+	}
+	return nil
+}
+
+func (m *memRunStore) ListRunInstalledVersions(_ context.Context, runID string) (map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listRunVersionsErr != nil {
+		return nil, m.listRunVersionsErr
+	}
+	out := make(map[string]string)
+	for _, r := range m.rollups[runID] {
+		if r.InstalledVersion != nil && strings.TrimSpace(*r.InstalledVersion) != "" {
+			out[r.ContenderSlug] = strings.TrimSpace(*r.InstalledVersion)
+		}
+	}
+	return out, nil
 }
 
 func (m *memRunStore) EnqueueJob(_ context.Context, jobType, runID string, _ any, maxAttempts int) (*db.Job, error) {
@@ -487,6 +536,10 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) 
 func TestRunnerIdempotentResumeOnRetryProducesZeroDuplicatesAndExactRollups(t *testing.T) {
 	var scrapeCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			return
+		}
 		scrapeCalls.Add(1)
 		var req adapter.ScrapeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -568,6 +621,10 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 	webpB64 := base64.StdEncoding.EncodeToString(makeValidWebPBytes())
 	var gotProxyURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			return
+		}
 		var req adapter.ScrapeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		gotProxyURL = req.ProxyURL
@@ -1358,6 +1415,10 @@ func TestRunnerDailyRunSSRFBlocklistAndEgressProxyEnforcement(t *testing.T) {
 			scrapedURLs []string
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+				return
+			}
 			var req adapter.ScrapeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
@@ -1694,5 +1755,313 @@ func TestRunnerLiveTestZeroRosterFailsAndPersistedRosterSurvivesRetry(t *testing
 	}
 	if len(storeRetry.attempts) != 1 || storeRetry.attempts[0].ContenderSlug != "playwright" {
 		t.Fatalf("retry mixed rosters: attempts = %+v, want strictly [playwright]", storeRetry.attempts)
+	}
+}
+
+func TestRunnerProbesAdapterInstalledVersionAndPublishesSnapshot(t *testing.T) {
+	var pwHealthHits atomic.Int32
+	pwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			pwHealthHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "v1.65.2",
+			})
+			return
+		}
+		mem := 120.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     90,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer pwSrv.Close()
+
+	// Second adapter returns 500 on /healthz to prove version probing is best-effort
+	// and falls back cleanly to catalog installed_version without failing the run.
+	scraplingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		mem := 85.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     110,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer scraplingSrv.Close()
+
+	store := newMemRunStore()
+	runID := "55555555-5555-5555-5555-555555555555"
+	fallbackVer := "0.5.2"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+		{Slug: "scrapling", DisplayName: "Scrapling", Kind: "stealth_browser", Enabled: true, InstalledVersion: &fallbackVer},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "a.example.org", URL: "https://a.example.org/", Enabled: true},
+		{ID: 2, Domain: "b.example.org", URL: "https://b.example.org/", Enabled: true},
+	}
+
+	pub := &captureSnapshotPublisher{}
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL: func(c db.Contender) string {
+			if c.Slug == "playwright" {
+				return pwSrv.URL
+			}
+			return scraplingSrv.URL
+		},
+		LiveEgressProxy:   &stubLiveEgressProxy{},
+		VerdictEngine:     verdict.NewEngine(nil),
+		SnapshotPublisher: pub,
+		RunnerMode:        "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if got := pwHealthHits.Load(); got != 1 {
+		t.Fatalf("playwright /healthz hits = %d, want 1 (probed once per contender per run)", got)
+	}
+	// Catalog contender installed_version must be updated with normalized "1.65.2".
+	if store.contenders[0].InstalledVersion == nil || *store.contenders[0].InstalledVersion != "1.65.2" {
+		t.Fatalf("playwright catalog InstalledVersion = %v, want 1.65.2", store.contenders[0].InstalledVersion)
+	}
+	// Rollups must capture probed "1.65.2" for playwright and leave scrapling nil
+	// (never backfilling unknown run versions from the mutable catalog).
+	rollupVer := make(map[string]string)
+	for _, ro := range store.rollups[runID] {
+		if ro.InstalledVersion != nil {
+			rollupVer[ro.ContenderSlug] = *ro.InstalledVersion
+		}
+	}
+	if rollupVer["playwright"] != "1.65.2" {
+		t.Fatalf("saved rollup playwright version = %q, want 1.65.2", rollupVer["playwright"])
+	}
+	if _, hasScrapling := rollupVer["scrapling"]; hasScrapling {
+		t.Fatalf("saved rollup scrapling version = %q, want absent when /healthz probe failed", rollupVer["scrapling"])
+	}
+
+	// If ListRunInstalledVersions fails during ExecuteSnapshot, snapshot publication
+	// must return an error so the worker retries instead of publishing incomplete versions.
+	store.listRunVersionsErr = errors.New("transient db timeout")
+	if err := r.ExecuteSnapshot(context.Background(), runID); err == nil {
+		t.Fatal("expected ExecuteSnapshot to fail and trigger retry when ListRunInstalledVersions errors")
+	}
+	if len(pub.snaps) != 0 {
+		t.Fatalf("published snapshots on lookup error = %d, want 0", len(pub.snaps))
+	}
+	store.listRunVersionsErr = nil
+
+	// Simulate a later catalog upgrade before snapshot publishing: ExecuteSnapshot must
+	// still emit this run's persisted version ("1.65.2") and omit scrapling's unknown version.
+	newerCatalog := "1.66.0"
+	store.contenders[0].InstalledVersion = &newerCatalog
+	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteSnapshot: %v", err)
+	}
+	if len(pub.snaps) != 1 {
+		t.Fatalf("published snapshots = %d, want 1", len(pub.snaps))
+	}
+	snapVer := make(map[string]string)
+	for _, cs := range pub.snaps[0].Contenders {
+		if cs.InstalledVersion != nil {
+			snapVer[cs.ContenderSlug] = *cs.InstalledVersion
+		}
+	}
+	if snapVer["playwright"] != "1.65.2" {
+		t.Fatalf("snapshot playwright version = %q, want 1.65.2", snapVer["playwright"])
+	}
+	if _, hasScrapling := snapVer["scrapling"]; hasScrapling {
+		t.Fatalf("snapshot scrapling version = %q, want absent (must not backfill from catalog)", snapVer["scrapling"])
+	}
+}
+
+func TestRunnerCompletionRetryPreservesSavedPerRunVersion(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		currentVersion = "1.65.1"
+		healthHits     atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			mu.Lock()
+			v := currentVersion
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": v,
+			})
+			return
+		}
+		mem := 110.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     80,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	store.failMarkCompletedOnce = true
+	runID := "66666666-6666-6666-6666-666666666666"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "a.example.org", URL: "https://a.example.org/", Enabled: true},
+	}
+
+	r, err := New(Options{
+		Store:           store,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Phase 1: attempts + SaveRunRollups succeed (recording 1.65.1), MarkRunCompleted fails transiently.
+	if err := r.ExecuteRun(context.Background(), runID); err == nil {
+		t.Fatal("expected phase 1 ExecuteRun to fail on transient MarkRunCompleted error")
+	}
+	if got := healthHits.Load(); got != 1 {
+		t.Fatalf("phase 1 /healthz hits = %d, want 1", got)
+	}
+
+	// Deploy a newer adapter version BEFORE the retry executes.
+	mu.Lock()
+	currentVersion = "1.65.2"
+	mu.Unlock()
+
+	// Phase 2 retry: skips already-persisted attempts, must NOT re-probe /healthz or overwrite 1.65.1.
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("phase 2 ExecuteRun retry: %v", err)
+	}
+	if got := healthHits.Load(); got != 1 {
+		t.Fatalf("total /healthz hits after zero-attempt completion retry = %d, want strictly 1", got)
+	}
+	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion == nil || *store.rollups[runID][0].InstalledVersion != "1.65.1" {
+		t.Fatalf("saved rollup version after retry = %+v, want strictly preserved 1.65.1", store.rollups[runID])
+	}
+}
+
+func TestRunnerPolicySkippedRetryDoesNotStampOldAttemptsWithNewVersion(t *testing.T) {
+	var healthHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "1.99.0",
+			})
+			return
+		}
+		t.Errorf("unexpected adapter scrape call to %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	runID := "77777777-7777-7777-7777-777777777777"
+	t1ID := int64(1)
+	t2ID := int64(2)
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: t1ID, Domain: "done.example.org", URL: "https://done.example.org/", Enabled: true},
+		// Target 2 is a restricted/loopback URL rejected by SSRF policy before adapter dispatch.
+		{ID: t2ID, Domain: "localhost", URL: "http://127.0.0.1/admin", Enabled: true},
+	}
+	// Earlier phase already persisted attempt 1 before rollups were saved.
+	store.attempts = []db.Attempt{
+		{
+			ID:            1,
+			RunID:         runID,
+			ContenderSlug: "playwright",
+			TargetID:      &t1ID,
+			TargetURL:     "https://done.example.org/",
+			Verdict:       "pass",
+			TimingMS:      100,
+		},
+	}
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL:    func(db.Contender) string { return srv.URL },
+		Validator: ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: testStaticResolver{
+				ips: map[string][]net.IPAddr{
+					"done.example.org": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+			},
+		}),
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if got := healthHits.Load(); got != 0 {
+		t.Fatalf("/healthz hits on zero-dispatch policy-skipped retry = %d, want 0", got)
+	}
+	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion != nil {
+		t.Fatalf("rollup installed_version = %+v, want nil when retry dispatched zero scrapes", store.rollups[runID])
 	}
 }

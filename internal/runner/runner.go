@@ -374,10 +374,25 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		completedWork[makeWorkKey(att.ContenderSlug, att.TargetID, att.TargetURL)] = struct{}{}
 	}
 
+	// Load any already-saved per-run installed versions so retries after
+	// SaveRunRollups (e.g., if MarkRunCompleted failed transiently) strictly
+	// preserve the recorded version instead of overwriting it with a newer deploy.
+	savedRunVersions := make(map[string]string)
+	if versionLoader, ok := r.store.(interface {
+		ListRunInstalledVersions(ctx context.Context, runID string) (map[string]string, error)
+	}); ok {
+		loaded, loadErr := versionLoader.ListRunInstalledVersions(ctx, run.ID)
+		if loadErr != nil {
+			return fmt.Errorf("runner: load saved installed versions for %s: %w", run.ID, loadErr)
+		}
+		savedRunVersions = loaded
+	}
+
 	var (
-		mu            sync.Mutex
-		firstFatalErr error
-		wg            sync.WaitGroup
+		mu               sync.Mutex
+		firstFatalErr    error
+		observedVersions = make(map[string]string, len(contenders))
+		wg               sync.WaitGroup
 	)
 
 	// Concurrency invariant: exactly 1 goroutine per enabled contender slug,
@@ -389,6 +404,7 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		go func() {
 			defer wg.Done()
 			baseURL := r.adapterURL(contender)
+			executedAnyAttempt := false
 
 			for _, target := range targets {
 				if ctx.Err() != nil {
@@ -407,6 +423,9 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					mu.Unlock()
 					return
 				}
+				if pubAtt != nil {
+					executedAnyAttempt = true
+				}
 
 				if run.RunType == "live" && r.events != nil && pubAtt != nil && inserted {
 					r.events.Publish(run.ID, Event{
@@ -414,6 +433,23 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 						RunID:   run.ID,
 						Attempt: pubAtt,
 					})
+				}
+			}
+
+			// Probe GET /healthz once per contender only when this execution actually
+			// ran attempts and no per-run version is already persisted for this run.
+			if ctx.Err() == nil && executedAnyAttempt && savedRunVersions[contender.Slug] == "" {
+				if ver := r.probeAdapterVersion(ctx, baseURL); ver != "" {
+					mu.Lock()
+					observedVersions[contender.Slug] = ver
+					mu.Unlock()
+					if updater, ok := r.store.(interface {
+						UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
+					}); ok {
+						if updErr := updater.UpdateContenderInstalledVersion(ctx, contender.Slug, ver); updErr != nil && r.logger != nil {
+							r.logger.Printf("runner: record installed_version for %s: %v", contender.Slug, updErr)
+						}
+					}
 				}
 			}
 		}()
@@ -435,6 +471,16 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		return fmt.Errorf("runner: load persisted attempts for rollups %s: %w", run.ID, err)
 	}
 	rollups := rollupsFromAttempts(persistedAttempts)
+	for i := range rollups {
+		slug := rollups[i].ContenderSlug
+		if ver := savedRunVersions[slug]; ver != "" {
+			v := ver
+			rollups[i].InstalledVersion = &v
+		} else if ver := observedVersions[slug]; ver != "" {
+			v := ver
+			rollups[i].InstalledVersion = &v
+		}
+	}
 	if err := r.store.SaveRunRollups(ctx, run.ID, rollups); err != nil {
 		return fmt.Errorf("runner: save rollups for %s: %w", run.ID, err)
 	}
@@ -494,6 +540,20 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 		return fmt.Errorf("runner snapshot: list persisted attempts for %s: %w", run.ID, err)
 	}
 	rollups := rollupsFromAttempts(persistedAttempts)
+	if versionLoader, ok := r.store.(interface {
+		ListRunInstalledVersions(ctx context.Context, runID string) (map[string]string, error)
+	}); ok {
+		runVersions, loadErr := versionLoader.ListRunInstalledVersions(ctx, run.ID)
+		if loadErr != nil {
+			return fmt.Errorf("runner snapshot: list run installed versions for %s: %w", run.ID, loadErr)
+		}
+		for i := range rollups {
+			if ver := runVersions[rollups[i].ContenderSlug]; ver != "" {
+				v := ver
+				rollups[i].InstalledVersion = &v
+			}
+		}
+	}
 
 	snapDBAttempts, err := r.store.ListSnapshotAttemptsByRun(ctx, run.ID)
 	if err != nil {
@@ -902,6 +962,22 @@ func nonEmptyPtr(s string) *string {
 		return nil
 	}
 	return &t
+}
+
+func (r *Runner) probeAdapterVersion(ctx context.Context, baseURL string) string {
+	prober, ok := r.adapterClient.(interface {
+		HealthInfo(ctx context.Context, baseURL string) (*adapter.HealthResponse, error)
+	})
+	if !ok || strings.TrimSpace(baseURL) == "" {
+		return ""
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	info, err := prober.HealthInfo(probeCtx, baseURL)
+	if err != nil || info == nil {
+		return ""
+	}
+	return adapter.NormalizeToolVersion(info.ToolVersion)
 }
 
 func scrubPotentialSecret(msg, secret string) string {

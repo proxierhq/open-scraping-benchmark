@@ -2,11 +2,13 @@
 
 FROM python:3.12-slim
 
-ARG OBSCURA_RELEASE_URL=https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-linux.tar.gz
+ARG OBSCURA_VERSION=v0.2.8
+ARG OBSCURA_RELEASE_URL=https://github.com/h4ckf0r0day/obscura/releases/download/${OBSCURA_VERSION}/obscura-x86_64-linux.tar.gz
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
+    OBSCURA_VERSION=${OBSCURA_VERSION} \
     OBSCURA_BIN=/usr/local/bin/obscura \
     ADAPTER_BIND_ADDR=:8090
 

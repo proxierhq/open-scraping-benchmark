@@ -10,8 +10,10 @@ import {
   encodeScreenshotWebpB64,
   extractHtmlMetadata,
   filterHeadersSubset,
+  normalizeToolVersion,
   parseProxyUrl,
   parseWebpDimensions,
+  resolvePackageVersion,
   scrubProxyCredentials,
 } from "./node_runtime.mjs";
 import { createFirecrawlScrapeFn } from "../firecrawl/app.mjs";
@@ -501,5 +503,46 @@ test("stack_cgroup downgrades cleanly to container_cgroup with true adapter peak
   } finally {
     await close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("healthz reports normalized tool_version and resolvePackageVersion reads pinned package.json", async () => {
+  assert.equal(normalizeToolVersion("v1.65.2\n"), "1.65.2");
+  assert.equal(normalizeToolVersion("V2.8.0"), "2.8.0");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proxier-node-ver-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({ dependencies: { playwright: "1.65.2" } }),
+    );
+    assert.equal(resolvePackageVersion("playwright", { baseDir: tmpDir }), "1.65.2");
+
+    const nmDir = path.join(tmpDir, "node_modules", "playwright");
+    fs.mkdirSync(nmDir, { recursive: true });
+    fs.writeFileSync(path.join(nmDir, "package.json"), JSON.stringify({ version: "1.65.3" }));
+    assert.equal(resolvePackageVersion("playwright", { baseDir: tmpDir }), "1.65.3");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const { baseUrl, close } = await startTestServer({
+    adapterSlug: "playwright",
+    toolVersion: "v1.65.2",
+    cgroupPaths: ["/nonexistent/cgroup"],
+    async scrapeFn(req) {
+      return { http_status: 200, final_url: req.url, html: "<p>ok</p>" };
+    },
+  });
+  try {
+    const resp = await fetch(`${baseUrl}/healthz`);
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), {
+      status: "ok",
+      adapter: "playwright",
+      tool_version: "1.65.2",
+    });
+  } finally {
+    await close();
   }
 });

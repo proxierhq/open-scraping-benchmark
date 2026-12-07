@@ -326,6 +326,68 @@ export function createFirecrawlScrapeFn({
   };
 }
 
+export function createFirecrawlVersionResolver({
+  apiUrl = process.env.FIRECRAWL_API_URL || "http://firecrawl-api:3002",
+  fallbackVersion = process.env.FIRECRAWL_VERSION || "",
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 1500,
+} = {}) {
+  const normalizedApiUrl = String(apiUrl || "").trim().replace(/\/+$/, "");
+  const fallback = String(fallbackVersion || "").trim();
+
+  return async function resolveFirecrawlVersion() {
+    if (!normalizedApiUrl) {
+      return "";
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchImpl(`${normalizedApiUrl}/`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        controller.abort();
+        try {
+          await resp.body?.cancel?.();
+        } catch {
+          // ignore body cancel errors on unhealthy probe
+        }
+        return "";
+      }
+      const headerVer = String(
+        resp.headers?.get?.("x-firecrawl-version") ||
+          resp.headers?.get?.("X-Firecrawl-Version") ||
+          "",
+      ).trim();
+      let bodyVer = "";
+      try {
+        const text = await resp.text();
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && typeof parsed.version === "string") {
+          bodyVer = parsed.version.trim();
+        }
+      } catch {
+        // non-JSON root response is fine; fall back to runtime Compose env
+      }
+      if (headerVer) {
+        return headerVer;
+      }
+      // Upstream Firecrawl's apps/api/package.json hardcodes "1.0.0"; treat any
+      // explicit non-placeholder version from the running API as authoritative.
+      if (bodyVer && bodyVer !== "1.0.0") {
+        return bodyVer;
+      }
+      return fallback;
+    } catch {
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 async function main() {
   const gatewayBindAddr = (process.env.FIRECRAWL_PROXY_GATEWAY_BIND_ADDR || "").trim();
   const externalGatewayUrl = (process.env.FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL || "").trim();
@@ -356,6 +418,7 @@ async function main() {
     supportsScreenshots: true,
     cgroupScope: "stack_cgroup",
     extraCgroupPaths: parseSidecarCgroupPaths(),
+    toolVersion: createFirecrawlVersionResolver(),
   });
 }
 

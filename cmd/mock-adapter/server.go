@@ -87,8 +87,9 @@ func (s *MockServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
-			"status":  "ok",
-			"adapter": "mock",
+			"status":       "ok",
+			"adapter":      "mock",
+			"tool_version": "mock-1.0.0",
 		})
 	})
 	mux.HandleFunc("POST /scrape", s.handleScrape)

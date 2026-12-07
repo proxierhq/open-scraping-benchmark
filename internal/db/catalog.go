@@ -172,7 +172,7 @@ func (s *Store) ListContenders(ctx context.Context, enabledOnly bool) ([]Contend
 	query := `
 		SELECT slug, display_name, kind, language, default_mode, headed,
 		       supports_screenshots, memory_scope, license, repo_url,
-		       version_pin, notes, enabled, live_test_enabled, created_at, updated_at
+		       version_pin, installed_version, notes, enabled, live_test_enabled, created_at, updated_at
 		FROM bench.contenders
 	`
 	if enabledOnly {
@@ -201,6 +201,7 @@ func (s *Store) ListContenders(ctx context.Context, enabledOnly bool) ([]Contend
 			&c.License,
 			&c.RepoURL,
 			&c.VersionPin,
+			&c.InstalledVersion,
 			&c.Notes,
 			&c.Enabled,
 			&c.LiveTestEnabled,
@@ -226,7 +227,7 @@ func (s *Store) GetContender(ctx context.Context, slug string) (*Contender, erro
 	err := s.pool.QueryRow(ctx, `
 		SELECT slug, display_name, kind, language, default_mode, headed,
 		       supports_screenshots, memory_scope, license, repo_url,
-		       version_pin, notes, enabled, live_test_enabled, created_at, updated_at
+		       version_pin, installed_version, notes, enabled, live_test_enabled, created_at, updated_at
 		FROM bench.contenders
 		WHERE slug = $1
 	`, strings.TrimSpace(slug)).Scan(
@@ -241,6 +242,7 @@ func (s *Store) GetContender(ctx context.Context, slug string) (*Contender, erro
 		&c.License,
 		&c.RepoURL,
 		&c.VersionPin,
+		&c.InstalledVersion,
 		&c.Notes,
 		&c.Enabled,
 		&c.LiveTestEnabled,
@@ -281,7 +283,7 @@ func (s *Store) UpdateContender(ctx context.Context, slug string, patch Contende
 		WHERE slug = $1
 		RETURNING slug, display_name, kind, language, default_mode, headed,
 		          supports_screenshots, memory_scope, license, repo_url,
-		          version_pin, notes, enabled, live_test_enabled, created_at, updated_at
+		          version_pin, installed_version, notes, enabled, live_test_enabled, created_at, updated_at
 	`,
 		strings.TrimSpace(slug),
 		trimPtr(patch.DisplayName),
@@ -305,6 +307,7 @@ func (s *Store) UpdateContender(ctx context.Context, slug string, patch Contende
 		&c.License,
 		&c.RepoURL,
 		&c.VersionPin,
+		&c.InstalledVersion,
 		&c.Notes,
 		&c.Enabled,
 		&c.LiveTestEnabled,
@@ -318,6 +321,28 @@ func (s *Store) UpdateContender(ctx context.Context, slug string, patch Contende
 		return nil, fmt.Errorf("update contender %q: %w", slug, err)
 	}
 	return &c, nil
+}
+
+// UpdateContenderInstalledVersion records the latest runtime-reported tool version
+// for a contender without disturbing admin metadata `updated_at` timestamps.
+func (s *Store) UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error {
+	if s == nil || s.pool == nil {
+		return errors.New("db store pool is nil")
+	}
+	cleanSlug := strings.TrimSpace(slug)
+	cleanVer := strings.TrimSpace(version)
+	if cleanSlug == "" || cleanVer == "" {
+		return nil
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE bench.contenders
+		SET installed_version = $2
+		WHERE slug = $1
+		  AND installed_version IS DISTINCT FROM $2
+	`, cleanSlug, cleanVer); err != nil {
+		return fmt.Errorf("update contender %q installed_version: %w", cleanSlug, err)
+	}
+	return nil
 }
 
 // ListTargets returns target sites from `bench.targets` ordered by domain.

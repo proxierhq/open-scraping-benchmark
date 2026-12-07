@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1
 
-FROM lightpanda/browser:latest AS lightpanda-bin
-
 FROM node:22-bookworm-slim
 
+ARG LIGHTPANDA_VERSION=1.0.7
+ARG LIGHTPANDA_RELEASE_URL=https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/lightpanda-x86_64-linux
+
 ENV NODE_ENV=production \
+    LIGHTPANDA_VERSION=${LIGHTPANDA_VERSION} \
     LIGHTPANDA_BIN=/usr/local/bin/lightpanda \
     LIGHTPANDA_DISABLE_TELEMETRY=true \
     ADAPTER_BIND_ADDR=:8090
@@ -13,9 +15,11 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
+    && curl -fsSL "${LIGHTPANDA_RELEASE_URL}" -o /usr/local/bin/lightpanda \
+    && chmod +x /usr/local/bin/lightpanda \
+    && apt-get purge -y --auto-remove curl \
     && rm -rf /var/lib/apt/lists/*
-
-COPY --from=lightpanda-bin /bin/lightpanda /usr/local/bin/lightpanda
 
 COPY lightpanda/package.json /app/package.json
 RUN npm install --omit=dev
@@ -23,8 +27,7 @@ RUN npm install --omit=dev
 COPY _shared/node_runtime.mjs /app/_shared/node_runtime.mjs
 COPY lightpanda/app.mjs /app/app.mjs
 
-RUN chmod +x /usr/local/bin/lightpanda \
-    && chown -R node:node /app
+RUN chown -R node:node /app
 
 USER node
 EXPOSE 8090

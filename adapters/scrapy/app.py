@@ -26,6 +26,7 @@ from _shared.py_runtime import (  # noqa: E402
     classify_error_kind,
     filter_headers_subset,
     scrub_proxy_credentials,
+    resolve_package_version,
     serve_adapter,
 )
 
@@ -184,4 +185,4 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
 
 if __name__ == "__main__":
-    serve_adapter("scrapy", scrape, supports_screenshots=False)
+    serve_adapter("scrapy", scrape, supports_screenshots=False, tool_version=resolve_package_version("Scrapy"))

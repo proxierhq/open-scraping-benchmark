@@ -18,7 +18,40 @@ const (
 	DefaultTimeoutMS     = 30000
 	DefaultMemoryScope   = "container_cgroup"
 	maxResponseBodyBytes = 16 << 20 // 16 MiB safety bound for response JSON + optional WebP
+	maxHealthBodyBytes   = 16 << 10 // 16 KiB safety bound for GET /healthz JSON
+	maxToolVersionChars  = 64
 )
+
+// HealthResponse defines the GET /healthz JSON payload returned by adapter containers.
+type HealthResponse struct {
+	Status      string `json:"status"`
+	Adapter     string `json:"adapter,omitempty"`
+	ToolVersion string `json:"tool_version,omitempty"`
+}
+
+// NormalizeToolVersion sanitizes a reported adapter tool_version string into a
+// compact printable ASCII token (at most 64 chars) or empty string if invalid.
+func NormalizeToolVersion(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > 1 && (trimmed[0] == 'v' || trimmed[0] == 'V') && trimmed[1] >= '0' && trimmed[1] <= '9' {
+		trimmed = trimmed[1:]
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if ch >= 32 && ch < 127 {
+			b.WriteByte(ch)
+		}
+		if b.Len() >= maxToolVersionChars {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // ScrapeRequest defines the POST /scrape request contract sent to adapter containers.
 type ScrapeRequest struct {
@@ -71,21 +104,39 @@ func NewClient(httpClient *http.Client) *Client {
 
 // Health verifies an adapter's GET /healthz endpoint responds with 200 OK.
 func (c *Client) Health(ctx context.Context, baseURL string) error {
+	_, err := c.HealthInfo(ctx, baseURL)
+	return err
+}
+
+// HealthInfo queries an adapter's GET /healthz endpoint and parses its metadata,
+// including the optional `tool_version` string reported by the container runtime.
+func (c *Client) HealthInfo(ctx context.Context, baseURL string) (*HealthResponse, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/healthz"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return fmt.Errorf("build adapter health request: %w", err)
+		return nil, fmt.Errorf("build adapter health request: %w", err)
 	}
+	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("adapter health check failed: %w", err)
+		return nil, fmt.Errorf("adapter health check failed: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHealthBodyBytes))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("adapter health check returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("adapter health check returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	if readErr != nil {
+		return nil, fmt.Errorf("read adapter health response: %w", readErr)
+	}
+
+	var parsed HealthResponse
+	if len(bytes.TrimSpace(body)) > 0 {
+		_ = json.Unmarshal(body, &parsed)
+	}
+	parsed.ToolVersion = NormalizeToolVersion(parsed.ToolVersion)
+	return &parsed, nil
 }
 
 // Scrape sends a POST /scrape request to the adapter and parses its response.
