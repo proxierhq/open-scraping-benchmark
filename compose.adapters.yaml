@@ -79,9 +79,11 @@ services:
     environment:
       ADAPTER_BIND_ADDR: ":8090"
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
+      FIRECRAWL_PLAYWRIGHT_URL: "${FIRECRAWL_PLAYWRIGHT_URL:-http://firecrawl-playwright:3000/scrape}"
       FIRECRAWL_PROXY_GATEWAY_BIND_ADDR: "${FIRECRAWL_PROXY_GATEWAY_BIND_ADDR:-:8091}"
       FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL: "${FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL:-}"
       FIRECRAWL_PROXY_GATEWAY_TOKEN: "${FIRECRAWL_PROXY_GATEWAY_TOKEN:-}"
+      FIRECRAWL_ALLOWED_UPSTREAM_HOSTS: "${FIRECRAWL_ALLOWED_UPSTREAM_HOSTS:-}"
       # Comma-separated cgroup memory.current paths under /host-cgroup for all
       # Firecrawl sidecars. When unset or any path is unreadable, the runtime
       # automatically downgrades memory_scope to container_cgroup.

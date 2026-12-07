@@ -91,15 +91,56 @@ async function callFirecrawl(endpoint, body, headers, timeoutMs, fetchImpl) {
 
 export function createFirecrawlScrapeFn({
   apiUrl = process.env.FIRECRAWL_API_URL || "http://firecrawl-api:3002",
+  playwrightCleanupUrl = process.env.FIRECRAWL_PLAYWRIGHT_URL || "",
   proxyEnforcedGatewayUrl = process.env.FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL || "",
   proxyGateway = null,
   fetchImpl = fetch,
-  postCompleteQuietMs = 150,
-  abortDrainQuietMs = 300,
-  abortDrainMaxWaitMs = 2000,
+  cleanupBarrierTimeoutMs = 5000,
+  postCompleteQuietMs = 50,
+  abortDrainQuietMs = 150,
+  abortDrainMaxWaitMs = 1000,
 } = {}) {
   const normalizedApiUrl = String(apiUrl).replace(/\/+$/, "");
+  const normalizedPlaywrightUrl = String(playwrightCleanupUrl || "").trim();
   const normalizedGatewayUrl = String(proxyEnforcedGatewayUrl || "").trim().replace(/\/+$/, "");
+  // Tracks whether the prior proxied attempt has confirmed Playwright cleanup via
+  // the single-permit semaphore barrier before another proxy session may open.
+  let priorCleanupPending = false;
+
+  async function runPlaywrightCleanupBarrier() {
+    if (!normalizedPlaywrightUrl) {
+      return true;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), cleanupBarrierTimeoutMs);
+    try {
+      // With MAX_CONCURRENT_PAGES=1 on firecrawl-playwright, POST /scrape with a
+      // syntactically valid RFC 2606 .invalid URL blocks at pageSemaphore.acquire()
+      // until the previous attempt's `finally { page.close(); context.close(); }`
+      // has completely finished, then hits our closed (403) gateway immediately with
+      // zero upstream egress and releases the semaphore.
+      const resp = await fetchImpl(normalizedPlaywrightUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          url: "http://barrier.invalid/",
+          timeout: Math.min(1000, cleanupBarrierTimeoutMs),
+        }),
+        signal: controller.signal,
+      });
+      // Drain body cleanly; 200 or 500 both prove the semaphore was acquired and released
+      // (400 would indicate URL validation rejected before acquiring the semaphore).
+      await resp.text().catch(() => {});
+      return resp.status !== 400;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   return async function scrape(req) {
     const requestedProxy = String(req.proxy_url || "").trim();
@@ -116,6 +157,19 @@ export function createFirecrawlScrapeFn({
         targetBaseUrl = normalizedGatewayUrl;
         requestHeaders["X-Proxier-Upstream-Proxy"] = requestedProxy;
       } else if (proxyGateway && proxyGateway.isRunning()) {
+        if (priorCleanupPending) {
+          const cleared = await runPlaywrightCleanupBarrier();
+          if (!cleared) {
+            return {
+              http_status: 0,
+              final_url: req.url,
+              error_kind: "proxy_error",
+              error_message:
+                "refusing to open next firecrawl proxy session until prior playwright context cleanup is confirmed",
+            };
+          }
+          priorCleanupPending = false;
+        }
         try {
           gatewaySession = proxyGateway.beginSession(requestedProxy);
         } catch (err) {
@@ -229,11 +283,11 @@ export function createFirecrawlScrapeFn({
     } finally {
       if (gatewaySession) {
         gatewaySession.end();
+        if (normalizedPlaywrightUrl) {
+          const barrierConfirmed = await runPlaywrightCleanupBarrier();
+          priorCleanupPending = !barrierConfirmed;
+        }
         if (proxyGateway && typeof proxyGateway.waitForQuiet === "function") {
-          // Even on HTTP 200, Firecrawl Playwright sends res.json() right before
-          // closing its page/BrowserContext in `finally`. Keeping the gateway closed
-          // (403) during a brief quiet window ensures any teardown beacons/subrequests
-          // fail closed before the concurrency-1 mutex allows the next attempt.
           const quietMs = cleanSidecarCompletion ? postCompleteQuietMs : abortDrainQuietMs;
           if (quietMs > 0) {
             await proxyGateway.waitForQuiet({

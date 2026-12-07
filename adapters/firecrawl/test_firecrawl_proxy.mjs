@@ -758,3 +758,149 @@ test("allowedUpstreamHosts restricts upstream proxy host to pinned go-engine", a
     await gw.close();
   }
 });
+
+test("playwright cleanup barrier blocks next proxy session until prior context teardown completes and fails closed on barrier error", async () => {
+  const upstreamAuths = [];
+  const upstreamProxy = http.createServer((req, res) => {
+    upstreamAuths.push({ url: req.url, auth: req.headers["proxy-authorization"] || "" });
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end("<html><title>OK</title><body>ok</body></html>");
+  });
+  const upAddr = await listenServer(upstreamProxy);
+  const gw = createFirecrawlProxyGateway({ bindAddr: "127.0.0.1:0" });
+  const gwAddr = await gw.start();
+
+  // Simulate Firecrawl Playwright with MAX_CONCURRENT_PAGES=1 where attempt A
+  // returns res.json() first and then finishes closing its context 120ms later
+  // (firing a delayed request at 80ms before releasing the semaphore).
+  let semaphoreLocked = false;
+  let releaseWaiters = [];
+  const acquireSem = () =>
+    semaphoreLocked
+      ? new Promise((resolve) => releaseWaiters.push(resolve))
+      : ((semaphoreLocked = true), Promise.resolve());
+  const releaseSem = () => {
+    const next = releaseWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      semaphoreLocked = false;
+    }
+  };
+
+  let failBarrier = false;
+  let barrierCalls = 0;
+
+  const fakeFetch = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (String(url) === "http://firecrawl-playwright:3000/scrape") {
+      barrierCalls += 1;
+      if (failBarrier) {
+        throw new Error("playwright wedged");
+      }
+      await acquireSem();
+      try {
+        // Barrier hits the closed (403) gateway immediately.
+        const r = await sendProxyHttpGet({
+          proxyHost: gwAddr.host,
+          proxyPort: gwAddr.port,
+          targetUrl: body.url,
+        });
+        assert.equal(r.statusCode, 403);
+        return { ok: false, status: 500, text: async () => "proxy 403" };
+      } finally {
+        releaseSem();
+      }
+    }
+
+    // Normal /v1/scrape call: acquire semaphore, make proxied request, then return
+    // response BEFORE closing context (delayed teardown fires at 80ms, releases at 120ms).
+    await acquireSem();
+    await sendProxyHttpGet({
+      proxyHost: gwAddr.host,
+      proxyPort: gwAddr.port,
+      targetUrl: body.url,
+    });
+    setTimeout(async () => {
+      // Delayed teardown request from attempt A MUST hit closed 403 gateway, NEVER attempt B!
+      await sendProxyHttpGet({
+        proxyHost: gwAddr.host,
+        proxyPort: gwAddr.port,
+        targetUrl: `${body.url}-delayed-teardown`,
+      }).catch(() => {});
+      setTimeout(() => releaseSem(), 40);
+    }, 80);
+
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          success: true,
+          data: {
+            html: "<html><title>OK</title><body>ok</body></html>",
+            metadata: { statusCode: 200, sourceURL: body.url, title: "OK" },
+          },
+        }),
+    };
+  };
+
+  try {
+    const scrape = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      playwrightCleanupUrl: "http://firecrawl-playwright:3000/scrape",
+      proxyEnforcedGatewayUrl: "",
+      proxyGateway: gw,
+      fetchImpl: fakeFetch,
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+    });
+
+    // Attempt A finishes; barrier waits for Attempt A's 80ms delayed teardown + 120ms semaphore release!
+    const resA = await scrape({
+      url: "http://example.com/attempt-a",
+      proxy_url: `http://sess-a:pa@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    assert.equal(resA.http_status, 200);
+    assert.equal(barrierCalls, 1);
+
+    // Attempt B opens its session ONLY after Attempt A's context is confirmed closed.
+    const resB = await scrape({
+      url: "http://example.com/attempt-b",
+      proxy_url: `http://sess-b:pb@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    assert.equal(resB.http_status, 200);
+    assert.equal(barrierCalls, 2);
+
+    // Delayed teardown request NEVER reached upstreamProxy with Attempt B's credentials!
+    assert.deepEqual(
+      upstreamAuths.map((x) => x.url),
+      ["http://example.com/attempt-a", "http://example.com/attempt-b"],
+    );
+
+    // If barrier fails/wedges after Attempt C, Attempt D MUST fail closed with proxy_error!
+    failBarrier = true;
+    await scrape({
+      url: "http://example.com/attempt-c",
+      proxy_url: `http://sess-c:pc@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    const resD = await scrape({
+      url: "http://example.com/attempt-d",
+      proxy_url: `http://sess-d:pd@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 5000,
+      capture_screenshot: false,
+    });
+    assert.equal(resD.http_status, 0);
+    assert.equal(resD.error_kind, "proxy_error");
+    assert.match(resD.error_message, /cleanup is confirmed/i);
+  } finally {
+    await gw.close();
+    await closeServer(upstreamProxy);
+  }
+});
