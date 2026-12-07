@@ -881,6 +881,34 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 	}
 
 	// 3. Create a completed daily run with attempts containing sensitive visible_text_sample and error_message.
+	// Also test legacy credential-bearing target URL projection on an existing row while preserving canonical query params.
+	if _, err := pool.Exec(ctx,
+		`UPDATE bench.targets SET url = $1 WHERE id = $2`,
+		"https://legacyuser:legacypass@shop.example.com/item?intl=nosplash&api_key=leakme&lang=en-us#frag",
+		tRetailAkamai.ID,
+	); err != nil {
+		t.Fatalf("seed legacy credential URL: %v", err)
+	}
+	wantSanitizedShopURL := "https://shop.example.com/item?intl=nosplash&lang=en-us"
+
+	sanitizedDomRec := httptest.NewRecorder()
+	handler.ServeHTTP(sanitizedDomRec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+	if sanitizedDomRec.Code != http.StatusOK {
+		t.Fatalf("sanitized GET /api/v1/domains status = %d, want 200", sanitizedDomRec.Code)
+	}
+	for _, leaked := range []string{"legacyuser", "legacypass", "leakme", "api_key"} {
+		if strings.Contains(sanitizedDomRec.Body.String(), leaked) {
+			t.Fatalf("GET /api/v1/domains leaked %q: %s", leaked, sanitizedDomRec.Body.String())
+		}
+	}
+	var sanitizedDomResp api.DomainsResponse
+	if err := json.Unmarshal(sanitizedDomRec.Body.Bytes(), &sanitizedDomResp); err != nil {
+		t.Fatalf("decode sanitized domains: %v", err)
+	}
+	if sanitizedDomResp.Domains[1].URL != wantSanitizedShopURL {
+		t.Fatalf("sanitized domains[1].url = %q, want %q", sanitizedDomResp.Domains[1].URL, wantSanitizedShopURL)
+	}
+
 	dailyRun, err := store.CreateRun(ctx, db.Run{
 		RunType:        "daily",
 		Status:         "running",
@@ -904,6 +932,15 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 			t.Fatalf("InsertAttempt(%s, %s): %v", a.ContenderSlug, a.TargetURL, err)
 		}
 	}
+
+	// cTopSuccess: earlier blocked retry on old target_url, superseded by later pass on updated target_url.
+	// Deduplication must keep ONLY the latest attempt per (domain, contender_slug) in both cells and contender rollups.
+	insertAttempt(db.Attempt{
+		RunID: dailyRun.ID, ContenderSlug: cTopSuccess, TargetID: &tRetailAkamai.ID, TargetURL: "https://shop.example.com/old-url",
+		Verdict: "blocked", VerdictSource: "tier1", VerdictReason: "tier1_waf_stale",
+		VisibleTextSample: "STALE_RETRY_SECRET",
+		HTTPStatus:        &status403, TimingMS: 2500, PeakMemoryMB: &memHigh, MemoryScope: "container_cgroup",
+	})
 
 	// cTopSuccess: 2/2 pass (100%), slower latency -> ranks #1 overall.
 	insertAttempt(db.Attempt{
@@ -956,9 +993,12 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 		HTTPStatus:        &status200, TimingMS: 250, PeakMemoryMB: &memLow, MemoryScope: "container_cgroup",
 	})
 
+	// Intentionally store full-run rollups that include the disabled target so we verify
+	// GET /api/v1/matrix derives rankings strictly from the returned active deduplicated cells.
 	rollups := metrics.ComputeRollups([]metrics.AttemptSample{
 		{ContenderSlug: cTopSuccess, Verdict: "pass", TimingMS: 900, PeakMemoryMB: &memHigh},
 		{ContenderSlug: cTopSuccess, Verdict: "pass", TimingMS: 900, PeakMemoryMB: &memHigh},
+		{ContenderSlug: cTopSuccess, Verdict: "pass", TimingMS: 250, PeakMemoryMB: &memLow},
 		{ContenderSlug: cFastLowMem, Verdict: "pass", TimingMS: 300, PeakMemoryMB: &memLow},
 		{ContenderSlug: cFastLowMem, Verdict: "error", TimingMS: 300, PeakMemoryMB: &memLow},
 		{ContenderSlug: cFastHighMem, Verdict: "blocked", TimingMS: 300, PeakMemoryMB: &memHigh},
@@ -971,7 +1011,7 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 		t.Fatalf("MarkRunCompleted: %v", err)
 	}
 
-	// 4. Unfiltered GET /api/v1/matrix verifies ranking, cells, screenshots, and zero private leakage.
+	// 4. Unfiltered GET /api/v1/matrix verifies ranking, deduplicated cells, URL sanitization, screenshots, and zero private leakage.
 	fullMatRec := httptest.NewRecorder()
 	handler.ServeHTTP(fullMatRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
 	if fullMatRec.Code != http.StatusOK {
@@ -982,6 +1022,12 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 		"visible_text_sample",
 		"error_message",
 		"SENSITIVE_VISIBLE_TEXT_EVIDENCE",
+		"STALE_RETRY_SECRET",
+		"tier1_waf_stale",
+		"legacyuser",
+		"legacypass",
+		"leakme",
+		"api_key",
 		errMsgSecret,
 		"disabled.example.com",
 	} {
@@ -1006,8 +1052,30 @@ func TestDomainsAndMatrixIntegration(t *testing.T) {
 	if !slices.Equal(gotSlugs, wantSlugs) {
 		t.Fatalf("unfiltered contender order = %v, want %v", gotSlugs, wantSlugs)
 	}
+	// cTopSuccess rollup in matrix must count only the 2 active deduplicated cells (not disabled target or stale retry).
+	if fullMat.Contenders[0].TotalAttempts != 2 || fullMat.Contenders[0].PassCount != 2 || fullMat.Contenders[0].SuccessRate != 100 {
+		t.Fatalf("cTopSuccess matrix rollup = %+v, want 2/2 pass (100%%) from visible active cells only", fullMat.Contenders[0])
+	}
 	if len(fullMat.Domains) != 2 || len(fullMat.Cells) != 6 {
 		t.Fatalf("domains=%d cells=%d, want 2 and 6", len(fullMat.Domains), len(fullMat.Cells))
+	}
+	if fullMat.Domains[1].URL != wantSanitizedShopURL {
+		t.Fatalf("matrix domains[1].url = %q, want %q", fullMat.Domains[1].URL, wantSanitizedShopURL)
+	}
+
+	// 4b. Category whose only attempts belong to a disabled target must return empty domains, cells, AND contenders.
+	disabledCatRec := httptest.NewRecorder()
+	handler.ServeHTTP(disabledCatRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix?category=finance", nil))
+	if disabledCatRec.Code != http.StatusOK {
+		t.Fatalf("disabled-category GET /api/v1/matrix status = %d, want 200", disabledCatRec.Code)
+	}
+	var disabledCatMat api.MatrixResponse
+	if err := json.Unmarshal(disabledCatRec.Body.Bytes(), &disabledCatMat); err != nil {
+		t.Fatalf("decode disabled-category matrix: %v", err)
+	}
+	if len(disabledCatMat.Domains) != 0 || len(disabledCatMat.Cells) != 0 || len(disabledCatMat.Contenders) != 0 {
+		t.Fatalf("disabled-only category matrix = (domains=%d, cells=%d, contenders=%d), want all 0",
+			len(disabledCatMat.Domains), len(disabledCatMat.Cells), len(disabledCatMat.Contenders))
 	}
 
 	foundScreenshotURL := false

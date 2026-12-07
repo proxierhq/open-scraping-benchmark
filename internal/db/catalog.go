@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -12,6 +13,120 @@ import (
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/ssrf"
 )
+
+type rowQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+var sensitiveTargetQueryKeys = map[string]struct{}{
+	"password":      {},
+	"passwd":        {},
+	"pwd":           {},
+	"pass":          {},
+	"secret":        {},
+	"clientsecret":  {},
+	"token":         {},
+	"accesstoken":   {},
+	"authtoken":     {},
+	"refreshtoken":  {},
+	"idtoken":       {},
+	"apikey":        {},
+	"accesskey":     {},
+	"secretkey":     {},
+	"privatekey":    {},
+	"authkey":       {},
+	"key":           {},
+	"auth":          {},
+	"authorization": {},
+	"credential":    {},
+	"credentials":   {},
+	"session":       {},
+	"sessionid":     {},
+	"sid":           {},
+	"sig":           {},
+	"signature":     {},
+	"jwt":           {},
+	"bearer":        {},
+	"cookie":        {},
+	"user":          {},
+	"username":      {},
+}
+
+func isSensitiveTargetQueryKey(rawKey string) bool {
+	k := strings.ToLower(strings.TrimSpace(rawKey))
+	k = strings.ReplaceAll(k, "_", "")
+	k = strings.ReplaceAll(k, "-", "")
+	_, found := sensitiveTargetQueryKeys[k]
+	return found
+}
+
+// ValidateTargetURL validates a target URL for admin writes, rejecting non-http(s)
+// URLs, embedded userinfo credentials, malformed query strings, and credential
+// query parameters while preserving canonical public query parameters.
+func ValidateTargetURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: url is required", ErrInvalidInput)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("%w: url must be a valid http(s) URL", ErrInvalidInput)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%w: url must not contain embedded credentials", ErrInvalidInput)
+	}
+	if u.RawQuery != "" {
+		query, qErr := url.ParseQuery(u.RawQuery)
+		if qErr != nil {
+			return "", fmt.Errorf("%w: url contains an invalid query string", ErrInvalidInput)
+		}
+		for key := range query {
+			if isSensitiveTargetQueryKey(key) {
+				return "", fmt.Errorf("%w: url must not contain credential query parameter %q", ErrInvalidInput, key)
+			}
+		}
+	}
+	return trimmed, nil
+}
+
+// SanitizePublicTargetURL projects a stored target URL into a credential-free
+// public URL by stripping embedded userinfo, fragments, and sensitive/malformed
+// query parameters while preserving canonical non-sensitive query parameters.
+func SanitizePublicTargetURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	u.Fragment = ""
+	if u.RawQuery != "" {
+		parts := strings.Split(u.RawQuery, "&")
+		kept := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part == "" || strings.Contains(part, ";") {
+				continue
+			}
+			rawKey := part
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				rawKey = part[:eq]
+			}
+			decodedKey, decErr := url.QueryUnescape(rawKey)
+			if decErr != nil {
+				continue
+			}
+			if isSensitiveTargetQueryKey(decodedKey) {
+				continue
+			}
+			kept = append(kept, part)
+		}
+		u.RawQuery = strings.Join(kept, "&")
+	}
+	return u.String()
+}
 
 var _ ssrf.BlocklistMatcher = (*Store)(nil)
 
@@ -251,7 +366,11 @@ func (s *Store) ListPublicDomains(ctx context.Context) (*PublicDomainsCatalog, e
 }
 
 func (s *Store) listActivePublicDomains(ctx context.Context, category, antiBot string) ([]PublicDomain, error) {
-	rows, err := s.pool.Query(ctx, `
+	return listActivePublicDomainsQuerier(ctx, s.pool, category, antiBot)
+}
+
+func listActivePublicDomainsQuerier(ctx context.Context, q rowQuerier, category, antiBot string) ([]PublicDomain, error) {
+	rows, err := q.Query(ctx, `
 		SELECT domain, url, category, anti_bot
 		FROM bench.targets
 		WHERE enabled = TRUE
@@ -270,6 +389,7 @@ func (s *Store) listActivePublicDomains(ctx context.Context, category, antiBot s
 		if err := rows.Scan(&d.Domain, &d.URL, &d.Category, &d.AntiBot); err != nil {
 			return nil, fmt.Errorf("scan public domain: %w", err)
 		}
+		d.URL = SanitizePublicTargetURL(d.URL)
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {
@@ -287,13 +407,17 @@ func (s *Store) CreateTarget(ctx context.Context, t Target) (*Target, error) {
 	if domain == "" || strings.TrimSpace(t.URL) == "" || strings.TrimSpace(t.Category) == "" || strings.TrimSpace(t.AntiBot) == "" {
 		return nil, fmt.Errorf("%w: domain, url, category, and anti_bot are required", ErrInvalidInput)
 	}
+	cleanURL, err := ValidateTargetURL(t.URL)
+	if err != nil {
+		return nil, err
+	}
 
 	var out Target
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		INSERT INTO bench.targets (domain, url, category, anti_bot, enabled)
 		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id, domain, url, category, anti_bot, enabled, created_at, updated_at
-	`, domain, strings.TrimSpace(t.URL), strings.TrimSpace(t.Category), strings.TrimSpace(t.AntiBot), t.Enabled).Scan(
+	`, domain, cleanURL, strings.TrimSpace(t.Category), strings.TrimSpace(t.AntiBot), t.Enabled).Scan(
 		&out.ID, &out.Domain, &out.URL, &out.Category, &out.AntiBot, &out.Enabled, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -326,8 +450,12 @@ func (s *Store) BulkUpsertTargets(ctx context.Context, targets []Target) ([]Targ
 		if domain == "" || strings.TrimSpace(t.URL) == "" || strings.TrimSpace(t.Category) == "" || strings.TrimSpace(t.AntiBot) == "" {
 			return nil, fmt.Errorf("%w: each target requires domain, url, category, and anti_bot", ErrInvalidInput)
 		}
+		cleanURL, err := ValidateTargetURL(t.URL)
+		if err != nil {
+			return nil, err
+		}
 		var row Target
-		err := tx.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			INSERT INTO bench.targets (domain, url, category, anti_bot, enabled, updated_at)
 			VALUES ($1, $2, $3, $4, $5, NOW())
 			ON CONFLICT (domain) DO UPDATE SET
@@ -337,7 +465,7 @@ func (s *Store) BulkUpsertTargets(ctx context.Context, targets []Target) ([]Targ
 				enabled    = EXCLUDED.enabled,
 				updated_at = NOW()
 			RETURNING id, domain, url, category, anti_bot, enabled, created_at, updated_at
-		`, domain, strings.TrimSpace(t.URL), strings.TrimSpace(t.Category), strings.TrimSpace(t.AntiBot), t.Enabled).Scan(
+		`, domain, cleanURL, strings.TrimSpace(t.Category), strings.TrimSpace(t.AntiBot), t.Enabled).Scan(
 			&row.ID, &row.Domain, &row.URL, &row.Category, &row.AntiBot, &row.Enabled, &row.CreatedAt, &row.UpdatedAt,
 		)
 		if err != nil {
@@ -367,6 +495,15 @@ func (s *Store) UpdateTarget(ctx context.Context, id int64, patch TargetPatch) (
 		domainPtr = &d
 	}
 
+	var urlPtr *string
+	if patch.URL != nil {
+		cleanURL, err := ValidateTargetURL(*patch.URL)
+		if err != nil {
+			return nil, err
+		}
+		urlPtr = &cleanURL
+	}
+
 	var out Target
 	err := s.pool.QueryRow(ctx, `
 		UPDATE bench.targets
@@ -381,7 +518,7 @@ func (s *Store) UpdateTarget(ctx context.Context, id int64, patch TargetPatch) (
 	`,
 		id,
 		domainPtr,
-		trimPtr(patch.URL),
+		urlPtr,
 		trimPtr(patch.Category),
 		trimPtr(patch.AntiBot),
 		patch.Enabled,

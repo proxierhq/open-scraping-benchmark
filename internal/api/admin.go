@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -94,9 +93,9 @@ func (t targetInput) toDBTarget() (db.Target, error) {
 	if domain == "" || rawURL == "" || category == "" || antiBot == "" {
 		return db.Target{}, errors.New("domain, url, category, and anti_bot are required")
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return db.Target{}, errors.New("url must be a valid http(s) URL")
+	cleanURL, err := db.ValidateTargetURL(rawURL)
+	if err != nil {
+		return db.Target{}, err
 	}
 	enabled := true
 	if t.Enabled != nil {
@@ -104,7 +103,7 @@ func (t targetInput) toDBTarget() (db.Target, error) {
 	}
 	return db.Target{
 		Domain:   domain,
-		URL:      rawURL,
+		URL:      cleanURL,
 		Category: category,
 		AntiBot:  antiBot,
 		Enabled:  enabled,
@@ -222,11 +221,12 @@ func (s *server) handleAdminPatchTarget(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if patch.URL != nil {
-		u, parseErr := url.Parse(strings.TrimSpace(*patch.URL))
-		if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			writeError(w, http.StatusBadRequest, "url must be a valid http(s) URL")
+		cleanURL, parseErr := db.ValidateTargetURL(*patch.URL)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, parseErr.Error())
 			return
 		}
+		patch.URL = &cleanURL
 	}
 
 	updated, err := s.opts.BenchStore.UpdateTarget(r.Context(), id, patch)

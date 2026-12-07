@@ -117,3 +117,44 @@ func TestNewPoolMalformedURLRedactsCredentials(t *testing.T) {
 		t.Fatalf("NewPool error leaked credentials: %q", err.Error())
 	}
 }
+
+func TestValidateAndSanitizeTargetURL(t *testing.T) {
+	canonicalURLs := []string{
+		"https://www.mouser.com/ProductDetail/DFRobot/FIT1030?qs=6avfeC6zeS76UUpWZZX%252B0w%3D%3D",
+		"https://www.bestbuy.com/?intl=nosplash",
+		"https://www.booking.com/index.html?lang=en-us&selected_currency=USD",
+		"https://www.yelp.com/search?find_desc=pizza&find_loc=New+York%2C+NY",
+	}
+	for _, raw := range canonicalURLs {
+		gotValid, err := ValidateTargetURL(raw)
+		if err != nil {
+			t.Errorf("ValidateTargetURL(%q) unexpected error: %v", raw, err)
+		}
+		if gotValid != raw {
+			t.Errorf("ValidateTargetURL(%q) = %q, want unchanged", raw, gotValid)
+		}
+		if gotPub := SanitizePublicTargetURL(raw); gotPub != raw {
+			t.Errorf("SanitizePublicTargetURL(%q) = %q, want unchanged", raw, gotPub)
+		}
+	}
+
+	rejected := []string{
+		"https://alice:topsecret@shop.example.com/",
+		"https://shop.example.com/?intl=nosplash&api_key=sk_live_123",
+		"https://shop.example.com/?token=abc&lang=en",
+		"https://shop.example.com/?access-token=xyz",
+		"https://shop.example.com/?password=pw",
+		"ftp://shop.example.com/",
+	}
+	for _, raw := range rejected {
+		if _, err := ValidateTargetURL(raw); err == nil {
+			t.Errorf("ValidateTargetURL(%q) succeeded, want error", raw)
+		}
+	}
+
+	gotSanitized := SanitizePublicTargetURL("https://alice:topsecret@shop.example.com/item?intl=nosplash&api_key=sk_live_123&lang=en-us&token=abc#frag")
+	wantSanitized := "https://shop.example.com/item?intl=nosplash&lang=en-us"
+	if gotSanitized != wantSanitized {
+		t.Errorf("SanitizePublicTargetURL = %q, want %q", gotSanitized, wantSanitized)
+	}
+}

@@ -95,9 +95,13 @@ func (s *Store) LatestDailyLeaderboard(ctx context.Context, category, antiBot st
 	return &board, nil
 }
 
-// LatestDailyMatrix loads the latest completed daily run matrix payload:
-// ranked contenders, active enabled target domains matching optional category and
-// anti_bot filters, and compact public-safe domain x contender cells.
+// LatestDailyMatrix loads the latest completed daily run matrix payload inside a
+// single read-only REPEATABLE READ transaction so domains, deduplicated cells, and
+// contender rankings all come from the same snapshot:
+//   - active enabled target domains matching optional category/anti_bot filters
+//   - at most one latest attempt per (domain, contender_slug) pair (created_at DESC, id DESC)
+//   - contender rankings computed directly from those exact returned matrix cells
+//
 // When no completed daily run exists yet, RunID and CompletedAt are nil, Contenders
 // and Cells are empty non-nil slices, and Domains contains active filtered targets.
 // Strictly omits `visible_text_sample`, raw HTML, credentials, and `error_message`.
@@ -113,7 +117,16 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 	category = strings.TrimSpace(category)
 	antiBot = strings.TrimSpace(antiBot)
 
-	domains, err := s.listActivePublicDomains(ctx, category, antiBot)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("begin latest daily matrix tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	domains, err := listActivePublicDomainsQuerier(ctx, tx, category, antiBot)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +137,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 		judgeMode      string
 		completedAt    *time.Time
 	)
-	err = s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT id::text, runner_location, judge_mode, completed_at
 		FROM bench.runs
 		WHERE run_type = 'daily' AND status = 'completed'
@@ -142,34 +155,53 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 		return nil, fmt.Errorf("query latest daily run for matrix: %w", err)
 	}
 
-	contenders, err := s.loadDailyLeaderboardRows(ctx, runID, category, antiBot)
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(contenders, func(a, b DailyLeaderboardRow) int {
-		return metrics.CompareRollups(a.ContenderRollup, b.ContenderRollup)
-	})
-
-	cellRows, err := s.pool.Query(ctx, `
+	cellRows, err := tx.Query(ctx, `
 		SELECT
-			a.id,
-			t.domain,
-			a.contender_slug,
-			a.verdict,
-			a.verdict_source,
-			COALESCE(a.verdict_reason, ''),
-			a.http_status,
-			a.timing_ms,
-			a.peak_memory_mb,
-			a.memory_scope,
-			a.screenshot_id
-		FROM bench.attempts a
-		JOIN bench.targets t ON t.id = a.target_id
-		WHERE a.run_id = $1::uuid
-		  AND t.enabled = TRUE
-		  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
-		  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
-		ORDER BY t.domain ASC, a.contender_slug ASC, a.id ASC
+			latest.id,
+			latest.domain,
+			latest.contender_slug,
+			latest.verdict,
+			latest.verdict_source,
+			latest.verdict_reason,
+			latest.http_status,
+			latest.timing_ms,
+			latest.peak_memory_mb,
+			latest.memory_scope,
+			latest.screenshot_id,
+			c.display_name,
+			c.kind,
+			c.language,
+			c.default_mode,
+			c.headed,
+			c.supports_screenshots,
+			c.memory_scope,
+			c.license,
+			c.repo_url,
+			c.version_pin,
+			c.notes
+		FROM (
+			SELECT DISTINCT ON (t.domain, a.contender_slug)
+				a.id,
+				t.domain,
+				a.contender_slug,
+				a.verdict,
+				a.verdict_source,
+				COALESCE(a.verdict_reason, '') AS verdict_reason,
+				a.http_status,
+				a.timing_ms,
+				a.peak_memory_mb,
+				a.memory_scope,
+				a.screenshot_id
+			FROM bench.attempts a
+			JOIN bench.targets t ON t.id = a.target_id
+			WHERE a.run_id = $1::uuid
+			  AND t.enabled = TRUE
+			  AND ($2 = '' OR LOWER(t.category) = LOWER($2))
+			  AND ($3 = '' OR LOWER(t.anti_bot) = LOWER($3))
+			ORDER BY t.domain ASC, a.contender_slug ASC, a.created_at DESC, a.id DESC
+		) latest
+		JOIN bench.contenders c ON c.slug = latest.contender_slug
+		ORDER BY latest.domain ASC, latest.contender_slug ASC
 	`, runID, category, antiBot)
 	if err != nil {
 		return nil, fmt.Errorf("query latest daily matrix cells: %w", err)
@@ -177,8 +209,13 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 	defer cellRows.Close()
 
 	cells := make([]MatrixCell, 0)
+	samples := make([]metrics.AttemptSample, 0)
+	metaBySlug := make(map[string]DailyLeaderboardRow)
 	for cellRows.Next() {
-		var cell MatrixCell
+		var (
+			cell MatrixCell
+			meta DailyLeaderboardRow
+		)
 		if err := cellRows.Scan(
 			&cell.AttemptID,
 			&cell.Domain,
@@ -191,14 +228,42 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			&cell.PeakMemoryMB,
 			&cell.MemoryScope,
 			&cell.ScreenshotID,
+			&meta.DisplayName,
+			&meta.Kind,
+			&meta.Language,
+			&meta.DefaultMode,
+			&meta.Headed,
+			&meta.SupportsScreenshots,
+			&meta.MemoryScope,
+			&meta.License,
+			&meta.RepoURL,
+			&meta.VersionPin,
+			&meta.Notes,
 		); err != nil {
 			return nil, fmt.Errorf("scan latest daily matrix cell: %w", err)
 		}
 		cell.ScreenshotURL = ScreenshotPath(cell.ScreenshotID)
 		cells = append(cells, cell)
+		samples = append(samples, metrics.AttemptSample{
+			ContenderSlug: cell.ContenderSlug,
+			Verdict:       cell.Verdict,
+			TimingMS:      cell.TimingMS,
+			PeakMemoryMB:  cell.PeakMemoryMB,
+		})
+		if _, exists := metaBySlug[cell.ContenderSlug]; !exists {
+			metaBySlug[cell.ContenderSlug] = meta
+		}
 	}
 	if err := cellRows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate latest daily matrix cells: %w", err)
+	}
+
+	rollups := metrics.ComputeRollups(samples)
+	contenders := make([]DailyLeaderboardRow, 0, len(rollups))
+	for _, r := range rollups {
+		row := metaBySlug[r.ContenderSlug]
+		row.ContenderRollup = r
+		contenders = append(contenders, row)
 	}
 
 	return &DailyMatrix{

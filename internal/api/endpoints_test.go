@@ -1596,4 +1596,120 @@ func TestPublicMatrixEndpoint(t *testing.T) {
 			t.Fatalf("status = %d, want 500", rec.Code)
 		}
 	})
+
+	t.Run("sanitizes stored credentials from public domain URLs while preserving canonical query params", func(t *testing.T) {
+		store := newFakeBenchStore()
+		store.targets[1] = db.Target{
+			ID:       1,
+			Domain:   "shop.example.com",
+			URL:      "https://admin:hunter2@shop.example.com/p?intl=nosplash&api_key=secret123&lang=en-us#section",
+			Category: "retail",
+			AntiBot:  "Akamai",
+			Enabled:  true,
+		}
+		store.dailyMatrix = &db.DailyMatrix{
+			Contenders: []db.DailyLeaderboardRow{},
+			Domains: []db.PublicDomain{
+				{
+					Domain:   "shop.example.com",
+					URL:      "https://admin:hunter2@shop.example.com/p?intl=nosplash&api_key=secret123&lang=en-us#section",
+					Category: "retail",
+					AntiBot:  "Akamai",
+				},
+			},
+			Cells: []db.MatrixCell{},
+		}
+
+		handler := NewHandler(ServerOptions{BenchStore: store})
+		wantClean := "https://shop.example.com/p?intl=nosplash&lang=en-us"
+
+		domRec := httptest.NewRecorder()
+		handler.ServeHTTP(domRec, httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil))
+		if domRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/domains status = %d, want 200", domRec.Code)
+		}
+		for _, leaked := range []string{"hunter2", "secret123", "api_key"} {
+			if strings.Contains(domRec.Body.String(), leaked) {
+				t.Fatalf("GET /api/v1/domains leaked %q: %s", leaked, domRec.Body.String())
+			}
+		}
+		var domResp DomainsResponse
+		if err := json.Unmarshal(domRec.Body.Bytes(), &domResp); err != nil {
+			t.Fatalf("decode domains: %v", err)
+		}
+		if len(domResp.Domains) != 1 || domResp.Domains[0].URL != wantClean {
+			t.Fatalf("domains[0].url = %+v, want %q", domResp.Domains, wantClean)
+		}
+
+		matRec := httptest.NewRecorder()
+		handler.ServeHTTP(matRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
+		if matRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/matrix status = %d, want 200", matRec.Code)
+		}
+		for _, leaked := range []string{"hunter2", "secret123", "api_key"} {
+			if strings.Contains(matRec.Body.String(), leaked) {
+				t.Fatalf("GET /api/v1/matrix leaked %q: %s", leaked, matRec.Body.String())
+			}
+		}
+		var matResp MatrixResponse
+		if err := json.Unmarshal(matRec.Body.Bytes(), &matResp); err != nil {
+			t.Fatalf("decode matrix: %v", err)
+		}
+		if len(matResp.Domains) != 1 || matResp.Domains[0].URL != wantClean {
+			t.Fatalf("matrix domains[0].url = %+v, want %q", matResp.Domains, wantClean)
+		}
+	})
+}
+
+func TestAdminTargetWritesRejectEmbeddedCredentials(t *testing.T) {
+	store := newFakeBenchStore()
+	const secret = "test-internal-secret"
+	handler := NewHandler(ServerOptions{
+		InternalAPISecret: secret,
+		BenchStore:        store,
+	})
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{
+			name:   "create userinfo",
+			method: http.MethodPost,
+			path:   "/internal/v1/targets",
+			body:   `{"domain":"cred.example.com","url":"https://user:pass@cred.example.com/","category":"retail","anti_bot":"Akamai"}`,
+		},
+		{
+			name:   "create query credential",
+			method: http.MethodPost,
+			path:   "/internal/v1/targets",
+			body:   `{"domain":"cred.example.com","url":"https://cred.example.com/?api_key=secret","category":"retail","anti_bot":"Akamai"}`,
+		},
+		{
+			name:   "bulk upsert userinfo",
+			method: http.MethodPost,
+			path:   "/internal/v1/targets/bulk",
+			body:   `{"targets":[{"domain":"cred.example.com","url":"https://user:pass@cred.example.com/","category":"retail","anti_bot":"Akamai"}]}`,
+		},
+		{
+			name:   "patch query credential",
+			method: http.MethodPatch,
+			path:   "/internal/v1/targets/1",
+			body:   `{"url":"https://cred.example.com/?token=supersecret"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("X-Internal-Token", secret)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
 }

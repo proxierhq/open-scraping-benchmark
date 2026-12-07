@@ -138,6 +138,9 @@ func (s *server) handleDomains(w http.ResponseWriter, r *http.Request) {
 			if len(catalog.Domains) > 0 {
 				resp.Domains = make([]db.PublicDomain, len(catalog.Domains))
 				copy(resp.Domains, catalog.Domains)
+				for i := range resp.Domains {
+					resp.Domains[i].URL = db.SanitizePublicTargetURL(resp.Domains[i].URL)
+				}
 			}
 			if len(catalog.Categories) > 0 {
 				resp.Categories = make([]string, len(catalog.Categories))
@@ -189,6 +192,9 @@ func (s *server) handleMatrix(w http.ResponseWriter, r *http.Request) {
 			if len(matrix.Domains) > 0 {
 				resp.Domains = make([]db.PublicDomain, len(matrix.Domains))
 				copy(resp.Domains, matrix.Domains)
+				for i := range resp.Domains {
+					resp.Domains[i].URL = db.SanitizePublicTargetURL(resp.Domains[i].URL)
+				}
 			}
 			if len(matrix.Cells) > 0 {
 				cells := make([]db.MatrixCell, len(matrix.Cells))
