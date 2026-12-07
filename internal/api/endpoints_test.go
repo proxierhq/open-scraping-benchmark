@@ -196,6 +196,17 @@ func (f *fakeBenchStore) CountActiveLiveRuns(_ context.Context) (int, error) {
 func (f *fakeBenchStore) AdmitLiveTest(_ context.Context, params db.AdmitLiveTestParams) (*db.AdmitLiveTestResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.contenders) > 0 {
+		roster := make([]string, 0, len(f.contenders))
+		for _, c := range f.contenders {
+			if c.Enabled && c.LiveTestEnabled {
+				roster = append(roster, c.Slug)
+			}
+		}
+		if len(roster) == 0 {
+			return nil, db.ErrLiveTestUnavailable
+		}
+	}
 	host := strings.ToLower(strings.TrimSpace(params.NormalizedHost))
 	if r, ok := f.recentLiveByHost[host]; ok && !r.CreatedAt.Before(params.CacheSince) {
 		cp := *r
@@ -386,6 +397,9 @@ func (f *fakeBenchStore) UpdateContender(_ context.Context, slug string, patch d
 	}
 	if patch.Enabled != nil {
 		c.Enabled = *patch.Enabled
+	}
+	if patch.LiveTestEnabled != nil {
+		c.LiveTestEnabled = *patch.LiveTestEnabled
 	}
 	if patch.DisplayName != nil {
 		c.DisplayName = *patch.DisplayName
@@ -1864,5 +1878,107 @@ func TestAdminTargetWritesRejectEmbeddedCredentials(t *testing.T) {
 				t.Fatalf("%s status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestLeaderboardLiveTestContendersAndAdminToggle(t *testing.T) {
+	store := newFakeBenchStore()
+	store.contenders["playwright"] = db.Contender{
+		Slug:            "playwright",
+		DisplayName:     "Playwright",
+		Kind:            "browser",
+		Enabled:         true,
+		LiveTestEnabled: true,
+	}
+	store.contenders["cloakbrowser"] = db.Contender{
+		Slug:            "cloakbrowser",
+		DisplayName:     "CloakBrowser (0.6.5)",
+		Kind:            "browser",
+		Enabled:         true,
+		LiveTestEnabled: false,
+	}
+	store.contenders["disabled-engine"] = db.Contender{
+		Slug:            "disabled-engine",
+		DisplayName:     "Disabled Engine",
+		Kind:            "http",
+		Enabled:         false,
+		LiveTestEnabled: true,
+	}
+
+	const secret = "test-internal-secret"
+	handler := NewHandler(ServerOptions{
+		BenchStore:        store,
+		InternalAPISecret: secret,
+	})
+
+	// 1. Public leaderboard exposes only enabled && live_test_enabled contenders in live_test_contenders.
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/leaderboard", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/leaderboard status = %d, want 200", getRec.Code)
+	}
+	var resp LeaderboardResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode leaderboard response: %v", err)
+	}
+	if resp.LiveTestContenders == nil || len(*resp.LiveTestContenders) != 1 || (*resp.LiveTestContenders)[0].Slug != "playwright" {
+		t.Fatalf("live_test_contenders = %+v, want strictly [playwright]", resp.LiveTestContenders)
+	}
+
+	// 2. Admin PATCH toggles live_test_enabled independently of enabled.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/internal/v1/contenders/cloakbrowser", strings.NewReader(`{"live_test_enabled":true}`))
+	patchReq.Header.Set("X-Internal-Token", secret)
+	patchRec := httptest.NewRecorder()
+	handler.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /internal/v1/contenders/cloakbrowser status = %d, want 200 (body=%s)", patchRec.Code, patchRec.Body.String())
+	}
+	var updated db.Contender
+	if err := json.Unmarshal(patchRec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode patched contender: %v", err)
+	}
+	if !updated.LiveTestEnabled || !updated.Enabled {
+		t.Fatalf("updated contender = %+v, want enabled=true live_test_enabled=true", updated)
+	}
+
+	// 3. Disabling live_test_enabled on all contenders still serializes explicit empty array [].
+	for _, slug := range []string{"playwright", "cloakbrowser"} {
+		req := httptest.NewRequest(http.MethodPatch, "/internal/v1/contenders/"+slug, strings.NewReader(`{"live_test_enabled":false}`))
+		req.Header.Set("X-Internal-Token", secret)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("disable live_test_enabled for %s failed: %d", slug, rec.Code)
+		}
+	}
+	emptyRec := httptest.NewRecorder()
+	handler.ServeHTTP(emptyRec, httptest.NewRequest(http.MethodGet, "/api/v1/leaderboard", nil))
+	if !strings.Contains(emptyRec.Body.String(), `"live_test_contenders":[]`) {
+		t.Fatalf("expected explicit empty live_test_contenders array, got: %s", emptyRec.Body.String())
+	}
+
+	// 4. POST /api/v1/live-tests returns 503 when zero contenders are live-test enabled.
+	liveHandler := NewHandler(ServerOptions{
+		BenchStore:              store,
+		InternalAPISecret:       secret,
+		LiveTestEgressProtected: true,
+		Turnstile:               stubTurnstile{allow: true},
+		Validator: ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: staticResolver{
+				ips: map[string][]net.IPAddr{
+					"example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+			},
+		}),
+	})
+	zeroLiveReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/live-tests",
+		strings.NewReader(`{"url":"https://example.com","turnstile_token":"ok-token"}`),
+	)
+	zeroLiveRec := httptest.NewRecorder()
+	liveHandler.ServeHTTP(zeroLiveRec, zeroLiveReq)
+	if zeroLiveRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/v1/live-tests with 0 live contenders status = %d, want 503 (body=%s)", zeroLiveRec.Code, zeroLiveRec.Body.String())
 	}
 }

@@ -37,6 +37,15 @@ type LeaderboardEntry struct {
 	RepoURL             string  `json:"repo_url"`
 	VersionPin          *string `json:"version_pin"`
 	Notes               *string `json:"notes"`
+	Enabled             bool    `json:"enabled"`
+	LiveTestEnabled     bool    `json:"live_test_enabled"`
+}
+
+// LiveTestRosterEntry is the minimal public contender projection for on-demand Live Tests.
+type LiveTestRosterEntry struct {
+	Slug        string `json:"slug"`
+	DisplayName string `json:"display_name"`
+	Kind        string `json:"kind"`
 }
 
 // LeaderboardSnapshot holds the latest completed daily run rollups returned by a store.
@@ -120,15 +129,16 @@ type ServerOptions struct {
 
 // LeaderboardResponse is the JSON payload returned by GET /api/v1/leaderboard.
 type LeaderboardResponse struct {
-	RunID           *string            `json:"run_id"`
-	RunType         string             `json:"run_type"`
-	Category        string             `json:"category,omitempty"`
-	AntiBot         string             `json:"anti_bot,omitempty"`
-	CompletedAt     *time.Time         `json:"completed_at"`
-	RunnerLocation  string             `json:"runner_location"`
-	JudgeMode       string             `json:"judge_mode"`
-	RankingCriteria []string           `json:"ranking_criteria"`
-	Contenders      []LeaderboardEntry `json:"contenders"`
+	RunID              *string                `json:"run_id"`
+	RunType            string                 `json:"run_type"`
+	Category           string                 `json:"category,omitempty"`
+	AntiBot            string                 `json:"anti_bot,omitempty"`
+	CompletedAt        *time.Time             `json:"completed_at"`
+	RunnerLocation     string                 `json:"runner_location"`
+	JudgeMode          string                 `json:"judge_mode"`
+	RankingCriteria    []string               `json:"ranking_criteria"`
+	Contenders         []LeaderboardEntry     `json:"contenders"`
+	LiveTestContenders *[]LiveTestRosterEntry `json:"live_test_contenders,omitempty"`
 }
 
 // DomainsResponse is the JSON payload returned by GET /api/v1/domains.

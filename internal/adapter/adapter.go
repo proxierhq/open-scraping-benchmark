@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	DefaultTimeoutMS      = 30000
-	DefaultMemoryScope    = "container_cgroup"
-	maxResponseBodyBytes  = 16 << 20 // 16 MiB safety bound for response JSON + optional WebP
+	DefaultTimeoutMS     = 30000
+	DefaultMemoryScope   = "container_cgroup"
+	maxResponseBodyBytes = 16 << 20 // 16 MiB safety bound for response JSON + optional WebP
 )
 
 // ScrapeRequest defines the POST /scrape request contract sent to adapter containers.

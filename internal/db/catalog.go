@@ -172,7 +172,7 @@ func (s *Store) ListContenders(ctx context.Context, enabledOnly bool) ([]Contend
 	query := `
 		SELECT slug, display_name, kind, language, default_mode, headed,
 		       supports_screenshots, memory_scope, license, repo_url,
-		       version_pin, notes, enabled, created_at, updated_at
+		       version_pin, notes, enabled, live_test_enabled, created_at, updated_at
 		FROM bench.contenders
 	`
 	if enabledOnly {
@@ -203,6 +203,7 @@ func (s *Store) ListContenders(ctx context.Context, enabledOnly bool) ([]Contend
 			&c.VersionPin,
 			&c.Notes,
 			&c.Enabled,
+			&c.LiveTestEnabled,
 			&c.CreatedAt,
 			&c.UpdatedAt,
 		); err != nil {
@@ -225,7 +226,7 @@ func (s *Store) GetContender(ctx context.Context, slug string) (*Contender, erro
 	err := s.pool.QueryRow(ctx, `
 		SELECT slug, display_name, kind, language, default_mode, headed,
 		       supports_screenshots, memory_scope, license, repo_url,
-		       version_pin, notes, enabled, created_at, updated_at
+		       version_pin, notes, enabled, live_test_enabled, created_at, updated_at
 		FROM bench.contenders
 		WHERE slug = $1
 	`, strings.TrimSpace(slug)).Scan(
@@ -242,6 +243,7 @@ func (s *Store) GetContender(ctx context.Context, slug string) (*Contender, erro
 		&c.VersionPin,
 		&c.Notes,
 		&c.Enabled,
+		&c.LiveTestEnabled,
 		&c.CreatedAt,
 		&c.UpdatedAt,
 	)
@@ -274,11 +276,12 @@ func (s *Store) UpdateContender(ctx context.Context, slug string, patch Contende
 		    version_pin          = CASE WHEN $7::text IS NOT NULL THEN NULLIF($7::text, '') ELSE version_pin END,
 		    notes                = CASE WHEN $8::text IS NOT NULL THEN NULLIF($8::text, '') ELSE notes END,
 		    enabled              = COALESCE($9, enabled),
+		    live_test_enabled    = COALESCE($10, live_test_enabled),
 		    updated_at           = NOW()
 		WHERE slug = $1
 		RETURNING slug, display_name, kind, language, default_mode, headed,
 		          supports_screenshots, memory_scope, license, repo_url,
-		          version_pin, notes, enabled, created_at, updated_at
+		          version_pin, notes, enabled, live_test_enabled, created_at, updated_at
 	`,
 		strings.TrimSpace(slug),
 		trimPtr(patch.DisplayName),
@@ -289,6 +292,7 @@ func (s *Store) UpdateContender(ctx context.Context, slug string, patch Contende
 		trimPtr(patch.VersionPin),
 		trimPtr(patch.Notes),
 		patch.Enabled,
+		patch.LiveTestEnabled,
 	).Scan(
 		&c.Slug,
 		&c.DisplayName,
@@ -303,6 +307,7 @@ func (s *Store) UpdateContender(ctx context.Context, slug string, patch Contende
 		&c.VersionPin,
 		&c.Notes,
 		&c.Enabled,
+		&c.LiveTestEnabled,
 		&c.CreatedAt,
 		&c.UpdatedAt,
 	)

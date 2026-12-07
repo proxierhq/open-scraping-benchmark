@@ -56,6 +56,19 @@ func (s *server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			}
 			resp.Contenders = leaderboardEntriesFromRows(board.Rows)
 		}
+		if activeContenders, listErr := s.opts.BenchStore.ListContenders(r.Context(), true); listErr == nil {
+			liveRoster := make([]LiveTestRosterEntry, 0, len(activeContenders))
+			for _, c := range activeContenders {
+				if c.Enabled && c.LiveTestEnabled {
+					liveRoster = append(liveRoster, LiveTestRosterEntry{
+						Slug:        c.Slug,
+						DisplayName: c.DisplayName,
+						Kind:        c.Kind,
+					})
+				}
+			}
+			resp.LiveTestContenders = &liveRoster
+		}
 
 	case s.opts.Store != nil:
 		snap, err := s.opts.Store.LatestDailyLeaderboard(r.Context())
@@ -228,6 +241,8 @@ func leaderboardEntriesFromRows(rows []db.DailyLeaderboardRow) []LeaderboardEntr
 			RepoURL:             row.RepoURL,
 			VersionPin:          row.VersionPin,
 			Notes:               row.Notes,
+			Enabled:             row.Enabled,
+			LiveTestEnabled:     row.LiveTestEnabled,
 		})
 	}
 	slices.SortFunc(entries, func(a, b LeaderboardEntry) int {
@@ -369,6 +384,10 @@ func (s *server) handleCreateLiveTest(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if err != nil {
+		if errors.Is(err, db.ErrLiveTestUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "live test temporarily unavailable: no engines enabled")
+			return
+		}
 		if errors.Is(err, db.ErrLiveTestCapacityExceeded) {
 			writeError(w, http.StatusTooManyRequests, "live test capacity reached; please retry shortly")
 			return

@@ -12,7 +12,8 @@
     "repo_url": "https://github.com/lexiforest/curl_cffi",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "scrapy",
@@ -27,7 +28,8 @@
     "repo_url": "https://github.com/scrapy/scrapy",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "playwright",
@@ -42,7 +44,8 @@
     "repo_url": "https://github.com/microsoft/playwright",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "patchright",
@@ -57,7 +60,8 @@
     "repo_url": "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "camoufox",
@@ -72,7 +76,8 @@
     "repo_url": "https://github.com/daijro/camoufox",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "scrapling",
@@ -87,7 +92,8 @@
     "repo_url": "https://github.com/D4Vinci/Scrapling",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "crawlee-python",
@@ -102,7 +108,8 @@
     "repo_url": "https://github.com/apify/crawlee-python",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "crawlee-js",
@@ -117,7 +124,8 @@
     "repo_url": "https://github.com/apify/crawlee",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "botasaurus",
@@ -132,7 +140,8 @@
     "repo_url": "https://github.com/omkarcloud/botasaurus",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "crawl4ai",
@@ -147,7 +156,8 @@
     "repo_url": "https://github.com/unclecode/crawl4ai",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "shardbrowser",
@@ -162,7 +172,8 @@
     "repo_url": "https://github.com/ProxyShard/ShardBrowser",
     "version_pin": null,
     "notes": "Partially open source: MIT launcher; patched Chromium binary is closed-source (proprietary).",
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": false
   },
   {
     "slug": "clearcote",
@@ -177,7 +188,8 @@
     "repo_url": "https://github.com/clearcotelabs/clearcote-browser",
     "version_pin": null,
     "notes": "Runs the keyless BSD-3 community open build.",
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "invisible-playwright",
@@ -192,7 +204,8 @@
     "repo_url": "https://github.com/oss-invisible/playwright",
     "version_pin": null,
     "notes": "MIT wrapper with MPL-2.0 patched Firefox binary and open C++ patches.",
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "lightpanda",
@@ -207,7 +220,8 @@
     "repo_url": "https://github.com/lightpanda-io/browser",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "obscura",
@@ -222,7 +236,8 @@
     "repo_url": "https://github.com/h4ckf0r0day/obscura",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "chrome-cdp",
@@ -237,7 +252,8 @@
     "repo_url": "https://www.chromium.org/",
     "version_pin": null,
     "notes": "Unpatched browser control baseline.",
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "firecrawl",
@@ -252,7 +268,8 @@
     "repo_url": "https://github.com/firecrawl/firecrawl",
     "version_pin": null,
     "notes": "Self-hosted multi-container stack; peak memory includes adapter and sidecar containers.",
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "cloakbrowser",
@@ -266,8 +283,9 @@
     "license": "Proprietary (MIT wrapper)",
     "repo_url": "https://github.com/CloakHQ/CloakBrowser",
     "version_pin": "0.6.5",
-    "notes": "Partially open source: MIT wrapper, proprietary Chromium binary (CloakBrowser Binary License v1.3), pinned to 0.6.5 — the last keyless release before mandatory license keys in 0.7.0+.",
-    "enabled": true
+    "notes": "Partially open source: MIT wrapper, proprietary Chromium binary (CloakBrowser Binary License v1.3), pinned to 0.6.5 \u2014 the last keyless release before mandatory license keys in 0.7.0+.",
+    "enabled": true,
+    "live_test_enabled": false
   },
   {
     "slug": "seleniumbase",
@@ -282,7 +300,8 @@
     "repo_url": "https://github.com/seleniumbase/SeleniumBase",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   },
   {
     "slug": "zendriver",
@@ -297,6 +316,7 @@
     "repo_url": "https://github.com/cdpdriver/zendriver",
     "version_pin": null,
     "notes": null,
-    "enabled": true
+    "enabled": true,
+    "live_test_enabled": true
   }
 ]

@@ -601,7 +601,8 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 		NormalizedHost: &host,
 	}
 	store.contenders = []db.Contender{
-		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", SupportsScreenshots: true, Enabled: true},
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", SupportsScreenshots: true, Enabled: true, LiveTestEnabled: true},
+		{Slug: "cloakbrowser", DisplayName: "CloakBrowser (0.6.5)", Kind: "browser", SupportsScreenshots: true, Enabled: true, LiveTestEnabled: false},
 	}
 
 	blobs, err := blobstore.NewLocalNVMeStore(t.TempDir())
@@ -641,6 +642,10 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 	}
 	if egressStub.cleanedUp != 1 {
 		t.Fatalf("egress session cleanups = %d, want 1", egressStub.cleanedUp)
+	}
+	// Verify live_test_enabled=false contender (cloakbrowser) was excluded from Live Test.
+	if len(store.attempts) != 1 || store.attempts[0].ContenderSlug != "playwright" {
+		t.Fatalf("live test attempts = %+v, want strictly 1 attempt for playwright (excluding cloakbrowser)", store.attempts)
 	}
 
 	// Expect 1 attempt event + 1 done event.
@@ -1599,4 +1604,95 @@ type failingResolver struct {
 
 func (f failingResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
 	return nil, f.err
+}
+
+func TestRunnerLiveTestZeroRosterFailsAndPersistedRosterSurvivesRetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mem := 120.0
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:   200,
+			FinalURL:     "https://example.org",
+			Title:        "Example",
+			ContentType:  "text/html",
+			BodyBytes:    4096,
+			TimingMS:     80,
+			PeakMemoryMB: &mem,
+			MemoryScope:  "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	// 1. Live run with zero eligible contenders must fail and never mark completed.
+	storeZero := newMemRunStore()
+	zeroRunID := "33333333-3333-3333-3333-333333333333"
+	targetURL := "https://example.org"
+	host := "example.org"
+	storeZero.runs[zeroRunID] = &db.Run{
+		ID:             zeroRunID,
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+	}
+	storeZero.contenders = []db.Contender{
+		{Slug: "cloakbrowser", DisplayName: "CloakBrowser (0.6.5)", Kind: "browser", Enabled: true, LiveTestEnabled: false},
+	}
+
+	rZero, err := New(Options{
+		Store:           storeZero,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	if err := rZero.ExecuteRun(context.Background(), zeroRunID); err == nil {
+		t.Fatalf("expected error executing live run with zero eligible contenders")
+	}
+	if storeZero.runs[zeroRunID].Status != "failed" {
+		t.Fatalf("zero-roster live run status = %q, want failed", storeZero.runs[zeroRunID].Status)
+	}
+
+	// 2. Retrying a live run after an admin toggles live_test_enabled mid-run must
+	// strictly execute the run's persisted RosterSlugs rather than mixing rosters.
+	storeRetry := newMemRunStore()
+	retryRunID := "44444444-4444-4444-4444-444444444444"
+	storeRetry.runs[retryRunID] = &db.Run{
+		ID:             retryRunID,
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+		RosterSlugs:    []string{"playwright"},
+	}
+	// Admin disabled playwright for future live tests and enabled cloakbrowser before retry.
+	storeRetry.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true, LiveTestEnabled: false},
+		{Slug: "cloakbrowser", DisplayName: "CloakBrowser (0.6.5)", Kind: "browser", Enabled: true, LiveTestEnabled: true},
+	}
+
+	rRetry, err := New(Options{
+		Store:           storeRetry,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New retry: %v", err)
+	}
+	if err := rRetry.ExecuteRun(context.Background(), retryRunID); err != nil {
+		t.Fatalf("ExecuteRun retry: %v", err)
+	}
+	if len(storeRetry.attempts) != 1 || storeRetry.attempts[0].ContenderSlug != "playwright" {
+		t.Fatalf("retry mixed rosters: attempts = %+v, want strictly [playwright]", storeRetry.attempts)
+	}
 }

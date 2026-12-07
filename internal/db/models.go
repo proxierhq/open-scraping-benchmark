@@ -26,6 +26,9 @@ var (
 	// ErrLiveTestCapacityExceeded indicates the global active live-test concurrency cap was reached.
 	ErrLiveTestCapacityExceeded = errors.New("db: live test capacity exceeded")
 
+	// ErrLiveTestUnavailable indicates no contenders are currently eligible (enabled AND live_test_enabled) for Live Test.
+	ErrLiveTestUnavailable = errors.New("db: no contenders enabled for live test")
+
 	// ErrJobLeaseLost indicates a worker attempted to complete, fail, or renew a job
 	// whose claim_token no longer matches the active running lease.
 	ErrJobLeaseLost = errors.New("db: job lease lost")
@@ -118,6 +121,7 @@ type Run struct {
 	JudgeMode      string     `json:"judge_mode"`
 	TargetURL      *string    `json:"target_url,omitempty"`
 	NormalizedHost *string    `json:"normalized_host,omitempty"`
+	RosterSlugs    []string   `json:"roster_slugs,omitempty"`
 	AttemptCount   int        `json:"attempt_count"`
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
@@ -139,6 +143,7 @@ type Contender struct {
 	VersionPin          *string   `json:"version_pin"`
 	Notes               *string   `json:"notes"`
 	Enabled             bool      `json:"enabled"`
+	LiveTestEnabled     bool      `json:"live_test_enabled"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }
@@ -153,6 +158,7 @@ type ContenderPatch struct {
 	VersionPin          *string `json:"version_pin"`
 	Notes               *string `json:"notes"`
 	Enabled             *bool   `json:"enabled"`
+	LiveTestEnabled     *bool   `json:"live_test_enabled"`
 }
 
 // Target represents a row in `bench.targets`.

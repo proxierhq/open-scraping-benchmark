@@ -28,6 +28,7 @@ type Contender struct {
 	VersionPin          *string `json:"version_pin"`
 	Notes               *string `json:"notes"`
 	Enabled             bool    `json:"enabled"`
+	LiveTestEnabled     bool    `json:"live_test_enabled"`
 }
 
 // Target represents a benchmark target site entry in seeds/targets.json.
@@ -53,6 +54,7 @@ type rawContender struct {
 	VersionPin          *string `json:"version_pin"`
 	Notes               *string `json:"notes"`
 	Enabled             *bool   `json:"enabled"`
+	LiveTestEnabled     *bool   `json:"live_test_enabled"`
 }
 
 type rawTarget struct {
@@ -128,6 +130,9 @@ func ParseContenders(r io.Reader) ([]Contender, error) {
 		if item.Enabled == nil {
 			return nil, fmt.Errorf("contender %q: enabled boolean is required", slug)
 		}
+		if item.LiveTestEnabled == nil {
+			return nil, fmt.Errorf("contender %q: live_test_enabled boolean is required", slug)
+		}
 
 		out = append(out, Contender{
 			Slug:                slug,
@@ -143,6 +148,7 @@ func ParseContenders(r io.Reader) ([]Contender, error) {
 			VersionPin:          trimOptionalString(item.VersionPin),
 			Notes:               trimOptionalString(item.Notes),
 			Enabled:             *item.Enabled,
+			LiveTestEnabled:     *item.LiveTestEnabled,
 		})
 	}
 
@@ -237,9 +243,10 @@ func UpsertAll(ctx context.Context, pool *pgxpool.Pool, contenders []Contender, 
 				version_pin,
 				notes,
 				enabled,
+				live_test_enabled,
 				updated_at
 			) VALUES (
-				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW()
+				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW()
 			)
 			ON CONFLICT (slug) DO UPDATE SET
 				display_name         = EXCLUDED.display_name,
@@ -254,6 +261,7 @@ func UpsertAll(ctx context.Context, pool *pgxpool.Pool, contenders []Contender, 
 				version_pin          = EXCLUDED.version_pin,
 				notes                = EXCLUDED.notes,
 				enabled              = EXCLUDED.enabled,
+				live_test_enabled    = EXCLUDED.live_test_enabled,
 				updated_at           = NOW()
 		`,
 			c.Slug,
@@ -269,6 +277,7 @@ func UpsertAll(ctx context.Context, pool *pgxpool.Pool, contenders []Contender, 
 			c.VersionPin,
 			c.Notes,
 			c.Enabled,
+			c.LiveTestEnabled,
 		)
 		if err != nil {
 			return fmt.Errorf("upsert contender %q: %w", c.Slug, err)
