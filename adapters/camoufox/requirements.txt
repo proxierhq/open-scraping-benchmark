@@ -1,2 +1,2 @@
-camoufox[geoip]==0.2.15
+camoufox[geoip]==0.5.9
 Pillow>=11.0,<13.0

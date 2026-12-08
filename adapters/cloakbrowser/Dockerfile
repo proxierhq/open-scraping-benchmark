@@ -12,6 +12,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Strictly pinned to cloakbrowser==0.6.5 (last keyless release; MIT wrapper,

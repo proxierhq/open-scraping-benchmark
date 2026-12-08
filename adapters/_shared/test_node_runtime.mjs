@@ -469,7 +469,7 @@ test("firecrawl adapter fails closed on unsupported per-request proxy_url and ne
     timeout_ms: 5000,
     capture_screenshot: false,
   });
-  assert.equal(calledUrl, "http://127.0.0.1:3999/v1/scrape");
+  assert.equal(calledUrl, "http://127.0.0.1:3999/v2/scrape");
 });
 
 test("stack_cgroup downgrades cleanly to container_cgroup with true adapter peak when sidecar disappears mid-attempt", async () => {

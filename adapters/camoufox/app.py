@@ -20,7 +20,6 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
     launch_kwargs: dict[str, Any] = {
         "headless": False,
-        "window": (1280, 720),
     }
     if proxy_cfg:
         launch_kwargs["proxy"] = proxy_cfg

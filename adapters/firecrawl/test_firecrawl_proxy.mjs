@@ -648,7 +648,7 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
       abortDrainMaxWaitMs: 600,
     });
 
-    // 1. Valid proxied scrape traverses per-attempt gateway -> succeeds with maxAge: 0.
+    // 1. Valid proxied scrape traverses per-attempt gateway via /v2/scrape (without deprecated maxAge).
     const res1 = await scrape({
       url: "http://example.com/item-1",
       proxy_url: `http://user-session-a:secretA@127.0.0.1:${upAddr.port}`,
@@ -657,7 +657,7 @@ test("createFirecrawlScrapeFn enforces forwarded egress, rejects SSRF-denied-onl
     });
     assert.equal(res1.http_status, 200);
     assert.equal(res1.error_kind ?? "", "");
-    assert.equal(receivedBodies[0].maxAge, 0);
+    assert.equal("maxAge" in receivedBodies[0], false);
 
     // 2. Denied-only CONNECT (403) MUST NOT satisfy forwarded egress check -> fails closed!
     mode = "denied-only";

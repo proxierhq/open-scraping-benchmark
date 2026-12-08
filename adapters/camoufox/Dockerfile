@@ -12,6 +12,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
+    libatomic1 \
     libgtk-3-0 \
     libdbus-glib-1-2 \
     libxt6 \
@@ -29,7 +30,9 @@ COPY camoufox/app.py /app/app.py
 
 RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
     && useradd --create-home --shell /bin/sh adapter \
-    && chown -R adapter:adapter /app
+    && chown -R adapter:adapter /app \
+       /usr/local/lib/python3.12/site-packages/camoufox \
+       /usr/local/lib/python3.12/site-packages/fpgen
 
 USER adapter
 RUN camoufox fetch

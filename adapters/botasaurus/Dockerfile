@@ -13,6 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
     chromium \
+    nodejs \
+    npm \
     fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
@@ -24,9 +26,12 @@ COPY botasaurus/app.py /app/app.py
 
 RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
     && useradd --create-home --shell /bin/sh adapter \
-    && chown -R adapter:adapter /app
+    && chown -R adapter:adapter /app \
+       /usr/local/lib/python3.12/site-packages/javascript* \
+       /usr/local/lib/python3.12/site-packages/botasaurus*
 
 USER adapter
+RUN python3 -c "import os, botasaurus_proxy_authentication as bpa; bpa.getchain(); os._exit(0)"
 EXPOSE 8090
 
 ENTRYPOINT ["/app/_shared/entrypoint-xvfb.sh", "python3", "/app/app.py"]
