@@ -1033,7 +1033,7 @@ def _compute_goto_timeout_ms(hard_deadline: float, timeout_sec: float) -> int:
     return max(1, min(rem_ms, rem_ms // 2 if rem_ms >= 2 else rem_ms))
 
 
-def _iter_tagged_pids(worker_tag: str) -> Iterable[int]:
+def _iter_tagged_pids(worker_tag: str, *, deadline: float | None = None) -> Iterable[int]:
     """Yield PIDs (excluding current process) carrying PROXIER_WORKER_TAG=<worker_tag>."""
     if not worker_tag or not os.path.isdir("/proc"):
         return
@@ -1044,6 +1044,8 @@ def _iter_tagged_pids(worker_tag: str) -> Iterable[int]:
     except OSError:
         return
     for entry in entries:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
         if not entry.isdigit():
             continue
         pid = int(entry)
@@ -1058,9 +1060,9 @@ def _iter_tagged_pids(worker_tag: str) -> Iterable[int]:
             continue
 
 
-def _find_tagged_pids(worker_tag: str) -> list[int]:
+def _find_tagged_pids(worker_tag: str, *, deadline: float | None = None) -> list[int]:
     """Return PIDs (excluding current process) carrying PROXIER_WORKER_TAG=<worker_tag>."""
-    return list(_iter_tagged_pids(worker_tag))
+    return list(_iter_tagged_pids(worker_tag, deadline=deadline))
 
 
 def _wait_child_without_reaping(pid: int, timeout_sec: float) -> bool:
@@ -1110,7 +1112,7 @@ def _terminate_process_group(
                 except Exception:
                     pass
                 scan_t0 = time.monotonic()
-                known_tagged = _find_tagged_pids(worker_tag)
+                known_tagged = _find_tagged_pids(worker_tag, deadline=hard_stop)
                 scan_cost = max(0.05, time.monotonic() - scan_t0)
                 for pid in known_tagged:
                     try:
@@ -1140,8 +1142,8 @@ def _terminate_process_group(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            # Rescan and signal any newly spawned detached children immediately as discovered.
-            for pid in _iter_tagged_pids(worker_tag):
+            # Rescan within hard_stop and signal any newly spawned detached children immediately.
+            for pid in _iter_tagged_pids(worker_tag, deadline=hard_stop):
                 if pid in already_killed:
                     continue
                 already_killed.add(pid)
@@ -1150,13 +1152,20 @@ def _terminate_process_group(
                 except OSError:
                     pass
     finally:
+        reap_timeout = (
+            max(0.05, min(1.5, hard_stop - time.monotonic()))
+            if hard_stop is not None
+            else 1.5
+        )
         try:
-            proc.wait(timeout=1.5)
+            proc.wait(timeout=reap_timeout)
         except Exception:
             pass
-    if worker_tag:
+    if worker_tag and (hard_stop is None or time.monotonic() < hard_stop):
         for attempt in range(2):
-            stragglers = _find_tagged_pids(worker_tag)
+            if hard_stop is not None and time.monotonic() >= hard_stop:
+                break
+            stragglers = _find_tagged_pids(worker_tag, deadline=hard_stop)
             if not stragglers:
                 break
             for pid in stragglers:
@@ -1165,7 +1174,9 @@ def _terminate_process_group(
                 except OSError:
                     pass
             if attempt == 0:
-                time.sleep(0.02)
+                sleep_sec = 0.02 if hard_stop is None else max(0.0, min(0.02, hard_stop - time.monotonic()))
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
 
 
 def run_scrape_in_subprocess(
