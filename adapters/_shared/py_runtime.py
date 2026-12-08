@@ -1101,6 +1101,28 @@ def _terminate_process_group(
     pgid = proc.pid
     if pgid <= 0:
         return
+    killpg_lock = threading.Lock()
+    killpg_done = False
+
+    def _sigkill_pgid_once() -> None:
+        nonlocal killpg_done
+        with killpg_lock:
+            if killpg_done:
+                return
+            killpg_done = True
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+
+    hard_timer: threading.Timer | None = None
+    if hard_stop is not None and proc.returncode is None and not already_exited:
+        hard_timer = threading.Timer(max(0.0, hard_stop - time.monotonic()), _sigkill_pgid_once)
+        hard_timer.daemon = True
+        hard_timer.start()
+
     try:
         if proc.returncode is None:
             known_tagged: list[int] = []
@@ -1115,6 +1137,8 @@ def _terminate_process_group(
                 known_tagged = _find_tagged_pids(worker_tag, deadline=hard_stop)
                 scan_cost = max(0.05, time.monotonic() - scan_t0)
                 for pid in known_tagged:
+                    if hard_stop is not None and time.monotonic() >= hard_stop:
+                        break
                     try:
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
@@ -1128,12 +1152,9 @@ def _terminate_process_group(
                 )
                 if wait_sec > 0:
                     _wait_child_without_reaping(pgid, wait_sec)
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                pass
+            if hard_timer is not None:
+                hard_timer.cancel()
+            _sigkill_pgid_once()
             # Signal already-identified detached children immediately before rescanning.
             already_killed: set[int] = set()
             for pid in known_tagged:
@@ -1152,6 +1173,10 @@ def _terminate_process_group(
                 except OSError:
                     pass
     finally:
+        if hard_timer is not None:
+            hard_timer.cancel()
+        with killpg_lock:
+            killpg_done = True
         reap_timeout = (
             max(0.05, min(1.5, hard_stop - time.monotonic()))
             if hard_stop is not None
