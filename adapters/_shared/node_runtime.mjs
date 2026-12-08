@@ -1149,6 +1149,18 @@ function resolveResponseMeta(tracker, initialResponse) {
   return { status, headers };
 }
 
+function computeGotoTimeoutMs(deadlineMs, timeoutMs) {
+  const remMs = deadlineMs - Date.now();
+  if (remMs <= 0) {
+    return 0;
+  }
+  const reserveMs = Math.min(4000, Math.max(1500, Math.floor(timeoutMs * 0.15)));
+  if (remMs > reserveMs + 500) {
+    return remMs - reserveMs;
+  }
+  return Math.max(250, Math.floor(remMs / 2));
+}
+
 export async function navigateAndCapturePlaywright(
   page,
   req,
@@ -1166,8 +1178,12 @@ export async function navigateAndCapturePlaywright(
   const state = tracker || attachMainFrameResponseTracker(page);
 
   let response = initialResponse;
+  let navTimedOut = false;
   if (!skipGoto) {
-    const gotoTimeout = Math.max(500, deadline - Date.now());
+    const gotoTimeout = computeGotoTimeoutMs(deadline, timeoutMs);
+    if (gotoTimeout <= 0) {
+      throw new Error("TimeoutError: scrape deadline exceeded before navigation");
+    }
     try {
       response = await page.goto(req.url, {
         waitUntil: "load",
@@ -1177,6 +1193,7 @@ export async function navigateAndCapturePlaywright(
       if (!isTimeoutError(err)) {
         throw err;
       }
+      navTimedOut = true;
       let curUrl = "";
       try {
         curUrl = String((typeof page.url === "function" ? page.url() : page.url) || "");
@@ -1199,7 +1216,7 @@ export async function navigateAndCapturePlaywright(
   }
 
   const remMs = deadline - Date.now();
-  if (remMs > 1500 && typeof page.waitForLoadState === "function") {
+  if (!navTimedOut && remMs > 1500 && typeof page.waitForLoadState === "function") {
     const idleMs = Math.min(3000, Math.max(500, Math.floor(remMs / 4)));
     await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
   }

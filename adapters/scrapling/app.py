@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from typing import Any
 
@@ -14,12 +16,15 @@ from _shared.py_runtime import (
     filter_headers_subset,
     navigate_and_capture_playwright_sync,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
-    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
+    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
     tracker_holder: dict[str, Any] = {"tracker": None}
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
 
@@ -40,12 +45,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         return page
 
     # Avoid hard network_idle=True (which hangs indefinitely on sites with continuous
-    # beacons/analytics and leaks Chromium processes); perform best-effort settle +
-    # bounded challenge settle inside page_action instead.
+    # beacons/analytics and leaks Chromium processes); reserve capture budget so
+    # page_action still has time inside deadline to read DOM + screenshot.
+    reserve_ms = min(4000, max(1500, int(req.timeout_ms * 0.15)))
+    fetch_timeout_ms = (
+        req.timeout_ms - reserve_ms if req.timeout_ms > reserve_ms + 1000 else max(1000, req.timeout_ms // 2)
+    )
     fetch_kwargs: dict[str, Any] = {
         "headless": True,
         "network_idle": False,
-        "timeout": req.timeout_ms,
+        "timeout": fetch_timeout_ms,
         "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
         "page_setup": page_setup,
         "page_action": page_action,
@@ -89,5 +98,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     )
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    # Run each StealthyFetcher scrape in an isolated session process group so a
+    # hung browser/driver close cannot deadlock the container's concurrency-1 lock.
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="scrapling",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("scrapling", scrape, supports_screenshots=True, tool_version=resolve_package_version("scrapling"))

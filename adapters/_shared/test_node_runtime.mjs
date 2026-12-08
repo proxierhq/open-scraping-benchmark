@@ -625,6 +625,54 @@ test("navigateAndCapturePlaywright tracks final main-frame response across chall
   assert.match(res.html, /Real Product/);
 });
 
+test("navigateAndCapturePlaywright reserves capture budget from goto and rescues loaded DOM on load timeout", async () => {
+  const { navigateAndCapturePlaywright } = await import("./node_runtime.mjs");
+  const mainFrame = { id: "main" };
+  const listeners = [];
+  let seenGotoTimeout = 0;
+  let networkIdleCalled = false;
+
+  const fakePage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/slow-pixel",
+    on: (ev, fn) => {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto(url, opts) {
+      seenGotoTimeout = opts.timeout;
+      const resp = {
+        status: () => 200,
+        headers: () => ({ "content-type": "text/html" }),
+        url: () => url,
+        frame: () => mainFrame,
+        request: () => ({ isNavigationRequest: () => true }),
+      };
+      for (const fn of listeners) fn(resp);
+      throw new Error(`TimeoutError: page.goto: Timeout ${opts.timeout}ms exceeded.`);
+    },
+    async waitForLoadState(state) {
+      if (state === "networkidle") networkIdleCalled = true;
+    },
+    async content() {
+      return `<html><head><title>Rescued</title></head><body><h1>Catalog</h1>${"item ".repeat(60)}</body></html>`;
+    },
+    async title() {
+      return "Rescued";
+    },
+  };
+
+  const res = await navigateAndCapturePlaywright(fakePage, {
+    url: "https://example.com/slow-pixel",
+    proxy_url: "",
+    timeout_ms: 30000,
+    capture_screenshot: false,
+  });
+  assert.equal(res.http_status, 200);
+  assert.equal(res.title, "Rescued");
+  assert.equal(networkIdleCalled, false);
+  assert.ok(seenGotoTimeout <= 26500 && seenGotoTimeout >= 24000, `unexpected gotoTimeout=${seenGotoTimeout}`);
+});
+
 test("firecrawl captured-error branch still fails closed when proxy gateway saw zero forwarded requests", async () => {
   const { createFirecrawlScrapeFn } = await import("../firecrawl/app.mjs");
   const fakeGateway = {

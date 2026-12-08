@@ -664,6 +664,161 @@ class PyRuntimeTest(unittest.TestCase):
         self.assertNotIn("x-kpsdk-ct", res.headers_subset)
         self.assertIn("Real Hotel Listings", res.html)
 
+    def test_goto_reserves_capture_budget_and_rescues_loaded_dom_on_load_timeout(self) -> None:
+        from _shared.py_runtime import navigate_and_capture_playwright_sync
+
+        seen_goto_timeouts: list[int] = []
+        networkidle_called = False
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], url: str, frame: object) -> None:
+                self.status = status
+                self.headers = headers
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self._listeners: list[object] = []
+                self.url = "https://example.com/slow-pixel"
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 30000) -> object:
+                seen_goto_timeouts.append(timeout)
+                resp = FakeResponse(200, {"content-type": "text/html"}, url, self.main_frame)
+                for fn in self._listeners:
+                    fn(resp)  # type: ignore[operator]
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+            def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                nonlocal networkidle_called
+                if state == "networkidle":
+                    networkidle_called = True
+
+            def content(self) -> str:
+                return "<html><head><title>Loaded Page</title></head><body><h1>Catalog</h1>" + ("item " * 80) + "</body></html>"
+
+            def title(self) -> str:
+                return "Loaded Page"
+
+        res = navigate_and_capture_playwright_sync(
+            FakePage(),
+            ScrapeRequest(url="https://example.com/slow-pixel", timeout_ms=30000),
+        )
+        self.assertEqual(res.http_status, 200)
+        self.assertEqual(res.title, "Loaded Page")
+        self.assertIn("Catalog", res.html)
+        self.assertFalse(networkidle_called)
+        self.assertEqual(len(seen_goto_timeouts), 1)
+        # Must reserve ~4s capture budget inside the 30s scrape deadline.
+        self.assertLessEqual(seen_goto_timeouts[0], 26500)
+        self.assertGreaterEqual(seen_goto_timeouts[0], 24000)
+
+    def test_run_scrape_in_subprocess_success_error_and_sigterm_immune_hang_cleanup(self) -> None:
+        import os
+        import tempfile
+        from _shared.py_runtime import run_scrape_in_subprocess
+
+        shared_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_script = os.path.join(tmpdir, "fake_worker.py")
+            pid_file = os.path.join(tmpdir, "grandchild.pid")
+            with open(worker_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""import os, signal, subprocess, sys, time
+sys.path.insert(0, {shared_dir!r})
+from _shared.py_runtime import ScrapeRequest, ScrapeResult, run_worker_cli
+
+def worker(req: ScrapeRequest) -> ScrapeResult:
+    if req.url.endswith("/ok"):
+        return ScrapeResult(
+            http_status=200,
+            final_url=req.url,
+            title="Subprocess OK",
+            content_type="text/html",
+            body_bytes=42,
+            headers_subset={{"content-type": "text/html"}},
+            html="<html><title>Subprocess OK</title><body>hi</body></html>",
+            screenshot_bytes=b"PNGDATA",
+        )
+    if req.url.endswith("/err"):
+        raise RuntimeError(f"boom via {{req.proxy_url}}")
+    if req.url.endswith("/hang"):
+        # Spawn a grandchild ignoring SIGTERM to verify SIGKILL process-group cleanup.
+        gc = subprocess.Popen(
+            [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+        )
+        with open({pid_file!r}, "w", encoding="utf-8") as pf:
+            pf.write(str(gc.pid))
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(60)
+    raise RuntimeError("unexpected")
+
+if __name__ == "__main__":
+    raise SystemExit(run_worker_cli(worker))
+"""
+                )
+
+            ok = run_scrape_in_subprocess(
+                worker_script,
+                ScrapeRequest(url="https://example.com/ok", timeout_ms=5000, capture_screenshot=True),
+                adapter_slug="fake",
+                grace_sec=2.0,
+            )
+            self.assertEqual(ok.http_status, 200)
+            self.assertEqual(ok.title, "Subprocess OK")
+            self.assertEqual(ok.screenshot_bytes, b"PNGDATA")
+
+            err = run_scrape_in_subprocess(
+                worker_script,
+                ScrapeRequest(
+                    url="https://example.com/err",
+                    proxy_url="http://secretuser:secretpass@proxy.invalid:8080",
+                    timeout_ms=5000,
+                ),
+                adapter_slug="fake",
+                grace_sec=2.0,
+            )
+            self.assertEqual(err.error_kind, "proxy_error")
+            self.assertNotIn("secretuser", err.error_message)
+            self.assertNotIn("secretpass", err.error_message)
+
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                run_scrape_in_subprocess(
+                    worker_script,
+                    ScrapeRequest(url="https://example.com/hang", timeout_ms=1000),
+                    adapter_slug="fake",
+                    grace_sec=0.5,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.5)
+            # Grandchild PID written before hang MUST be dead after process-group SIGKILL.
+            with open(pid_file, "r", encoding="utf-8") as pf:
+                gc_pid = int(pf.read().strip())
+            # Wait briefly for kernel reap/exit visibility.
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"grandchild pid {gc_pid} survived SIGKILL process-group cleanup")
+
 
 if __name__ == "__main__":
     unittest.main()
