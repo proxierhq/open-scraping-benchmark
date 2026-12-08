@@ -1078,7 +1078,14 @@ export function attachMainFrameResponseTracker(page) {
 }
 
 function raceDeadline(promise, ms, label = "operation timed out") {
-  const budget = Math.max(50, Number(ms) || 50);
+  const rawMs = Number(ms);
+  if (!Number.isFinite(rawMs) || rawMs <= 0) {
+    promise.catch?.(() => {});
+    const err = new Error(label);
+    err.name = "TimeoutError";
+    return Promise.reject(err);
+  }
+  const budget = Math.max(1, Math.floor(rawMs));
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -1185,6 +1192,7 @@ export async function navigateAndCapturePlaywright(
 
   let response = initialResponse;
   let navTimedOut = false;
+  let partialHtml = "";
   if (!skipGoto) {
     const gotoTimeout = computeGotoTimeoutMs(deadline, timeoutMs);
     if (gotoTimeout <= 0) {
@@ -1206,7 +1214,6 @@ export async function navigateAndCapturePlaywright(
       } catch {
         curUrl = "";
       }
-      let partialHtml = "";
       try {
         partialHtml = await safePageContent(page, 2, deadline);
       } catch {
@@ -1227,7 +1234,7 @@ export async function navigateAndCapturePlaywright(
     await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
   }
 
-  let html = await safePageContent(page, 3, deadline);
+  let html = navTimedOut && partialHtml ? partialHtml : await safePageContent(page, 3, deadline);
   let title = "";
   const titleRemMs = deadline - Date.now();
   if (titleRemMs > 0) {

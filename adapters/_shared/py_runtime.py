@@ -980,10 +980,31 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
     return state
 
 
+_DOC_HTML_JS = (
+    "el => (document.doctype ? '<!DOCTYPE ' + document.doctype.name + '>\\n' : '') + el.outerHTML"
+)
+_DOC_TITLE_JS = "() => document.title || ''"
+
+
+def _read_content_sync(page: Any, rem_ms: int | None) -> str:
+    """Read DOM HTML with a native Playwright/Patchright per-call timeout when available."""
+    if rem_ms is not None and hasattr(page, "locator"):
+        return str(page.locator(":root").evaluate(_DOC_HTML_JS, timeout=max(1, rem_ms)) or "")
+    return str(page.content() or "")
+
+
+def _read_title_sync(page: Any, rem_ms: int | None) -> str:
+    """Read document.title with a native Playwright/Patchright per-call timeout when available."""
+    if rem_ms is not None and hasattr(page, "locator"):
+        return str(page.locator(":root").evaluate(_DOC_TITLE_JS, timeout=max(1, rem_ms)) or "")
+    return str(page.title() or "")
+
+
 def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | None = None) -> str:
-    """Read page.content() with bounded retries if a navigation/challenge redirect is in flight."""
+    """Read DOM HTML with bounded retries if a navigation/challenge redirect is in flight."""
     last_exc: BaseException | None = None
     for attempt in range(max(1, retries)):
+        rem_ms: int | None = None
         if deadline is not None:
             rem_ms = int((deadline - time.monotonic()) * 1000)
             if rem_ms <= 0:
@@ -996,7 +1017,7 @@ def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | Non
                 except Exception:
                     pass
         try:
-            return str(page.content() or "")
+            return _read_content_sync(page, rem_ms)
         except Exception as exc:
             last_exc = exc
             if not is_navigation_in_flight_error(exc) or attempt + 1 >= retries:
@@ -1395,6 +1416,7 @@ def navigate_and_capture_playwright_sync(
 
     response = initial_response
     nav_timed_out = False
+    partial_html = ""
     if not skip_goto:
         goto_ms = _compute_goto_timeout_ms(hard_deadline, timeout_sec)
         if goto_ms <= 0:
@@ -1410,7 +1432,6 @@ def navigate_and_capture_playwright_sync(
                 cur_url = str(page.url or "")
             except Exception:
                 cur_url = ""
-            partial_html = ""
             try:
                 partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
             except Exception:
@@ -1429,17 +1450,21 @@ def navigate_and_capture_playwright_sync(
         except Exception:
             pass
 
-    html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
+    if nav_timed_out and partial_html:
+        html_text = partial_html
+    else:
+        html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
     title = ""
     title_rem_ms = int((hard_deadline - time.monotonic()) * 1000)
     if title_rem_ms > 0:
+        title_budget = min(2000, title_rem_ms)
         if hasattr(page, "set_default_timeout"):
             try:
-                page.set_default_timeout(min(2000, title_rem_ms))
+                page.set_default_timeout(title_budget)
             except Exception:
                 pass
         try:
-            title = str(page.title() or "")
+            title = _read_title_sync(page, title_budget)
         except Exception:
             title = ""
     http_status, raw_headers = _resolve_response_meta(state, response)
@@ -1475,13 +1500,14 @@ def navigate_and_capture_playwright_sync(
             continue
         title_rem_ms = int((hard_deadline - time.monotonic()) * 1000)
         if title_rem_ms > 0:
+            title_budget = min(2000, title_rem_ms)
             if hasattr(page, "set_default_timeout"):
                 try:
-                    page.set_default_timeout(min(2000, title_rem_ms))
+                    page.set_default_timeout(title_budget)
                 except Exception:
                     pass
             try:
-                title = str(page.title() or "")
+                title = _read_title_sync(page, title_budget)
             except Exception:
                 title = ""
         http_status, raw_headers = _resolve_response_meta(state, response)
@@ -1553,6 +1579,7 @@ async def navigate_and_capture_playwright_async(
 
     response = initial_response
     nav_timed_out = False
+    partial_html = ""
     if not skip_goto:
         goto_ms = _compute_goto_timeout_ms(hard_deadline, timeout_sec)
         if goto_ms <= 0:
@@ -1568,7 +1595,6 @@ async def navigate_and_capture_playwright_async(
                 cur_url = str(page.url or "")
             except Exception:
                 cur_url = ""
-            partial_html = ""
             try:
                 partial_html = await safe_page_content_async(page, retries=2, deadline=hard_deadline)
             except Exception:
@@ -1586,7 +1612,10 @@ async def navigate_and_capture_playwright_async(
         except Exception:
             pass
 
-    html_text = await safe_page_content_async(page, retries=3, deadline=hard_deadline)
+    if nav_timed_out and partial_html:
+        html_text = partial_html
+    else:
+        html_text = await safe_page_content_async(page, retries=3, deadline=hard_deadline)
     title = ""
     title_rem = hard_deadline - time.monotonic()
     if title_rem > 0.05:

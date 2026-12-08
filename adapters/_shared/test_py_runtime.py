@@ -844,12 +844,77 @@ if __name__ == "__main__":
             self.assertNotIn("XXXX", crash_msg)
 
     def test_short_remaining_budget_never_overruns_deadline(self) -> None:
-        from _shared.py_runtime import _compute_goto_timeout_ms
+        from _shared.py_runtime import _compute_goto_timeout_ms, navigate_and_capture_playwright_sync
 
         tight_deadline = time.monotonic() + 0.05
         goto_ms = _compute_goto_timeout_ms(tight_deadline, 30.0)
         self.assertGreaterEqual(goto_ms, 1)
         self.assertLessEqual(goto_ms, 50)
+
+        # Verify sync Playwright locator.evaluate receives bounded timeout and
+        # already-captured partial_html is reused without requiring a second read.
+        seen_eval_timeouts: list[int] = []
+        eval_calls = {"html": 0}
+
+        class FakeLocator:
+            def evaluate(self, script: str, timeout: int = 0) -> str:
+                seen_eval_timeouts.append(timeout)
+                if "document.title" in script:
+                    return "Bounded Title"
+                eval_calls["html"] += 1
+                if eval_calls["html"] == 1:
+                    return "<html><body><h1>Rescued Once</h1>" + ("data " * 60) + "</body></html>"
+                raise TimeoutError("second DOM read timed out")
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, url: str, frame: object) -> None:
+                self.status = status
+                self.headers = {"content-type": "text/html"}
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class FakeLocatorPage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self._listeners: list[object] = []
+                self.url = "https://example.com/bounded"
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def locator(self, selector: str) -> FakeLocator:
+                assert selector == ":root"
+                return FakeLocator()
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 30000) -> object:
+                for fn in self._listeners:
+                    fn(FakeResponse(200, url, self.main_frame))  # type: ignore[operator]
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+            def content(self) -> str:
+                raise AssertionError("unbounded page.content() must not be called when page.locator exists")
+
+            def title(self) -> str:
+                raise AssertionError("unbounded page.title() must not be called when page.locator exists")
+
+        res = navigate_and_capture_playwright_sync(
+            FakeLocatorPage(),
+            ScrapeRequest(url="https://example.com/bounded", timeout_ms=5000),
+        )
+        self.assertEqual(res.http_status, 200)
+        self.assertEqual(res.title, "Bounded Title")
+        self.assertIn("Rescued Once", res.html)
+        self.assertEqual(eval_calls["html"], 1)
+        self.assertTrue(all(0 < t <= 5000 for t in seen_eval_timeouts), seen_eval_timeouts)
 
 
 if __name__ == "__main__":

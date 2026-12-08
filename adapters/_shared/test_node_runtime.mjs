@@ -693,6 +693,60 @@ test("navigateAndCapturePlaywright reserves capture budget from goto and rescues
   );
   assert.equal(tightRes.title, "");
   assert.ok(Date.now() - t0 < 160, `title read overran tight deadline: ${Date.now() - t0}ms`);
+
+  // With only 10ms remaining, safePageContent must time out rather than waiting for a 50ms floor.
+  const { safePageContent } = await import("./node_runtime.mjs");
+  const slowContentPage = {
+    async content() {
+      await new Promise((r) => setTimeout(r, 45));
+      return "<html>late</html>";
+    },
+  };
+  await assert.rejects(
+    () => safePageContent(slowContentPage, 1, Date.now() + 10),
+    (err) => err && err.name === "TimeoutError",
+  );
+
+  // Goto timeout fallback must reuse already-captured partialHtml without failing on a second read.
+  let contentReads = 0;
+  const oncePage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/once",
+    on: (ev, fn) => {
+      if (ev === "response") {
+        oncePage._fn = fn;
+      }
+    },
+    async goto(url, opts) {
+      oncePage._fn?.({
+        status: () => 200,
+        headers: () => ({ "content-type": "text/html" }),
+        url: () => url,
+        frame: () => mainFrame,
+        request: () => ({ isNavigationRequest: () => true }),
+      });
+      throw new Error(`TimeoutError: page.goto: Timeout ${opts.timeout}ms exceeded.`);
+    },
+    async content() {
+      contentReads += 1;
+      if (contentReads === 1) {
+        return `<html><head><title>Once</title></head><body><h1>First Read</h1>${"x ".repeat(120)}</body></html>`;
+      }
+      throw new Error("TimeoutError: second read timed out");
+    },
+    async title() {
+      return "Once";
+    },
+  };
+  const onceRes = await navigateAndCapturePlaywright(oncePage, {
+    url: "https://example.com/once",
+    proxy_url: "",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(onceRes.http_status, 200);
+  assert.equal(contentReads, 1);
+  assert.match(onceRes.html, /First Read/);
 });
 
 test("firecrawl captured-error branch still fails closed when proxy gateway saw zero forwarded requests", async () => {

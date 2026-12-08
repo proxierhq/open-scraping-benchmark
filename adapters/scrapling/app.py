@@ -7,7 +7,7 @@ import sys
 import time
 from typing import Any
 
-from scrapling.fetchers import StealthyFetcher
+from scrapling.fetchers import StealthySession
 
 from _shared.py_runtime import (
     ScrapeRequest,
@@ -30,6 +30,18 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
 
     def page_setup(page: Any) -> None:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
+        rem_setup_ms = int((deadline - time.monotonic()) * 1000)
+        if rem_setup_ms > 0:
+            if hasattr(page, "set_default_navigation_timeout"):
+                try:
+                    page.set_default_navigation_timeout(rem_setup_ms)
+                except Exception:
+                    pass
+            if hasattr(page, "set_default_timeout"):
+                try:
+                    page.set_default_timeout(rem_setup_ms)
+                except Exception:
+                    pass
 
     def page_action(page: Any) -> Any:
         try:
@@ -45,24 +57,25 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         return page
 
     # Avoid hard network_idle=True (which hangs indefinitely on sites with continuous
-    # beacons/analytics and leaks Chromium processes). In Scrapling 0.5.x, page.goto
-    # and wait_until="load" must finish before page_action runs, so pass the full
-    # remaining caller timeout instead of trimming it prematurely.
-    rem_ms = int((deadline - time.monotonic()) * 1000)
-    if rem_ms <= 0:
-        raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
-    fetch_kwargs: dict[str, Any] = {
+    # beacons/analytics and leaks Chromium processes). Disable Scrapling's built-in
+    # multi-attempt retries (retries=1) and compute fetch timeout AFTER browser startup
+    # so navigation never consumes teardown grace past the caller's deadline.
+    session_kwargs: dict[str, Any] = {
         "headless": True,
         "network_idle": False,
-        "timeout": rem_ms,
+        "retries": 1,
         "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
         "page_setup": page_setup,
         "page_action": page_action,
     }
     if req.proxy_url:
-        fetch_kwargs["proxy"] = req.proxy_url
+        session_kwargs["proxy"] = req.proxy_url
 
-    response = StealthyFetcher.fetch(req.url, **fetch_kwargs)
+    with StealthySession(**session_kwargs) as session:
+        rem_ms = int((deadline - time.monotonic()) * 1000)
+        if rem_ms <= 0:
+            raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
+        response = session.fetch(req.url, timeout=rem_ms)
 
     # Prefer the settled final-response capture from page_action when available.
     if captured_result["result"] is not None:
@@ -76,6 +89,9 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             if not res.content_type:
                 res.content_type = res.headers_subset.get("content-type", "")
         return res
+
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
 
     raw_body = getattr(response, "body", b"") or b""
     if isinstance(raw_body, str):
