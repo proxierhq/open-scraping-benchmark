@@ -1033,17 +1033,16 @@ def _compute_goto_timeout_ms(hard_deadline: float, timeout_sec: float) -> int:
     return max(1, min(rem_ms, rem_ms // 2 if rem_ms >= 2 else rem_ms))
 
 
-def _find_tagged_pids(worker_tag: str) -> list[int]:
-    """Return PIDs (excluding current process) carrying PROXIER_WORKER_TAG=<worker_tag>."""
+def _iter_tagged_pids(worker_tag: str) -> Iterable[int]:
+    """Yield PIDs (excluding current process) carrying PROXIER_WORKER_TAG=<worker_tag>."""
     if not worker_tag or not os.path.isdir("/proc"):
-        return []
+        return
     needle = f"PROXIER_WORKER_TAG={worker_tag}".encode("ascii")
     self_pid = os.getpid()
-    found: list[int] = []
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return []
+        return
     for entry in entries:
         if not entry.isdigit():
             continue
@@ -1054,10 +1053,14 @@ def _find_tagged_pids(worker_tag: str) -> list[int]:
             with open(f"/proc/{pid}/environ", "rb") as fh:
                 raw = fh.read()
             if needle in raw.split(b"\x00"):
-                found.append(pid)
+                yield pid
         except OSError:
             continue
-    return found
+
+
+def _find_tagged_pids(worker_tag: str) -> list[int]:
+    """Return PIDs (excluding current process) carrying PROXIER_WORKER_TAG=<worker_tag>."""
+    return list(_iter_tagged_pids(worker_tag))
 
 
 def _wait_child_without_reaping(pid: int, timeout_sec: float) -> bool:
@@ -1114,10 +1117,10 @@ def _terminate_process_group(
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
                         pass
-                # Reserve headroom before hard_stop for the final /proc scan and SIGKILL delivery.
-                kill_reserve = min(0.15, scan_cost * 2.0)
+                # Reserve full observed scan cost before hard_stop so the final
+                # scan and SIGKILL delivery finish at or before hard_stop.
                 wait_sec = (
-                    max(0.0, (hard_stop - kill_reserve) - time.monotonic())
+                    max(0.0, (hard_stop - scan_cost) - time.monotonic())
                     if hard_stop is not None
                     else max(0.0, term_wait_sec)
                 )
@@ -1129,9 +1132,19 @@ def _terminate_process_group(
                 pass
             except Exception:
                 pass
-            kill_targets = set(known_tagged)
-            kill_targets.update(_find_tagged_pids(worker_tag))
-            for pid in kill_targets:
+            # Signal already-identified detached children immediately before rescanning.
+            already_killed: set[int] = set()
+            for pid in known_tagged:
+                already_killed.add(pid)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            # Rescan and signal any newly spawned detached children immediately as discovered.
+            for pid in _iter_tagged_pids(worker_tag):
+                if pid in already_killed:
+                    continue
+                already_killed.add(pid)
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
