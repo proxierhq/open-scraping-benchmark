@@ -980,31 +980,10 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
     return state
 
 
-_DOC_HTML_JS = (
-    "el => (document.doctype ? '<!DOCTYPE ' + document.doctype.name + '>\\n' : '') + el.outerHTML"
-)
-_DOC_TITLE_JS = "() => document.title || ''"
-
-
-def _read_content_sync(page: Any, rem_ms: int | None) -> str:
-    """Read DOM HTML with a native Playwright/Patchright per-call timeout when available."""
-    if rem_ms is not None and hasattr(page, "locator"):
-        return str(page.locator(":root").evaluate(_DOC_HTML_JS, timeout=max(1, rem_ms)) or "")
-    return str(page.content() or "")
-
-
-def _read_title_sync(page: Any, rem_ms: int | None) -> str:
-    """Read document.title with a native Playwright/Patchright per-call timeout when available."""
-    if rem_ms is not None and hasattr(page, "locator"):
-        return str(page.locator(":root").evaluate(_DOC_TITLE_JS, timeout=max(1, rem_ms)) or "")
-    return str(page.title() or "")
-
-
 def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | None = None) -> str:
-    """Read DOM HTML with bounded retries if a navigation/challenge redirect is in flight."""
+    """Read page.content() with bounded retries if a navigation/challenge redirect is in flight."""
     last_exc: BaseException | None = None
     for attempt in range(max(1, retries)):
-        rem_ms: int | None = None
         if deadline is not None:
             rem_ms = int((deadline - time.monotonic()) * 1000)
             if rem_ms <= 0:
@@ -1017,7 +996,7 @@ def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | Non
                 except Exception:
                     pass
         try:
-            return _read_content_sync(page, rem_ms)
+            return str(page.content() or "")
         except Exception as exc:
             last_exc = exc
             if not is_navigation_in_flight_error(exc) or attempt + 1 >= retries:
@@ -1464,7 +1443,7 @@ def navigate_and_capture_playwright_sync(
             except Exception:
                 pass
         try:
-            title = _read_title_sync(page, title_budget)
+            title = str(page.title() or "")
         except Exception:
             title = ""
     http_status, raw_headers = _resolve_response_meta(state, response)
@@ -1507,7 +1486,7 @@ def navigate_and_capture_playwright_sync(
                 except Exception:
                     pass
             try:
-                title = _read_title_sync(page, title_budget)
+                title = str(page.title() or "")
             except Exception:
                 title = ""
         http_status, raw_headers = _resolve_response_meta(state, response)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from typing import Any
 
 from patchright.sync_api import sync_playwright
@@ -12,11 +15,14 @@ from _shared.py_runtime import (
     navigate_and_capture_playwright_sync,
     parse_proxy_url,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
+    deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
     proxy_cfg = parse_proxy_url(req.proxy_url)
     launch_kwargs: dict[str, Any] = {
         "headless": False,
@@ -38,7 +44,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 ignore_https_errors=True,
             )
             page = context.new_page()
-            return navigate_and_capture_playwright_sync(page, req)
+            return navigate_and_capture_playwright_sync(page, req, deadline=deadline)
         finally:
             if context is not None:
                 try:
@@ -51,5 +57,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 pass
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="patchright",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("patchright", scrape, supports_screenshots=True, tool_version=resolve_package_version("patchright"))

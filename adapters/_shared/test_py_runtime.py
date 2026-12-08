@@ -851,20 +851,9 @@ if __name__ == "__main__":
         self.assertGreaterEqual(goto_ms, 1)
         self.assertLessEqual(goto_ms, 50)
 
-        # Verify sync Playwright locator.evaluate receives bounded timeout and
-        # already-captured partial_html is reused without requiring a second read.
-        seen_eval_timeouts: list[int] = []
-        eval_calls = {"html": 0}
-
-        class FakeLocator:
-            def evaluate(self, script: str, timeout: int = 0) -> str:
-                seen_eval_timeouts.append(timeout)
-                if "document.title" in script:
-                    return "Bounded Title"
-                eval_calls["html"] += 1
-                if eval_calls["html"] == 1:
-                    return "<html><body><h1>Rescued Once</h1>" + ("data " * 60) + "</body></html>"
-                raise TimeoutError("second DOM read timed out")
+        # Verify already-captured partial_html from goto timeout fallback is reused
+        # without requiring a second page.content() call.
+        content_calls = {"n": 0}
 
         class FakeFrame:
             pass
@@ -881,7 +870,7 @@ if __name__ == "__main__":
                 self.frame = frame
                 self.request = FakeRequest()
 
-        class FakeLocatorPage:
+        class FakePage:
             def __init__(self) -> None:
                 self.main_frame = FakeFrame()
                 self._listeners: list[object] = []
@@ -891,30 +880,129 @@ if __name__ == "__main__":
                 if event == "response":
                     self._listeners.append(fn)
 
-            def locator(self, selector: str) -> FakeLocator:
-                assert selector == ":root"
-                return FakeLocator()
-
             def goto(self, url: str, wait_until: str = "load", timeout: int = 30000) -> object:
                 for fn in self._listeners:
                     fn(FakeResponse(200, url, self.main_frame))  # type: ignore[operator]
                 raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
 
             def content(self) -> str:
-                raise AssertionError("unbounded page.content() must not be called when page.locator exists")
+                content_calls["n"] += 1
+                if content_calls["n"] == 1:
+                    return "<html><body><h1>Rescued Once</h1>" + ("data " * 60) + "</body></html>"
+                raise TimeoutError("second DOM read timed out")
 
             def title(self) -> str:
-                raise AssertionError("unbounded page.title() must not be called when page.locator exists")
+                return "Bounded Title"
 
         res = navigate_and_capture_playwright_sync(
-            FakeLocatorPage(),
+            FakePage(),
             ScrapeRequest(url="https://example.com/bounded", timeout_ms=5000),
         )
         self.assertEqual(res.http_status, 200)
         self.assertEqual(res.title, "Bounded Title")
         self.assertIn("Rescued Once", res.html)
-        self.assertEqual(eval_calls["html"], 1)
-        self.assertTrue(all(0 < t <= 5000 for t in seen_eval_timeouts), seen_eval_timeouts)
+        self.assertEqual(content_calls["n"], 1)
+
+    def test_scrapling_worker_rescues_domcontentloaded_on_load_timeout(self) -> None:
+        import importlib.util
+        import os
+        import sys
+        import types
+
+        # Stub scrapling.fetchers.StealthySession to simulate HTTP 200 + domcontentloaded
+        # followed by Page.goto load timeout before page_action runs.
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, url: str, frame: object) -> None:
+                self.status = status
+                self.headers = {"content-type": "text/html; charset=utf-8"}
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class FakePage:
+            def __init__(self, url: str) -> None:
+                self.main_frame = FakeFrame()
+                self.url = url
+                self._listeners: dict[str, list[object]] = {}
+
+            def on(self, event: str, fn: object) -> None:
+                self._listeners.setdefault(event, []).append(fn)
+
+            def emit(self, event: str, *args: object) -> None:
+                for fn in self._listeners.get(event, []):
+                    fn(*args)  # type: ignore[operator]
+
+            def content(self) -> str:
+                return "<html><head><title>DCL Rescued</title></head><body><h1>Catalog</h1>" + ("item " * 60) + "</body></html>"
+
+            def title(self) -> str:
+                return "DCL Rescued"
+
+        mode = {"emit_dom": True}
+
+        class FakeStealthySession:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def __enter__(self) -> "FakeStealthySession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def fetch(self, url: str, timeout: int = 30000) -> object:
+                assert self.kwargs.get("retries") == 1
+                page = FakePage(url)
+                page_setup = self.kwargs.get("page_setup")
+                if callable(page_setup):
+                    page_setup(page)
+                if mode["emit_dom"]:
+                    page.emit("response", FakeResponse(200, url, page.main_frame))
+                    page.emit("domcontentloaded")
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+        fake_scrapling = types.ModuleType("scrapling")
+        fake_fetchers = types.ModuleType("scrapling.fetchers")
+        fake_fetchers.StealthySession = FakeStealthySession  # type: ignore[attr-defined]
+        prev_scrapling = sys.modules.get("scrapling")
+        prev_fetchers = sys.modules.get("scrapling.fetchers")
+        sys.modules["scrapling"] = fake_scrapling
+        sys.modules["scrapling.fetchers"] = fake_fetchers
+        try:
+            scrapling_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "scrapling",
+                "app.py",
+            )
+            spec = importlib.util.spec_from_file_location("_test_scrapling_app", scrapling_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            res = mod._scrape_in_worker(ScrapeRequest(url="https://example.com/slow-asset", timeout_ms=5000))
+            self.assertEqual(res.http_status, 200)
+            self.assertEqual(res.title, "DCL Rescued")
+            self.assertIn("Catalog", res.html)
+
+            mode["emit_dom"] = False
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/dead", timeout_ms=5000))
+        finally:
+            if prev_scrapling is None:
+                sys.modules.pop("scrapling", None)
+            else:
+                sys.modules["scrapling"] = prev_scrapling
+            if prev_fetchers is None:
+                sys.modules.pop("scrapling.fetchers", None)
+            else:
+                sys.modules["scrapling.fetchers"] = prev_fetchers
 
 
 if __name__ == "__main__":

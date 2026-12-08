@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from typing import Any
 
@@ -21,6 +22,8 @@ from _shared.py_runtime import (
     ScrapeResult,
     navigate_and_capture_playwright_sync,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
@@ -30,7 +33,7 @@ def _is_transient_geoip_error(exc: BaseException) -> bool:
     return "geoip" in msg or "egress ip" in msg or "502" in msg
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     launch_kwargs: dict[str, Any] = {
         "headless": False,
         "humanize": True,
@@ -40,7 +43,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         launch_kwargs["proxy"] = req.proxy_url
         launch_kwargs["geoip"] = True
 
-    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
     last_exc: BaseException | None = None
 
     for attempt in range(2):
@@ -50,14 +53,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             # Call browser.new_page() directly to preserve CloakBrowser's native
             # fingerprint viewport, locale, and timezone without overriding them.
             page = browser.new_page()
-            rem_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                raise TimeoutError(f"cloakbrowser exceeded timeout_ms={req.timeout_ms}")
             attempt_req = ScrapeRequest(
                 url=req.url,
                 proxy_url=req.proxy_url,
                 timeout_ms=rem_ms,
                 capture_screenshot=req.capture_screenshot,
             )
-            return navigate_and_capture_playwright_sync(page, attempt_req)
+            return navigate_and_capture_playwright_sync(page, attempt_req, deadline=deadline)
         except Exception as exc:
             last_exc = exc
             remaining = deadline - time.monotonic()
@@ -76,5 +81,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     raise last_exc
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="cloakbrowser",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("cloakbrowser", scrape, supports_screenshots=True, tool_version=resolve_package_version("cloakbrowser"))

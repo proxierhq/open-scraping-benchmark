@@ -14,6 +14,7 @@ from _shared.py_runtime import (
     ScrapeResult,
     attach_main_frame_response_tracker,
     filter_headers_subset,
+    is_timeout_error,
     navigate_and_capture_playwright_sync,
     resolve_package_version,
     run_scrape_in_subprocess,
@@ -27,9 +28,33 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + timeout_sec
     tracker_holder: dict[str, Any] = {"tracker": None}
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
+    dcl_snapshot: dict[str, str] = {"html": "", "title": "", "url": ""}
 
     def page_setup(page: Any) -> None:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
+
+        def _on_domcontentloaded(*_args: Any) -> None:
+            # Snapshot DOM on domcontentloaded so if a slow third-party asset blocks
+            # window.onload and causes Scrapling's fetch() to raise TimeoutError
+            # before page_action runs, we can still rescue the loaded HTTP 200 DOM.
+            try:
+                if time.monotonic() >= deadline:
+                    return
+                dcl_snapshot["html"] = str(page.content() or "")
+                try:
+                    dcl_snapshot["title"] = str(page.title() or "")
+                except Exception:
+                    pass
+                try:
+                    dcl_snapshot["url"] = str(page.url or "")
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        if hasattr(page, "on"):
+            page.on("domcontentloaded", _on_domcontentloaded)
+
         rem_setup_ms = int((deadline - time.monotonic()) * 1000)
         if rem_setup_ms > 0:
             if hasattr(page, "set_default_navigation_timeout"):
@@ -71,11 +96,36 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     if req.proxy_url:
         session_kwargs["proxy"] = req.proxy_url
 
-    with StealthySession(**session_kwargs) as session:
-        rem_ms = int((deadline - time.monotonic()) * 1000)
-        if rem_ms <= 0:
-            raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
-        response = session.fetch(req.url, timeout=rem_ms)
+    response = None
+    try:
+        with StealthySession(**session_kwargs) as session:
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
+            response = session.fetch(req.url, timeout=rem_ms)
+    except Exception as exc:
+        if not is_timeout_error(exc):
+            raise
+        tracker = tracker_holder.get("tracker") or {}
+        rescued_status = int(tracker.get("status") or 0)
+        rescued_html = dcl_snapshot["html"]
+        rescued_url = dcl_snapshot["url"] or str(tracker.get("url") or req.url)
+        if rescued_status > 0 or (len(rescued_html) >= 200 and rescued_url not in ("", "about:blank")):
+            headers_subset = filter_headers_subset(tracker.get("headers") or {}, req.proxy_url)
+            content_type = headers_subset.get("content-type", "")
+            if not content_type and rescued_html:
+                content_type = "text/html; charset=utf-8"
+            return ScrapeResult(
+                http_status=rescued_status,
+                final_url=rescued_url,
+                title=dcl_snapshot["title"],
+                content_type=content_type,
+                body_bytes=len(rescued_html.encode("utf-8", errors="replace")),
+                headers_subset=headers_subset,
+                html=rescued_html,
+                screenshot_bytes=None,
+            )
+        raise
 
     # Prefer the settled final-response capture from page_action when available.
     if captured_result["result"] is not None:

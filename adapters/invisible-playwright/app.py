@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from typing import Any
 
@@ -13,6 +15,8 @@ from _shared.py_runtime import (
     navigate_and_capture_playwright_sync,
     parse_proxy_url,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
@@ -23,7 +27,7 @@ def _is_geo_timezone_error(exc: BaseException) -> bool:
     return "geotimezoneerror" in name or "could not discover the proxy egress ip" in msg
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
     # In invisible-playwright 0.62.0, headless=True runs the real headed Firefox
     # rendering path on a private managed Xvfb surface (never -headless).
@@ -34,7 +38,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     if proxy_cfg:
         launch_kwargs["proxy"] = proxy_cfg
 
-    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
     last_exc: BaseException | None = None
 
     for attempt in range(2):
@@ -43,14 +47,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 # Call browser.new_page() directly so InvisiblePlaywright preserves its
                 # profile-matched viewport, timezone, locale, and WebRTC geometry intact.
                 page = browser.new_page()
-                rem_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0:
+                    raise TimeoutError(f"invisible-playwright exceeded timeout_ms={req.timeout_ms}")
                 attempt_req = ScrapeRequest(
                     url=req.url,
                     proxy_url=req.proxy_url,
                     timeout_ms=rem_ms,
                     capture_screenshot=req.capture_screenshot,
                 )
-                return navigate_and_capture_playwright_sync(page, attempt_req)
+                return navigate_and_capture_playwright_sync(page, attempt_req, deadline=deadline)
         except Exception as exc:
             last_exc = exc
             remaining = deadline - time.monotonic()
@@ -65,7 +71,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     raise last_exc
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="invisible-playwright",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter(
         "invisible-playwright",
         scrape,
