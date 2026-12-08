@@ -9,41 +9,62 @@ from scrapling.fetchers import StealthyFetcher
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
+    attach_main_frame_response_tracker,
     filter_headers_subset,
+    navigate_and_capture_playwright_sync,
     resolve_package_version,
     serve_adapter,
 )
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
-    captured_screenshot: dict[str, bytes | None] = {"png": None}
+    tracker_holder: dict[str, Any] = {"tracker": None}
+    captured_result: dict[str, ScrapeResult | None] = {"result": None}
+
+    def page_setup(page: Any) -> None:
+        tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
 
     def page_action(page: Any) -> Any:
         try:
-            page.set_viewport_size({"width": 1280, "height": 720})
+            captured_result["result"] = navigate_and_capture_playwright_sync(
+                page,
+                req,
+                skip_goto=True,
+                tracker=tracker_holder["tracker"],
+            )
         except Exception:
-            pass
-        if req.capture_screenshot:
-            try:
-                captured_screenshot["png"] = page.screenshot(
-                    type="png",
-                    full_page=False,
-                    timeout=min(5000, req.timeout_ms),
-                )
-            except Exception:
-                captured_screenshot["png"] = None
+            captured_result["result"] = None
         return page
 
+    # Avoid hard network_idle=True (which hangs indefinitely on sites with continuous
+    # beacons/analytics and leaks Chromium processes); perform best-effort settle +
+    # bounded challenge settle inside page_action instead.
     fetch_kwargs: dict[str, Any] = {
         "headless": True,
-        "network_idle": True,
+        "network_idle": False,
         "timeout": req.timeout_ms,
+        "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
+        "page_setup": page_setup,
         "page_action": page_action,
     }
     if req.proxy_url:
         fetch_kwargs["proxy"] = req.proxy_url
 
     response = StealthyFetcher.fetch(req.url, **fetch_kwargs)
+
+    # Prefer the settled final-response capture from page_action when available.
+    if captured_result["result"] is not None:
+        res = captured_result["result"]
+        if res.http_status <= 0:
+            fallback_status = int(getattr(response, "status", 0) or 0)
+            if fallback_status > 0:
+                res.http_status = fallback_status
+        if not res.headers_subset:
+            res.headers_subset = filter_headers_subset(getattr(response, "headers", None), req.proxy_url)
+            if not res.content_type:
+                res.content_type = res.headers_subset.get("content-type", "")
+        return res
+
     raw_body = getattr(response, "body", b"") or b""
     if isinstance(raw_body, str):
         html_text = raw_body
@@ -61,7 +82,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         body_bytes=body_bytes,
         headers_subset=headers_subset,
         html=html_text,
-        screenshot_bytes=captured_screenshot["png"],
+        screenshot_bytes=None,
     )
 
 

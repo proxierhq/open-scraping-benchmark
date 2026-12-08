@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -17,11 +18,14 @@ from urllib.request import urlopen
 import websocket
 
 from _shared.py_runtime import (
+    CHALLENGE_SETTLE_MAX_SEC,
     ScrapeRequest,
     ScrapeResult,
     filter_headers_subset,
+    looks_like_challenge,
     parse_proxy_url,
     resolve_command_version,
+    scrub_proxy_credentials,
     serve_adapter,
 )
 
@@ -103,7 +107,10 @@ class _CDPSession:
         self.main_frame_id: str = ""
         self.main_status: int = 0
         self.main_headers: dict[str, Any] = {}
+        self.final_url: str = ""
+        self.nav_seq: int = 0
         self.load_fired: bool = False
+        self.dom_ready_fired: bool = False
 
     def send(self, method: str, params: dict[str, Any] | None = None) -> int:
         msg_id = self._next_id
@@ -119,12 +126,21 @@ class _CDPSession:
         params = event.get("params") or {}
         if method == "Network.responseReceived" and params.get("type") == "Document":
             frame_id = str(params.get("frameId") or "")
-            if self.main_frame_id and frame_id == self.main_frame_id:
-                resp = params.get("response") or {}
-                status = int(resp.get("status") or 0)
-                if status > 0:
-                    self.main_status = status
-                    self.main_headers = resp.get("headers") or {}
+            if self.main_frame_id:
+                if frame_id and frame_id != self.main_frame_id:
+                    return
+            elif frame_id:
+                self.main_frame_id = frame_id
+            resp = params.get("response") or {}
+            status = int(resp.get("status") or 0)
+            if status > 0:
+                self.main_status = status
+                self.main_headers = resp.get("headers") or {}
+                if resp.get("url"):
+                    self.final_url = str(resp["url"])
+                self.nav_seq += 1
+        elif method == "Page.domContentEventFired":
+            self.dom_ready_fired = True
         elif method == "Page.loadEventFired":
             self.load_fired = True
         elif method == "Fetch.requestPaused":
@@ -171,8 +187,11 @@ class _CDPSession:
         deadline = time.monotonic() + max(0.5, timeout_sec)
         while time.monotonic() < deadline:
             remaining = max(0.1, deadline - time.monotonic())
-            self._ws.settimeout(remaining)
-            raw = self._ws.recv()
+            self._ws.settimeout(min(1.0, remaining))
+            try:
+                raw = self._ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
             msg = json.loads(raw)
             if msg.get("id") == msg_id:
                 if "error" in msg:
@@ -182,10 +201,12 @@ class _CDPSession:
                 self._handle_event(msg)
         raise TimeoutError(f"CDP {method} timed out")
 
-    def wait_for_load(self, deadline: float) -> None:
-        while not self.load_fired and time.monotonic() < deadline:
-            remaining = max(0.1, deadline - time.monotonic())
-            self._ws.settimeout(min(1.0, remaining))
+    def drain_events(self, deadline: float, stop_predicate: Any = None) -> None:
+        while time.monotonic() < deadline:
+            if stop_predicate is not None and stop_predicate():
+                return
+            remaining = max(0.05, deadline - time.monotonic())
+            self._ws.settimeout(min(0.25, remaining))
             try:
                 raw = self._ws.recv()
             except websocket.WebSocketTimeoutException:
@@ -193,6 +214,37 @@ class _CDPSession:
             msg = json.loads(raw)
             if "method" in msg:
                 self._handle_event(msg)
+
+    def wait_for_load(self, deadline: float) -> None:
+        self.drain_events(deadline, stop_predicate=lambda: self.load_fired)
+
+
+def _terminate_proc_group(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
@@ -212,6 +264,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         "--window-size=1280,720",
         "--no-sandbox",
         "--disable-dev-shm-usage",
+        "--ignore-certificate-errors",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -221,8 +274,6 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     if proxy_cfg:
         proxy_server = proxy_cfg["server"]
         cmd.append(f"--proxy-server={proxy_server}")
-        # Disable Chromium's implicit loopback bypass so Live Test egress SSRF proxy
-        # inspects loopback/internal destinations too.
         cmd.append("--proxy-bypass-list=<-loopback>")
         if "username" in proxy_cfg or "password" in proxy_cfg:
             proxy_auth = (proxy_cfg.get("username", ""), proxy_cfg.get("password", ""))
@@ -231,6 +282,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     ws: websocket.WebSocket | None = None
     try:
@@ -253,31 +305,64 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         if proxy_auth is not None:
             cdp.call("Fetch.enable", {"handleAuthRequests": True}, timeout_sec=5.0)
 
-        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=max(2.0, deadline - time.monotonic()))
+        nav_deadline = max(time.monotonic() + 2.0, deadline - min(2.0, timeout_sec * 0.15))
+        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=max(2.0, nav_deadline - time.monotonic()))
+        if nav_res.get("errorText"):
+            err_txt = str(nav_res["errorText"])
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="proxy_error" if "proxy" in err_txt.lower() or "tunnel" in err_txt.lower() else "network_error",
+                error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
+            )
         if nav_res.get("frameId"):
             cdp.main_frame_id = str(nav_res["frameId"])
-        cdp.wait_for_load(deadline)
+        cdp.wait_for_load(nav_deadline)
 
-        eval_timeout = min(5.0, max(1.0, deadline - time.monotonic()))
-        html_res = cdp.call(
-            "Runtime.evaluate",
-            {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
-            timeout_sec=eval_timeout,
-        )
-        url_res = cdp.call(
-            "Runtime.evaluate",
-            {"expression": "window.location.href", "returnByValue": True},
-            timeout_sec=eval_timeout,
-        )
-        title_res = cdp.call(
-            "Runtime.evaluate",
-            {"expression": "document.title", "returnByValue": True},
-            timeout_sec=eval_timeout,
-        )
+        # Brief post-load settle while servicing CDP/Fetch events.
+        post_load_end = min(deadline - 1.5, time.monotonic() + 1.5)
+        if post_load_end > time.monotonic():
+            cdp.drain_events(post_load_end)
 
-        html_text = str((html_res.get("result") or {}).get("value") or "")
-        final_url = str((url_res.get("result") or {}).get("value") or req.url)
-        title = str((title_res.get("result") or {}).get("value") or "")
+        def _read_dom() -> tuple[str, str, str]:
+            eval_timeout = min(5.0, max(1.0, deadline - time.monotonic()))
+            html_res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
+                timeout_sec=eval_timeout,
+            )
+            url_res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "window.location.href", "returnByValue": True},
+                timeout_sec=eval_timeout,
+            )
+            title_res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.title", "returnByValue": True},
+                timeout_sec=eval_timeout,
+            )
+            return (
+                str((html_res.get("result") or {}).get("value") or ""),
+                str((url_res.get("result") or {}).get("value") or ""),
+                str((title_res.get("result") or {}).get("value") or ""),
+            )
+
+        html_text, final_url, title = _read_dom()
+
+        # Bounded challenge-settle loop (up to 12s within timeout_ms) while servicing Fetch/Network events.
+        reserve_sec = min(2.0, timeout_sec * 0.15)
+        settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
+        while time.monotonic() < settle_deadline and looks_like_challenge(
+            cdp.main_status,
+            cdp.main_headers,
+            title,
+            html_text,
+        ):
+            cdp.drain_events(min(settle_deadline, time.monotonic() + 1.0))
+            try:
+                html_text, final_url, title = _read_dom()
+            except Exception:
+                continue
 
         screenshot_bytes: bytes | None = None
         if req.capture_screenshot:
@@ -294,6 +379,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 screenshot_bytes = None
 
         headers_subset = filter_headers_subset(cdp.main_headers, req.proxy_url)
+        if not final_url or final_url == "about:blank":
+            final_url = cdp.final_url or req.url
+
         return ScrapeResult(
             http_status=cdp.main_status,
             final_url=final_url,
@@ -310,13 +398,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 ws.close()
             except Exception:
                 pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
+        _terminate_proc_group(proc)
         shutil.rmtree(user_data_dir, ignore_errors=True)
 
 

@@ -1,7 +1,8 @@
-"""Camoufox Firefox anti-detect adapter (headed via Xvfb)."""
+"""Camoufox Firefox anti-detect adapter (headless='virtual', geoip, humanize)."""
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from camoufox.sync_api import Camoufox
@@ -9,67 +10,55 @@ from camoufox.sync_api import Camoufox
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
-    filter_headers_subset,
+    navigate_and_capture_playwright_sync,
     parse_proxy_url,
     resolve_package_version,
     serve_adapter,
 )
 
 
+def _is_transient_geoip_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return any(tok in msg for tok in ("geoip", "proxy", "502", "503", "timed out", "connection"))
+
+
 def scrape(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
     launch_kwargs: dict[str, Any] = {
-        "headless": False,
+        "headless": "virtual",
+        "humanize": True,
     }
     if proxy_cfg:
         launch_kwargs["proxy"] = proxy_cfg
         launch_kwargs["geoip"] = True
 
-    with Camoufox(**launch_kwargs) as browser:
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 720},
-            ignore_https_errors=True,
-        )
-        page = context.new_page()
-        response = page.goto(req.url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
+    last_exc: BaseException | None = None
 
-        settle_ms = min(3000, max(500, req.timeout_ms // 4))
+    for attempt in range(2):
         try:
-            page.wait_for_load_state("networkidle", timeout=settle_ms)
-        except Exception:
-            pass
-
-        html_text = page.content()
-        try:
-            title = page.title()
-        except Exception:
-            title = ""
-        headers_subset = filter_headers_subset(
-            response.headers if response is not None else {},
-            req.proxy_url,
-        )
-
-        screenshot_bytes: bytes | None = None
-        if req.capture_screenshot:
-            try:
-                screenshot_bytes = page.screenshot(
-                    type="png",
-                    full_page=False,
-                    timeout=min(5000, req.timeout_ms),
+            with Camoufox(**launch_kwargs) as browser:
+                # Call browser.new_page() directly so Camoufox preserves fpgen's
+                # matched screen/viewport/locale/timezone fingerprint intact.
+                page = browser.new_page()
+                rem_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+                attempt_req = ScrapeRequest(
+                    url=req.url,
+                    proxy_url=req.proxy_url,
+                    timeout_ms=rem_ms,
+                    capture_screenshot=req.capture_screenshot,
                 )
-            except Exception:
-                screenshot_bytes = None
+                return navigate_and_capture_playwright_sync(page, attempt_req)
+        except Exception as exc:
+            last_exc = exc
+            remaining = deadline - time.monotonic()
+            if attempt == 0 and proxy_cfg and _is_transient_geoip_error(exc) and remaining > 10.0:
+                time.sleep(0.5)
+                continue
+            raise
 
-        return ScrapeResult(
-            http_status=response.status if response is not None else 0,
-            final_url=page.url or req.url,
-            title=title,
-            content_type=headers_subset.get("content-type", ""),
-            body_bytes=len(html_text.encode("utf-8", errors="replace")),
-            headers_subset=headers_subset,
-            html=html_text,
-            screenshot_bytes=screenshot_bytes,
-        )
+    assert last_exc is not None
+    raise last_exc
 
 
 if __name__ == "__main__":

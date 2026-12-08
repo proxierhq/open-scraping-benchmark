@@ -546,3 +546,81 @@ test("healthz reports normalized tool_version and resolvePackageVersion reads pi
     await close();
   }
 });
+
+test("navigateAndCapturePlaywright tracks final main-frame response across challenge reload and retries navigating content()", async () => {
+  const { navigateAndCapturePlaywright, filterHeadersSubset } = await import("./node_runtime.mjs");
+
+  const filtered = filterHeadersSubset({
+    "Content-Type": "text/html",
+    "X-PX-Blocked": "1",
+    "X-Iinfo": "12-34",
+    "X-Amzn-Errortype": "WAF",
+    "X-Kpsdk-V": "v1",
+  });
+  assert.equal(filtered["x-px-blocked"], "1");
+  assert.equal(filtered["x-iinfo"], "12-34");
+  assert.equal(filtered["x-amzn-errortype"], "WAF");
+  assert.equal(filtered["x-kpsdk-v"], "v1");
+
+  const mainFrame = { id: "main" };
+  const subFrame = { id: "sub" };
+  const listeners = [];
+  let step = 0;
+  let contentCalls = 0;
+  let currentUrl = "https://example.com/item";
+
+  const makeResp = (status, headers, url, frame, isNav = true) => ({
+    status: () => status,
+    headers: () => headers,
+    url: () => url,
+    frame: () => frame,
+    request: () => ({ isNavigationRequest: () => isNav }),
+  });
+
+  const fakePage = {
+    mainFrame: () => mainFrame,
+    url: () => currentUrl,
+    on: (ev, fn) => {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto(url) {
+      const initial = makeResp(403, { "cf-mitigated": "challenge", "content-type": "text/html" }, url, mainFrame, true);
+      for (const fn of listeners) fn(initial);
+      for (const fn of listeners) fn(makeResp(200, { "content-type": "text/html" }, "https://sub.example.com", subFrame, true));
+      return initial;
+    },
+    async waitForLoadState() {},
+    async waitForTimeout() {
+      step += 1;
+      if (step === 1) {
+        currentUrl = "https://example.com/item/123";
+        const resolved = makeResp(200, { "content-type": "text/html; charset=utf-8" }, currentUrl, mainFrame, true);
+        for (const fn of listeners) fn(resolved);
+      }
+    },
+    async content() {
+      contentCalls += 1;
+      if (contentCalls === 2) {
+        throw new Error("Page.content: Unable to retrieve content because the page is navigating and changing the content.");
+      }
+      if (step === 0) {
+        return "<html><head><title>Just a moment...</title></head><body>Checking browser</body></html>";
+      }
+      return `<html><head><title>Product 123</title></head><body><h1>Real Product</h1>${"details ".repeat(60)}</body></html>`;
+    },
+    async title() {
+      return step === 0 ? "Just a moment..." : "Product 123";
+    },
+  };
+
+  const res = await navigateAndCapturePlaywright(
+    fakePage,
+    { url: "https://example.com/item", proxy_url: "", timeout_ms: 10000, capture_screenshot: false },
+    { maxChallengeSettleMs: 5000 },
+  );
+  assert.equal(res.http_status, 200);
+  assert.equal(res.final_url, "https://example.com/item/123");
+  assert.equal(res.title, "Product 123");
+  assert.equal(res.headers_subset["cf-mitigated"], undefined);
+  assert.match(res.html, /Real Product/);
+});

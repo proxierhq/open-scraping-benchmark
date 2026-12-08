@@ -1,16 +1,27 @@
-"""Obscura headless Rust browser adapter (supports_screenshots = false)."""
+"""Obscura headless Rust browser adapter (CDP serve mode, supports_screenshots = false)."""
 
 from __future__ import annotations
 
+import base64
 import ipaddress
+import json
 import os
 import re
+import signal
+import socket
+import struct
 import subprocess
+import time
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
+from urllib.request import urlopen
 
 from _shared.py_runtime import (
+    CHALLENGE_SETTLE_MAX_SEC,
     ScrapeRequest,
     ScrapeResult,
+    filter_headers_subset,
+    looks_like_challenge,
     resolve_command_version,
     scrub_proxy_credentials,
     serve_adapter,
@@ -19,31 +30,32 @@ from _shared.py_runtime import (
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 _HOSTNAME_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+    r"^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$"
 )
 
 
-def _parse_allowed_private_proxy_hosts(raw: str | None = None) -> frozenset[str]:
-    val = os.environ.get("OBSCURA_ALLOW_PRIVATE_PROXY_HOSTS", "") if raw is None else raw
-    hosts = {item.strip().lower().strip("[]") for item in val.split(",") if item.strip()}
-    return frozenset(hosts)
+def _parse_allowed_private_proxy_hosts() -> frozenset[str]:
+    raw = os.environ.get("OBSCURA_ALLOW_PRIVATE_PROXY_HOSTS", "")
+    return frozenset(h.strip().lower() for h in raw.split(",") if h.strip())
 
 
 def validate_proxy_url(proxy_url: str) -> tuple[str, str]:
-    """Strictly validate and canonically rebuild proxy_url before launching Obscura.
+    """Strictly validate and canonically rebuild proxy_url before passing to Obscura.
 
     Obscura v0.2.8 silently falls back to a direct connection if its HTTP client
-    rejects a malformed proxy URL, so validate scheme, authority, host/IP, port,
-    and credentials strictly and rebuild a canonical URL before invoking the binary.
-    Returns (canonical_proxy_url, lowercase_hostname).
+    rejects a malformed proxy URL, so we fail closed and rebuild a canonical
+    scheme://[user[:pass]@]host:port URL with percent-encoded credentials.
     """
-    raw = proxy_url.strip()
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-        raise ValueError("proxy_url contains invalid whitespace or control characters")
+    cleaned = (proxy_url or "").strip()
+    if not cleaned:
+        raise ValueError("empty proxy_url")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("proxy_url contains whitespace or control characters")
+
     try:
-        parsed = urlsplit(raw)
+        parsed = urlsplit(cleaned)
     except ValueError as exc:
-        raise ValueError("proxy_url could not be parsed") from exc
+        raise ValueError("proxy_url is not a valid URL") from exc
 
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_PROXY_SCHEMES:
@@ -51,7 +63,6 @@ def validate_proxy_url(proxy_url: str) -> tuple[str, str]:
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise ValueError("proxy_url must not contain a path, query, or fragment")
 
-    # Reject ambiguous multiple '@' characters in netloc (e.g. unencoded '@' in password).
     if parsed.netloc.count("@") > 1:
         raise ValueError("proxy_url authority contains multiple '@' separators")
 
@@ -68,7 +79,6 @@ def validate_proxy_url(proxy_url: str) -> tuple[str, str]:
     if port is None or port < 1 or port > 65535:
         raise ValueError("proxy_url missing valid port")
 
-    # Validate host as either a literal IPv4/IPv6 address or RFC 1123 hostname.
     try:
         ip_obj = ipaddress.ip_address(raw_host)
         canonical_host = str(ip_obj)
@@ -92,32 +102,306 @@ def validate_proxy_url(proxy_url: str) -> tuple[str, str]:
     return canonical_url, canonical_host
 
 
+def _append_proxy_flags(
+    cmd: list[str],
+    proxy_url: str,
+    allowed_private_proxy_hosts: frozenset[str] | None = None,
+) -> None:
+    if not proxy_url:
+        return
+    canonical_proxy, proxy_host = validate_proxy_url(proxy_url)
+    cmd.extend(["--proxy", canonical_proxy])
+    allowed_hosts = (
+        _parse_allowed_private_proxy_hosts()
+        if allowed_private_proxy_hosts is None
+        else allowed_private_proxy_hosts
+    )
+    # Only permit dialing a private-network proxy when the proxy hostname
+    # explicitly matches our configured SSRF-enforcing egress proxy host.
+    if proxy_host in allowed_hosts:
+        cmd.append("--allow-private-network")
+
+
 def build_fetch_command(
     req: ScrapeRequest,
     *,
     obscura_bin: str = OBSCURA_BIN,
     allowed_private_proxy_hosts: frozenset[str] | None = None,
 ) -> list[str]:
+    """Build a validated `obscura fetch` CLI command (retained for unit tests/diagnostics)."""
     cmd = [obscura_bin, "fetch", req.url, "--dump", "html", "--stealth"]
-    if req.proxy_url:
-        canonical_proxy, proxy_host = validate_proxy_url(req.proxy_url)
-        cmd.extend(["--proxy", canonical_proxy])
-        allowed_hosts = (
-            _parse_allowed_private_proxy_hosts()
-            if allowed_private_proxy_hosts is None
-            else allowed_private_proxy_hosts
-        )
-        # Only permit dialing a private-network proxy when the proxy hostname
-        # explicitly matches our configured SSRF-enforcing egress proxy host.
-        if proxy_host in allowed_hosts:
-            cmd.append("--allow-private-network")
+    _append_proxy_flags(cmd, req.proxy_url, allowed_private_proxy_hosts)
     return cmd
+
+
+def build_serve_command(
+    req: ScrapeRequest,
+    port: int,
+    *,
+    obscura_bin: str = OBSCURA_BIN,
+    allowed_private_proxy_hosts: frozenset[str] | None = None,
+) -> list[str]:
+    """Build a validated `obscura serve` CDP server command on 127.0.0.1:<port>."""
+    cmd = [
+        obscura_bin,
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--stealth",
+        "--quiet",
+    ]
+    _append_proxy_flags(cmd, req.proxy_url, allowed_private_proxy_hosts)
+    return cmd
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_cdp_ready(port: int, deadline: float, proc: subprocess.Popen[bytes]) -> None:
+    url = f"http://127.0.0.1:{port}/json/version"
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"obscura serve exited early with code {proc.returncode}")
+        try:
+            with urlopen(url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.05)
+    raise TimeoutError("timed out waiting for obscura CDP server")
+
+
+class _MinimalWS:
+    """Minimal RFC 6455 loopback WebSocket client using Python stdlib only."""
+
+    def __init__(self, host: str, port: int, path: str, timeout: float = 5.0) -> None:
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._buf = bytearray()
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("obscura WebSocket closed during handshake")
+            self._buf.extend(chunk)
+        sep = self._buf.index(b"\r\n\r\n")
+        header_block = bytes(self._buf[:sep]).decode("latin-1", errors="replace")
+        del self._buf[: sep + 4]
+        first_line = header_block.splitlines()[0] if header_block else ""
+        if "101" not in first_line:
+            raise ConnectionError(f"obscura WebSocket handshake failed: {first_line}")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _read_exact(self, n: int, deadline: float) -> bytes:
+        while len(self._buf) < n:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("obscura WebSocket read timed out")
+            self._sock.settimeout(min(1.0, max(0.05, rem)))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise ConnectionError("obscura WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + mask + masked)
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        self.send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def recv_json(self, deadline: float) -> dict[str, Any]:
+        fragments: list[bytes] = []
+        while True:
+            hdr = self._read_exact(2, deadline)
+            fin = bool(hdr[0] & 0x80)
+            opcode = hdr[0] & 0x0F
+            masked = bool(hdr[1] & 0x80)
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
+            mask_key = self._read_exact(4, deadline) if masked else b""
+            payload = self._read_exact(length, deadline) if length > 0 else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+
+            if opcode == 0x9:  # Ping -> Pong
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise ConnectionError("obscura WebSocket closed by server")
+            if opcode in (0x1, 0x2, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return json.loads(b"".join(fragments).decode("utf-8", errors="replace"))
+
+
+class _ObscuraCDPSession:
+    def __init__(self, ws: _MinimalWS) -> None:
+        self._ws = ws
+        self._next_id = 1
+        self.session_id: str = ""
+        self.main_frame_id: str = ""
+        self.main_status: int = 0
+        self.main_headers: dict[str, Any] = {}
+        self.final_url: str = ""
+        self.nav_seq: int = 0
+        self.load_fired: bool = False
+        self.network_idle_fired: bool = False
+        self.loading_failed_error: str = ""
+
+    def _handle_event(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        if not method:
+            return
+        if self.session_id and msg.get("sessionId") not in (None, self.session_id):
+            return
+        params = msg.get("params") or {}
+        if method == "Network.responseReceived":
+            res_type = str(params.get("type") or "").lower()
+            if res_type == "document":
+                resp = params.get("response") or {}
+                status = int(resp.get("status") or 0)
+                if status > 0:
+                    self.main_status = status
+                    raw_h = resp.get("headers")
+                    self.main_headers = dict(raw_h) if isinstance(raw_h, dict) else {}
+                    if resp.get("url"):
+                        self.final_url = str(resp["url"])
+                    self.nav_seq += 1
+        elif method == "Network.loadingFailed":
+            res_type = str(params.get("type") or "").lower()
+            if res_type == "document" and self.main_status <= 0:
+                err_txt = str(params.get("errorText") or "")
+                if err_txt:
+                    self.loading_failed_error = err_txt
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if not frame.get("parentId"):
+                if frame.get("id"):
+                    self.main_frame_id = str(frame["id"])
+                if frame.get("url") and frame["url"] != "about:blank":
+                    self.final_url = str(frame["url"])
+        elif method == "Page.loadEventFired":
+            self.load_fired = True
+        elif method == "Page.lifecycleEvent":
+            name = str(params.get("name") or "")
+            if name == "load":
+                self.load_fired = True
+            elif name == "networkIdle":
+                self.network_idle_fired = True
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        use_session: bool = True,
+        deadline: float,
+    ) -> dict[str, Any]:
+        msg_id = self._next_id
+        self._next_id += 1
+        payload: dict[str, Any] = {"id": msg_id, "method": method}
+        if use_session and self.session_id:
+            payload["sessionId"] = self.session_id
+        if params is not None:
+            payload["params"] = params
+        self._ws.send_json(payload)
+        while time.monotonic() < deadline:
+            msg = self._ws.recv_json(deadline)
+            if msg.get("id") == msg_id:
+                if "error" in msg:
+                    raise RuntimeError(f"obscura CDP {method} error: {msg['error']}")
+                return msg.get("result") or {}
+            self._handle_event(msg)
+        raise TimeoutError(f"obscura CDP {method} timed out")
+
+    def drain_until(self, deadline: float, stop_predicate: Any = None) -> None:
+        while time.monotonic() < deadline:
+            if stop_predicate is not None and stop_predicate():
+                return
+            try:
+                msg = self._ws.recv_json(min(deadline, time.monotonic() + 0.25))
+            except TimeoutError:
+                continue
+            self._handle_event(msg)
+
+
+def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
+    port = _pick_free_port()
+
     try:
-        cmd = build_fetch_command(req)
+        cmd = build_serve_command(req, port)
     except ValueError as exc:
         return ScrapeResult(
             http_status=0,
@@ -126,46 +410,147 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             error_message=scrub_proxy_credentials(str(exc), req.proxy_url),
         )
 
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    ws: _MinimalWS | None = None
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
+        _wait_for_cdp_ready(port, min(deadline, time.monotonic() + 8.0), proc)
+        ws = _MinimalWS("127.0.0.1", port, "/devtools/browser", timeout=min(5.0, max(1.0, deadline - time.monotonic())))
+        cdp = _ObscuraCDPSession(ws)
+
+        created = cdp.call("Target.createTarget", {"url": "about:blank"}, use_session=False, deadline=deadline)
+        target_id = str(created.get("targetId") or "")
+        if not target_id:
+            raise RuntimeError("obscura Target.createTarget returned empty targetId")
+
+        attached = cdp.call(
+            "Target.attachToTarget",
+            {"targetId": target_id, "flatten": True},
+            use_session=False,
+            deadline=deadline,
         )
-    except subprocess.TimeoutExpired:
+        cdp.session_id = str(attached.get("sessionId") or "")
+        if not cdp.session_id:
+            raise RuntimeError("obscura Target.attachToTarget returned empty sessionId")
+
+        cdp.call("Network.enable", deadline=deadline)
+        cdp.call("Page.enable", deadline=deadline)
+
+        # Reset flags after initial about:blank lifecycle events before real navigation.
+        cdp.load_fired = False
+        cdp.network_idle_fired = False
+        cdp.main_status = 0
+        cdp.main_headers = {}
+        cdp.nav_seq = 0
+
+        nav_deadline = max(time.monotonic() + 2.0, deadline - min(2.0, timeout_sec * 0.15))
+        nav_res = cdp.call("Page.navigate", {"url": req.url}, deadline=nav_deadline)
+        if nav_res.get("errorText"):
+            err_txt = str(nav_res["errorText"])
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="network_error" if "proxy" not in err_txt.lower() else "proxy_error",
+                error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
+            )
+
+        # Wait for loadEventFired (or networkIdle) within navigation budget.
+        cdp.drain_until(nav_deadline, stop_predicate=lambda: cdp.load_fired or bool(cdp.loading_failed_error))
+
+        if cdp.loading_failed_error and cdp.main_status <= 0:
+            err_txt = cdp.loading_failed_error
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="proxy_error" if "proxy" in err_txt.lower() else "network_error",
+                error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
+            )
+
+        # Brief networkIdle settle.
+        idle_end = min(deadline - 1.5, time.monotonic() + 2.5)
+        if not cdp.network_idle_fired and idle_end > time.monotonic():
+            cdp.drain_until(idle_end, stop_predicate=lambda: cdp.network_idle_fired)
+
+        def _read_dom() -> tuple[str, str, str]:
+            eval_dl = min(deadline, time.monotonic() + 4.0)
+            html_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
+                deadline=eval_dl,
+            )
+            title_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.title || ''", "returnByValue": True},
+                deadline=eval_dl,
+            )
+            url_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "window.location.href || ''", "returnByValue": True},
+                deadline=eval_dl,
+            )
+            return (
+                str((html_r.get("result") or {}).get("value") or ""),
+                str((title_r.get("result") or {}).get("value") or ""),
+                str((url_r.get("result") or {}).get("value") or ""),
+            )
+
+        html_text, title, cur_url = _read_dom()
+
+        # Bounded challenge-settle loop (up to 12s within timeout_ms).
+        reserve_sec = min(2.0, timeout_sec * 0.15)
+        settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
+        while time.monotonic() < settle_deadline and looks_like_challenge(
+            cdp.main_status,
+            cdp.main_headers,
+            title,
+            html_text,
+        ):
+            step_end = min(settle_deadline, time.monotonic() + 1.0)
+            cdp.drain_until(step_end)
+            try:
+                html_text, title, cur_url = _read_dom()
+            except Exception:
+                continue
+
+        if cdp.main_status <= 0 and not html_text.strip() and time.monotonic() >= deadline - 0.5:
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="timeout",
+                error_message=f"obscura exceeded timeout_ms={req.timeout_ms}",
+            )
+
+        headers_subset = filter_headers_subset(cdp.main_headers, req.proxy_url)
+        content_type = headers_subset.get("content-type", "")
+        if not content_type and html_text:
+            content_type = "text/html; charset=utf-8"
+
+        final_url = cur_url if cur_url and cur_url != "about:blank" else (cdp.final_url or req.url)
+
+        return ScrapeResult(
+            http_status=cdp.main_status,
+            final_url=final_url,
+            title=title,
+            content_type=content_type,
+            body_bytes=len(html_text.encode("utf-8", errors="replace")),
+            headers_subset=headers_subset,
+            html=html_text,
+        )
+    except TimeoutError:
         return ScrapeResult(
             http_status=0,
             final_url=req.url,
             error_kind="timeout",
-            error_message=f"obscura fetch exceeded timeout_ms={req.timeout_ms}",
+            error_message=f"obscura exceeded timeout_ms={req.timeout_ms}",
         )
-
-    raw_out = proc.stdout or b""
-    if proc.returncode != 0 and not raw_out:
-        raw_err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-        err_msg = scrub_proxy_credentials(
-            raw_err or f"obscura exited with code {proc.returncode}",
-            req.proxy_url,
-        )
-        return ScrapeResult(
-            http_status=0,
-            final_url=req.url,
-            error_kind="browser_error",
-            error_message=err_msg[:500],
-        )
-
-    html_text = raw_out.decode("utf-8", errors="replace")
-    # Obscura's --dump html CLI does not emit HTTP status metadata; report 0 (unknown)
-    # rather than fabricating 200 on an HTML block/error page.
-    return ScrapeResult(
-        http_status=0,
-        final_url=req.url,
-        content_type="text/html; charset=utf-8" if html_text else "",
-        body_bytes=len(raw_out),
-        headers_subset={"content-type": "text/html; charset=utf-8"} if html_text else {},
-        html=html_text,
-    )
+    finally:
+        if ws is not None:
+            ws.close()
+        _terminate_proc_group(proc)
 
 
 if __name__ == "__main__":

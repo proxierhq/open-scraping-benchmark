@@ -4,28 +4,37 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import os
 from typing import Any
 
 from crawlee.configuration import Configuration
-from crawlee.crawlers import PlaywrightCrawler, PlaywrightCrawlingContext
+from crawlee.crawlers import (
+    PlaywrightCrawler,
+    PlaywrightCrawlingContext,
+    PlaywrightPreNavCrawlingContext,
+)
 from crawlee.proxy_configuration import ProxyConfiguration
 from crawlee.storage_clients import MemoryStorageClient
 
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
-    filter_headers_subset,
+    attach_main_frame_response_tracker,
+    navigate_and_capture_playwright_async,
     resolve_package_version,
     serve_adapter,
 )
+
+_ALL_NON_BLOCKING_STATUSES = [401, 403, 405, 429, 500, 502, 503, 504]
 
 
 async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(5.0, req.timeout_ms / 1000.0)
     outcome: dict[str, Any] = {}
+    tracker_holder: dict[str, Any] = {"tracker": None, "page": None}
 
-    # Crawlee 1.11.5 uses an isolated in-memory MemoryStorageClient per attempt.
-    config = Configuration(purge_on_start=True)
+    memory_mbytes = int(os.environ.get("CRAWLEE_MEMORY_MBYTES", "1800") or "1800")
+    config = Configuration(purge_on_start=True, memory_mbytes=memory_mbytes)
     storage_client = MemoryStorageClient()
     proxy_configuration = (
         ProxyConfiguration(proxy_urls=[req.proxy_url]) if req.proxy_url else None
@@ -35,61 +44,73 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         headless=True,
         browser_type="chromium",
         max_request_retries=0,
-        request_handler_timeout=timedelta(seconds=timeout_sec + 5.0),
+        use_session_pool=False,
+        retry_on_blocked=False,
+        ignore_http_error_status_codes=_ALL_NON_BLOCKING_STATUSES,
+        navigation_timeout=timedelta(seconds=timeout_sec),
+        request_handler_timeout=timedelta(seconds=timeout_sec + 15.0),
         proxy_configuration=proxy_configuration,
         configuration=config,
         storage_client=storage_client,
+        goto_options={"wait_until": "load"},
+        browser_new_context_options={
+            "viewport": {"width": 1280, "height": 720},
+            "ignore_https_errors": True,
+        },
         browser_launch_options={
             "args": ["--no-sandbox", "--disable-dev-shm-usage"],
         },
     )
 
+    @crawler.pre_navigation_hook
+    async def _pre_nav(context: PlaywrightPreNavCrawlingContext) -> None:
+        tracker_holder["page"] = context.page
+        tracker_holder["tracker"] = attach_main_frame_response_tracker(context.page)
+
     @crawler.router.default_handler
     async def request_handler(context: PlaywrightCrawlingContext) -> None:
-        page = context.page
-        try:
-            await page.set_viewport_size({"width": 1280, "height": 720})
-        except Exception:
-            pass
-
-        html_text = await page.content()
-        try:
-            title = await page.title()
-        except Exception:
-            title = ""
-
-        response = context.response
-        headers_subset = filter_headers_subset(
-            response.headers if response is not None else {},
-            req.proxy_url,
+        outcome["result"] = await navigate_and_capture_playwright_async(
+            context.page,
+            req,
+            skip_goto=True,
+            initial_response=context.response,
+            tracker=tracker_holder["tracker"],
         )
 
-        screenshot_bytes: bytes | None = None
-        if req.capture_screenshot:
+    async def _capture_from_error_context(context: Any, error: Exception) -> None:
+        if "result" in outcome:
+            return
+        page = getattr(context, "page", None) or tracker_holder.get("page")
+        tracker = tracker_holder.get("tracker")
+        response = getattr(context, "response", None)
+        if page is not None and tracker is not None and int(tracker.get("status") or 0) > 0:
             try:
-                screenshot_bytes = await page.screenshot(
-                    type="png",
-                    full_page=False,
-                    timeout=min(5000, req.timeout_ms),
+                outcome["result"] = await navigate_and_capture_playwright_async(
+                    page,
+                    req,
+                    skip_goto=True,
+                    initial_response=response,
+                    tracker=tracker,
                 )
+                return
             except Exception:
-                screenshot_bytes = None
+                pass
+        outcome["error"] = error
 
-        outcome["result"] = ScrapeResult(
-            http_status=response.status if response is not None else 0,
-            final_url=page.url or req.url,
-            title=title,
-            content_type=headers_subset.get("content-type", ""),
-            body_bytes=len(html_text.encode("utf-8", errors="replace")),
-            headers_subset=headers_subset,
-            html=html_text,
-            screenshot_bytes=screenshot_bytes,
-        )
+    @crawler.error_handler
+    async def _on_error(context: Any, error: Exception) -> None:
+        await _capture_from_error_context(context, error)
+
+    @crawler.failed_request_handler
+    async def _on_failed(context: Any, error: Exception) -> None:
+        await _capture_from_error_context(context, error)
 
     await crawler.run([req.url])
 
     if "result" in outcome:
         return outcome["result"]
+    if "error" in outcome:
+        raise outcome["error"]
     raise RuntimeError("crawlee-python completed without capturing a response")
 
 

@@ -12,7 +12,7 @@ from shardx import ShardX, async_playwright
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
-    filter_headers_subset,
+    navigate_and_capture_playwright_async,
     resolve_package_version,
     serve_adapter,
 )
@@ -47,51 +47,16 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             raise RuntimeError("CDP endpoint unavailable — shardx failed to expose remote-debugging port")
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.connect_over_cdp(bsess.cdp_url)
+            browser = await asyncio.wait_for(
+                pw.chromium.connect_over_cdp(bsess.cdp_url),
+                timeout=min(15.0, max(5.0, req.timeout_ms / 1000.0)),
+            )
             try:
-                context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                context = browser.contexts[0] if browser.contexts else await browser.new_context(
+                    ignore_https_errors=True,
+                )
                 page = await context.new_page()
-                await page.set_viewport_size({"width": 1280, "height": 720})
-
-                response = await page.goto(req.url, wait_until="domcontentloaded", timeout=req.timeout_ms)
-
-                settle_ms = min(3000, max(500, req.timeout_ms // 4))
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=settle_ms)
-                except Exception:
-                    pass
-
-                html_text = await page.content()
-                try:
-                    title = await page.title()
-                except Exception:
-                    title = ""
-                headers_subset = filter_headers_subset(
-                    response.headers if response is not None else {},
-                    req.proxy_url,
-                )
-
-                screenshot_bytes: bytes | None = None
-                if req.capture_screenshot:
-                    try:
-                        screenshot_bytes = await page.screenshot(
-                            type="png",
-                            full_page=False,
-                            timeout=min(5000, req.timeout_ms),
-                        )
-                    except Exception:
-                        screenshot_bytes = None
-
-                return ScrapeResult(
-                    http_status=response.status if response is not None else 0,
-                    final_url=page.url or req.url,
-                    title=title,
-                    content_type=headers_subset.get("content-type", ""),
-                    body_bytes=len(html_text.encode("utf-8", errors="replace")),
-                    headers_subset=headers_subset,
-                    html=html_text,
-                    screenshot_bytes=screenshot_bytes,
-                )
+                return await navigate_and_capture_playwright_async(page, req)
             finally:
                 try:
                     await browser.close()

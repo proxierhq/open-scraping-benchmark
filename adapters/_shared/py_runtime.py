@@ -60,10 +60,15 @@ ALLOWED_HEADERS = frozenset(
         "x-datadome",
         "x-kpsdk-ct",
         "x-amzn-waf-action",
+        "x-amzn-errortype",
+        "x-px-blocked",
+        "x-px-captcha",
+        "x-iinfo",
         "x-frame-options",
         "location",
     }
 )
+ALLOWED_HEADER_PREFIXES = ("x-kpsdk-",)
 
 _URL_CREDENTIALS_RE = re.compile(
     r"((?:https?|socks[45]h?)://)([^/\s@]+)@",
@@ -242,7 +247,7 @@ def filter_headers_subset(
             if isinstance(raw_key, (bytes, bytearray))
             else str(raw_key)
         ).strip().lower()
-        if key not in ALLOWED_HEADERS:
+        if key not in ALLOWED_HEADERS and not any(key.startswith(p) for p in ALLOWED_HEADER_PREFIXES):
             continue
         if isinstance(raw_val, (bytes, bytearray)):
             val = raw_val.decode("latin-1", errors="replace")
@@ -824,3 +829,476 @@ def serve_adapter(
         server.serve_forever(poll_interval=0.25)
     finally:
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Shared browser navigation, challenge-settle & final-response helpers
+# ---------------------------------------------------------------------------
+
+CHALLENGE_SETTLE_MAX_SEC = 12.0
+_CHALLENGE_STATUSES = frozenset({202, 403, 405, 429, 503})
+_CHALLENGE_HEADERS = frozenset(
+    {
+        "cf-mitigated",
+        "x-amzn-waf-action",
+        "x-datadome",
+        "x-kpsdk-ct",
+        "x-px-blocked",
+        "x-px-captcha",
+        "x-iinfo",
+    }
+)
+_CHALLENGE_TITLE_TOKENS = (
+    "just a moment",
+    "checking your browser",
+    "attention required",
+    "one more step",
+    "ddos-guard",
+    "pardon our interruption",
+    "human verification",
+    "verify you are human",
+    "robot or human",
+    "access to this page has been denied",
+    "bot verification",
+)
+_CHALLENGE_HTML_TOKENS = (
+    "/cdn-cgi/challenge-platform",
+    "window._cf_chl_opt",
+    "cf-browser-verification",
+    "cf-turnstile",
+    "challenges.cloudflare.com",
+    "awswaf",
+    "aws-waf-captcha",
+    "gokuprops",
+    "challenge.js",
+    "captcha-delivery.com",
+    "geo.captcha-delivery.com",
+    "_kpsdk",
+    "ips.js",
+    "_incapsula_resource",
+    "px-captcha",
+    "bm-verify",
+    'http-equiv="refresh"',
+    "http-equiv='refresh'",
+)
+
+
+def is_navigation_in_flight_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return (
+        "page is navigating" in msg
+        or "execution context was destroyed" in msg
+        or "because the page is navigating" in msg
+        or "navigating and changing the content" in msg
+    )
+
+
+def is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "timeout" in name or "timeout" in msg or "timed out" in msg
+
+
+def looks_like_challenge(
+    http_status: int,
+    headers: Mapping[str, Any] | None,
+    title: str,
+    html_text: str,
+) -> bool:
+    """Return True when the current document appears to be an active anti-bot
+    challenge or interstitial that may auto-reload/redirect after JS completes."""
+    lower_title = (title or "").strip().lower()
+    if lower_title and any(tok in lower_title for tok in _CHALLENGE_TITLE_TOKENS):
+        return True
+
+    sample_html = (html_text or "")[:32768].lower()
+    if any(tok in sample_html for tok in _CHALLENGE_HTML_TOKENS):
+        # Avoid stalling on a massive fully-loaded real page that happens to include a
+        # passive captcha script tag (e.g., Turnstile/DataDome sensor on a product page).
+        if http_status in _CHALLENGE_STATUSES or len(html_text or "") < 40000:
+            return True
+
+    norm_headers = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (headers.items() if isinstance(headers, Mapping) else ())
+        if k is not None and v is not None
+    }
+    has_waf_header = any(
+        k in _CHALLENGE_HEADERS or k.startswith("x-kpsdk-")
+        for k in norm_headers
+    )
+
+    _, visible = extract_html_metadata(html_text[:65536] if html_text else "", max_text_chars=400)
+    if http_status in _CHALLENGE_STATUSES:
+        if has_waf_header or len(visible) < 250 or len(html_text or "") < 20000:
+            return True
+
+    # Mid-challenge / JS-redirect blank or near-empty body.
+    if len(html_text or "") < 12000 and len(visible) < 40:
+        return True
+
+    return False
+
+
+def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
+    """Register a main-frame navigation response listener BEFORE goto() so
+    http_status and headers always reflect the FINAL landed document response."""
+    state: dict[str, Any] = {
+        "status": 0,
+        "headers": {},
+        "url": "",
+        "nav_seq": 0,
+    }
+
+    def _on_response(resp: Any) -> None:
+        try:
+            frame = getattr(resp, "frame", None)
+            main_frame = getattr(page, "main_frame", None)
+            if main_frame is not None and frame is not None and frame != main_frame:
+                return
+            request = getattr(resp, "request", None)
+            if request is not None:
+                is_nav = getattr(request, "is_navigation_request", None)
+                if callable(is_nav) and not is_nav():
+                    return
+            status = int(getattr(resp, "status", 0) or 0)
+            if status > 0:
+                state["status"] = status
+                raw_headers = getattr(resp, "headers", None)
+                state["headers"] = dict(raw_headers) if isinstance(raw_headers, Mapping) else {}
+                state["url"] = str(getattr(resp, "url", "") or "")
+                state["nav_seq"] = int(state["nav_seq"]) + 1
+        except Exception:
+            pass
+
+    if hasattr(page, "on"):
+        page.on("response", _on_response)
+    return state
+
+
+def safe_page_content_sync(page: Any, *, retries: int = 3) -> str:
+    """Read page.content() with bounded retries if a navigation/challenge redirect is in flight."""
+    last_exc: BaseException | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return str(page.content() or "")
+        except Exception as exc:
+            last_exc = exc
+            if not is_navigation_in_flight_error(exc) or attempt + 1 >= retries:
+                raise
+            try:
+                page.wait_for_load_state("load", timeout=2000)
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(300)
+            except Exception:
+                time.sleep(0.3)
+    if last_exc is not None:
+        raise last_exc
+    return ""
+
+
+async def safe_page_content_async(page: Any, *, retries: int = 3) -> str:
+    """Async counterpart to safe_page_content_sync."""
+    import asyncio
+
+    last_exc: BaseException | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return str(await page.content() or "")
+        except Exception as exc:
+            last_exc = exc
+            if not is_navigation_in_flight_error(exc) or attempt + 1 >= retries:
+                raise
+            try:
+                await page.wait_for_load_state("load", timeout=2000)
+            except Exception:
+                pass
+            try:
+                await page.wait_for_timeout(300)
+            except Exception:
+                await asyncio.sleep(0.3)
+    if last_exc is not None:
+        raise last_exc
+    return ""
+
+
+def _resolve_response_meta(
+    tracker: Mapping[str, Any],
+    initial_response: Any,
+) -> tuple[int, dict[str, Any]]:
+    status = int(tracker.get("status") or 0)
+    headers = tracker.get("headers") or {}
+    if status <= 0 and initial_response is not None:
+        try:
+            status = int(getattr(initial_response, "status", 0) or 0)
+            raw_h = getattr(initial_response, "headers", None)
+            if isinstance(raw_h, Mapping):
+                headers = dict(raw_h)
+        except Exception:
+            pass
+    return status, dict(headers) if isinstance(headers, Mapping) else {}
+
+
+def navigate_and_capture_playwright_sync(
+    page: Any,
+    req: ScrapeRequest,
+    *,
+    skip_goto: bool = False,
+    initial_response: Any = None,
+    tracker: dict[str, Any] | None = None,
+    max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
+) -> ScrapeResult:
+    """Navigate (unless skip_goto=True), track final main-frame response, wait for
+    load + networkidle + bounded challenge settle, and safely capture HTML & screenshot."""
+    timeout_sec = max(0.5, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
+    state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
+
+    response = initial_response
+    if not skip_goto:
+        goto_ms = max(500, int((deadline - time.monotonic()) * 1000))
+        try:
+            response = page.goto(req.url, wait_until="load", timeout=goto_ms)
+        except Exception as exc:
+            if not is_timeout_error(exc):
+                raise
+            # Load timed out (e.g. hung third-party beacon): inspect whatever loaded
+            # instead of aborting if we received a real document response or DOM content.
+            cur_url = ""
+            try:
+                cur_url = str(page.url or "")
+            except Exception:
+                cur_url = ""
+            partial_html = ""
+            try:
+                partial_html = safe_page_content_sync(page, retries=2)
+            except Exception:
+                partial_html = ""
+            if int(state.get("status") or 0) <= 0 and (
+                not partial_html or len(partial_html) < 200 or cur_url in ("", "about:blank")
+            ):
+                raise
+
+    # Best-effort networkidle settle within remaining budget.
+    rem_ms = int((deadline - time.monotonic()) * 1000)
+    if rem_ms > 1500:
+        idle_ms = min(3000, max(500, rem_ms // 4))
+        try:
+            page.wait_for_load_state("networkidle", timeout=idle_ms)
+        except Exception:
+            pass
+
+    html_text = safe_page_content_sync(page, retries=3)
+    try:
+        title = str(page.title() or "")
+    except Exception:
+        title = ""
+    http_status, raw_headers = _resolve_response_meta(state, response)
+
+    # Bounded challenge-settle loop (up to max_challenge_settle_sec within timeout_ms).
+    reserve_sec = min(2.0, timeout_sec * 0.15)
+    settle_deadline = min(deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
+    while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
+        prev_seq = int(state.get("nav_seq") or 0)
+        step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
+        try:
+            page.wait_for_timeout(step_ms)
+        except Exception:
+            time.sleep(step_ms / 1000.0)
+        if int(state.get("nav_seq") or 0) > prev_seq:
+            load_rem = int((settle_deadline - time.monotonic()) * 1000)
+            if load_rem > 300:
+                try:
+                    page.wait_for_load_state("load", timeout=min(3000, load_rem))
+                except Exception:
+                    pass
+                idle_rem = int((settle_deadline - time.monotonic()) * 1000)
+                if idle_rem > 300:
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=min(1500, idle_rem))
+                    except Exception:
+                        pass
+        try:
+            html_text = safe_page_content_sync(page, retries=3)
+        except Exception:
+            continue
+        try:
+            title = str(page.title() or "")
+        except Exception:
+            title = ""
+        http_status, raw_headers = _resolve_response_meta(state, response)
+
+    headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
+
+    screenshot_bytes: bytes | None = None
+    if req.capture_screenshot:
+        shot_ms = min(5000, max(1500, int((deadline - time.monotonic()) * 1000)))
+        for _ in range(2):
+            try:
+                screenshot_bytes = page.screenshot(
+                    type="png",
+                    full_page=False,
+                    timeout=shot_ms,
+                )
+                break
+            except Exception as exc:
+                if is_navigation_in_flight_error(exc):
+                    try:
+                        page.wait_for_load_state("load", timeout=1500)
+                    except Exception:
+                        pass
+                    continue
+                screenshot_bytes = None
+                break
+
+    final_url = ""
+    try:
+        final_url = str(page.url or "")
+    except Exception:
+        final_url = ""
+    if not final_url or final_url == "about:blank":
+        final_url = str(state.get("url") or req.url)
+
+    return ScrapeResult(
+        http_status=http_status,
+        final_url=final_url,
+        title=title,
+        content_type=headers_subset.get("content-type", ""),
+        body_bytes=len(html_text.encode("utf-8", errors="replace")),
+        headers_subset=headers_subset,
+        html=html_text,
+        screenshot_bytes=screenshot_bytes,
+    )
+
+
+async def navigate_and_capture_playwright_async(
+    page: Any,
+    req: ScrapeRequest,
+    *,
+    skip_goto: bool = False,
+    initial_response: Any = None,
+    tracker: dict[str, Any] | None = None,
+    max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
+) -> ScrapeResult:
+    """Async counterpart to navigate_and_capture_playwright_sync."""
+    import asyncio
+
+    timeout_sec = max(0.5, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
+    state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
+
+    response = initial_response
+    if not skip_goto:
+        goto_ms = max(500, int((deadline - time.monotonic()) * 1000))
+        try:
+            response = await page.goto(req.url, wait_until="load", timeout=goto_ms)
+        except Exception as exc:
+            if not is_timeout_error(exc):
+                raise
+            cur_url = ""
+            try:
+                cur_url = str(page.url or "")
+            except Exception:
+                cur_url = ""
+            partial_html = ""
+            try:
+                partial_html = await safe_page_content_async(page, retries=2)
+            except Exception:
+                partial_html = ""
+            if int(state.get("status") or 0) <= 0 and (
+                not partial_html or len(partial_html) < 200 or cur_url in ("", "about:blank")
+            ):
+                raise
+
+    rem_ms = int((deadline - time.monotonic()) * 1000)
+    if rem_ms > 1500:
+        idle_ms = min(3000, max(500, rem_ms // 4))
+        try:
+            await page.wait_for_load_state("networkidle", timeout=idle_ms)
+        except Exception:
+            pass
+
+    html_text = await safe_page_content_async(page, retries=3)
+    try:
+        title = str(await page.title() or "")
+    except Exception:
+        title = ""
+    http_status, raw_headers = _resolve_response_meta(state, response)
+
+    reserve_sec = min(2.0, timeout_sec * 0.15)
+    settle_deadline = min(deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
+    while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
+        prev_seq = int(state.get("nav_seq") or 0)
+        step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
+        try:
+            await page.wait_for_timeout(step_ms)
+        except Exception:
+            await asyncio.sleep(step_ms / 1000.0)
+        if int(state.get("nav_seq") or 0) > prev_seq:
+            load_rem = int((settle_deadline - time.monotonic()) * 1000)
+            if load_rem > 300:
+                try:
+                    await page.wait_for_load_state("load", timeout=min(3000, load_rem))
+                except Exception:
+                    pass
+                idle_rem = int((settle_deadline - time.monotonic()) * 1000)
+                if idle_rem > 300:
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=min(1500, idle_rem))
+                    except Exception:
+                        pass
+        try:
+            html_text = await safe_page_content_async(page, retries=3)
+        except Exception:
+            continue
+        try:
+            title = str(await page.title() or "")
+        except Exception:
+            title = ""
+        http_status, raw_headers = _resolve_response_meta(state, response)
+
+    headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
+
+    screenshot_bytes: bytes | None = None
+    if req.capture_screenshot:
+        shot_ms = min(5000, max(1500, int((deadline - time.monotonic()) * 1000)))
+        for _ in range(2):
+            try:
+                screenshot_bytes = await page.screenshot(
+                    type="png",
+                    full_page=False,
+                    timeout=shot_ms,
+                )
+                break
+            except Exception as exc:
+                if is_navigation_in_flight_error(exc):
+                    try:
+                        await page.wait_for_load_state("load", timeout=1500)
+                    except Exception:
+                        pass
+                    continue
+                screenshot_bytes = None
+                break
+
+    final_url = ""
+    try:
+        final_url = str(page.url or "")
+    except Exception:
+        final_url = ""
+    if not final_url or final_url == "about:blank":
+        final_url = str(state.get("url") or req.url)
+
+    return ScrapeResult(
+        http_status=http_status,
+        final_url=final_url,
+        title=title,
+        content_type=headers_subset.get("content-type", ""),
+        body_bytes=len(html_text.encode("utf-8", errors="replace")),
+        headers_subset=headers_subset,
+        html=html_text,
+        screenshot_bytes=screenshot_bytes,
+    )

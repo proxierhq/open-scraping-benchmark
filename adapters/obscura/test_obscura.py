@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from _shared.py_runtime import ScrapeRequest, scrub_proxy_credentials
-from obscura.app import build_fetch_command, scrape, validate_proxy_url
+from obscura.app import build_fetch_command, build_serve_command, scrape, validate_proxy_url
 
 
 class TestObscuraProxyGating(unittest.TestCase):
@@ -71,6 +71,25 @@ class TestObscuraProxyGating(unittest.TestCase):
         )
         self.assertNotIn("--proxy", cmd)
         self.assertNotIn("--allow-private-network", cmd)
+
+    def test_serve_command_enforces_same_private_network_gating(self) -> None:
+        trusted = build_serve_command(
+            ScrapeRequest(url="https://example.com", proxy_url="http://u:p@go-engine:8081", timeout_ms=5000),
+            19222,
+            allowed_private_proxy_hosts=frozenset({"go-engine"}),
+        )
+        self.assertIn("serve", trusted)
+        self.assertIn("--stealth", trusted)
+        self.assertIn("--proxy", trusted)
+        self.assertIn("--allow-private-network", trusted)
+
+        untrusted = build_serve_command(
+            ScrapeRequest(url="https://example.com", proxy_url="http://u:p@127.0.0.1:8081", timeout_ms=5000),
+            19222,
+            allowed_private_proxy_hosts=frozenset({"go-engine"}),
+        )
+        self.assertIn("--proxy", untrusted)
+        self.assertNotIn("--allow-private-network", untrusted)
 
 
 if __name__ == "__main__":

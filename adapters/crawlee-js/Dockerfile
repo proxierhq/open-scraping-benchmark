@@ -4,7 +4,7 @@ FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    CRAWLEE_MEMORY_MBYTES=1024 \
+    CRAWLEE_MEMORY_MBYTES=1800 \
     ADAPTER_BIND_ADDR=:8090
 
 WORKDIR /app
