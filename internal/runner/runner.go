@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -757,16 +756,26 @@ func (r *Runner) executeAttempt(
 	resp, scrapeErr := r.adapterClient.Scrape(ctx, baseURL, scrapeReq)
 	elapsedMS := int(time.Since(start).Milliseconds())
 
-	if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok && adapterProxyURL != "" {
-		if infraErr := checker.SessionInfraError(adapterProxyURL); infraErr != nil {
-			// Only abort the run when the primary attempt actually failed or returned a
-			// synthetic 502/503 proxy/gateway status; a background third-party subresource
-			// DNS timeout on an otherwise loaded page must not abort an entire daily sweep.
-			attemptAffected := scrapeErr != nil || resp == nil || resp.ErrorKind != "" ||
-				resp.HTTPStatus == 0 || resp.HTTPStatus == http.StatusServiceUnavailable || resp.HTTPStatus == http.StatusBadGateway
-			if attemptAffected {
-				return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
+	if adapterProxyURL != "" && r.liveEgressProxy != nil {
+		var infraErr error
+		if targetChecker, ok := r.liveEgressProxy.(interface {
+			SessionInfraErrorForTarget(string, ...string) error
+		}); ok {
+			targetHosts := []string{target.Domain}
+			if parsedDisp, err := url.Parse(dispatchURL); err == nil && parsedDisp.Hostname() != "" {
+				targetHosts = append(targetHosts, parsedDisp.Hostname())
 			}
+			if resp != nil && strings.TrimSpace(resp.FinalURL) != "" {
+				if parsedFinal, err := url.Parse(strings.TrimSpace(resp.FinalURL)); err == nil && parsedFinal.Hostname() != "" {
+					targetHosts = append(targetHosts, parsedFinal.Hostname())
+				}
+			}
+			infraErr = targetChecker.SessionInfraErrorForTarget(adapterProxyURL, targetHosts...)
+		} else if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok {
+			infraErr = checker.SessionInfraError(adapterProxyURL)
+		}
+		if infraErr != nil {
+			return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
 		}
 	}
 

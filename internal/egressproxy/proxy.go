@@ -63,6 +63,8 @@ type sessionEntry struct {
 	token            string
 	upstreamProxyURL string
 	infraErr         error
+	redirectInfraErr error
+	infraHostErrs    map[string]error
 }
 
 type bufferedConn struct {
@@ -270,16 +272,77 @@ func (s *Server) SessionInfraError(proxyURL string) error {
 	return nil
 }
 
-func (s *Server) recordSessionInfraError(token string, err error) {
+// SessionInfraErrorForTarget returns any resolver/infrastructure error recorded
+// during an active egress proxy session that affected the primary navigation
+// host(s) or an HTTP redirect chain, ignoring unrelated third-party subresource
+// DNS timeouts so a flaky tracker never aborts a daily sweep (including when
+// the primary origin returns a genuine HTTP 502/503 WAF challenge).
+func (s *Server) SessionInfraErrorForTarget(proxyURL string, targetHosts ...string) error {
+	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || parsed.User == nil {
+		return nil
+	}
+	token, ok := parsed.User.Password()
+	if !ok || token == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, exists := s.sessions[token]
+	if !exists {
+		return nil
+	}
+	if entry.redirectInfraErr != nil {
+		return entry.redirectInfraErr
+	}
+	if len(entry.infraHostErrs) == 0 {
+		return nil
+	}
+	for _, rawHost := range targetHosts {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
+		if h == "" {
+			continue
+		}
+		if herr, found := entry.infraHostErrs[h]; found {
+			return herr
+		}
+		alt := strings.TrimPrefix(h, "www.")
+		if alt == h {
+			alt = "www." + h
+		}
+		if herr, found := entry.infraHostErrs[alt]; found {
+			return herr
+		}
+	}
+	return nil
+}
+
+func (s *Server) recordSessionInfraError(token, host string, isRedirect bool, err error) {
 	if token == "" || err == nil {
 		return
 	}
+	normalizedHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if entry, exists := s.sessions[token]; exists && entry.infraErr == nil {
-		entry.infraErr = err
-		s.sessions[token] = entry
+	entry, exists := s.sessions[token]
+	if !exists {
+		return
 	}
+	if entry.infraErr == nil {
+		entry.infraErr = err
+	}
+	if isRedirect && entry.redirectInfraErr == nil {
+		entry.redirectInfraErr = err
+	}
+	if normalizedHost != "" {
+		if entry.infraHostErrs == nil {
+			entry.infraHostErrs = make(map[string]error)
+		}
+		if _, existsHost := entry.infraHostErrs[normalizedHost]; !existsHost {
+			entry.infraHostErrs[normalizedHost] = err
+		}
+	}
+	s.sessions[token] = entry
 }
 
 // ServeHTTP enforces optional session authentication and SSRF destination
@@ -380,7 +443,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionTo
 	if err != nil || len(addrs) == 0 {
 		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
 			if isDNSInfraError(r.Context(), err) {
-				s.recordSessionInfraError(sessionToken, err)
+				s.recordSessionInfraError(sessionToken, normalizedHost, false, err)
 			}
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
@@ -461,7 +524,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 	if err != nil || len(addrs) == 0 {
 		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
 			if isDNSInfraError(r.Context(), err) {
-				s.recordSessionInfraError(sessionToken, err)
+				s.recordSessionInfraError(sessionToken, r.URL.Hostname(), false, err)
 			}
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
@@ -557,7 +620,11 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 				if redirErr != nil {
 					if errors.Is(redirErr, ssrf.ErrDNSResolutionFailed) {
 						if isDNSInfraError(r.Context(), redirErr) {
-							s.recordSessionInfraError(sessionToken, redirErr)
+							redirHost := ""
+							if parsedLoc, parseErr := url.Parse(loc); parseErr == nil {
+								redirHost = parsedLoc.Hostname()
+							}
+							s.recordSessionInfraError(sessionToken, redirHost, true, redirErr)
 						}
 						http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 						return
