@@ -29,8 +29,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.JevModel != "jev-1.14.0" {
 		t.Errorf("JevModel = %q, want %q", cfg.JevModel, "jev-1.14.0")
 	}
-	if cfg.RunnerLocation != "EU (Helsinki)" {
-		t.Errorf("RunnerLocation = %q, want %q", cfg.RunnerLocation, "EU (Helsinki)")
+	if cfg.RunnerLocation != "UK (London)" {
+		t.Errorf("RunnerLocation = %q, want %q", cfg.RunnerLocation, "UK (London)")
 	}
 }
 

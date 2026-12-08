@@ -73,7 +73,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-proxier}:${POSTGRES_PASSWORD:-proxier_dev}@postgres:5432/${POSTGRES_DB:-proxier}?sslmode=disable}
       API_BIND_ADDR: ":8080"
       INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-dev-internal-secret-change-me}
-      RUNNER_LOCATION: ${RUNNER_LOCATION:-EU (Helsinki)}
+      RUNNER_LOCATION: ${RUNNER_LOCATION:-UK (London)}
       RUNNER_MODE: ${RUNNER_MODE:-mock}
       VERDICT_JUDGE: ${VERDICT_JUDGE:-none}
       TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}

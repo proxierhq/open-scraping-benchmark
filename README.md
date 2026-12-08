@@ -9,7 +9,7 @@ Live interactive leaderboard & "Test Any Domain" tool: **[proxier.com/benchmarks
 - **One Contender Per Tool:** Each tool is evaluated strictly in its upstream default or flagship configuration (single contender per tool; no split variants). Contenders with proprietary browser binaries (`CloakBrowser (0.6.5)` and `ShardBrowser`) are explicitly labeled in `seeds/contenders.json` and public tables.
 - **Isolated Container Execution:** Every contender runs in its own container (`POST /scrape`, concurrency = 1 active attempt per container during measurement) with Linux cgroup peak memory sampling so browser child processes (Chromium/Firefox) are accurately accounted for.
 - **Fresh Residential Proxy Sessions:** Every attempt uses a fresh residential proxy session (`-session-{session}`) so no two attempts share an exit IP.
-- **Runner Location:** Daily runs execute from **EU (Helsinki)**.
+- **Runner Location:** Daily runs execute from **UK (London)**.
 - **Hybrid Tiered Verdict Engine:**
   - **Tier 1 (`--judge=none`, default):** Pure deterministic Go rules (`pass` / `blocked` / `error`) — runs locally with zero API keys.
   - **Tier 2 (`--judge=jev`, optional):** Pluggable semantic judge invoked only on Tier 1 ambiguous pages and unknown live-test domains, with a pinned model ID, 3s timeout, daily budget cap, graceful fallback to Tier 1, and full `verdict_source` + confidence metadata recorded in JSON.
