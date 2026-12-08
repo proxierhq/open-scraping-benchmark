@@ -79,7 +79,7 @@ services:
     environment:
       ADAPTER_BIND_ADDR: ":8090"
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
-      FIRECRAWL_VERSION: "${FIRECRAWL_VERSION:-v2.8.0}"
+      FIRECRAWL_VERSION: "${FIRECRAWL_VERSION:-v2.11.900}"
       FIRECRAWL_PLAYWRIGHT_URL: "${FIRECRAWL_PLAYWRIGHT_URL:-http://firecrawl-playwright:3000/scrape}"
       FIRECRAWL_PROXY_GATEWAY_BIND_ADDR: "${FIRECRAWL_PROXY_GATEWAY_BIND_ADDR:-:8091}"
       FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL: "${FIRECRAWL_PROXY_ENFORCED_GATEWAY_URL:-}"
@@ -115,23 +115,26 @@ services:
     image: rabbitmq:3-alpine
     container_name: proxier-firecrawl-rabbitmq
     restart: unless-stopped
+    environment:
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +SDio 4 +SDcpu 2:2"
+      RABBITMQ_CTL_ERL_ARGS: "+S 2:2"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
       interval: 5s
-      timeout: 5s
+      timeout: 15s
       retries: 10
-      start_period: 10s
+      start_period: 25s
     cpus: "0.5"
     mem_limit: 512m
-    pids_limit: 128
+    pids_limit: 512
     networks:
       - proxier-firecrawl-internal
 
   firecrawl-nuq-postgres:
-    image: proxier-firecrawl-nuq-postgres:${FIRECRAWL_VERSION:-v2.8.0}
+    image: proxier-firecrawl-nuq-postgres:${FIRECRAWL_VERSION:-v2.11.900}
     container_name: proxier-firecrawl-nuq-postgres
     build:
-      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.8.0}:apps/nuq-postgres
+      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.11.900}:apps/nuq-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: "${FIRECRAWL_POSTGRES_USER:-postgres}"
@@ -150,11 +153,14 @@ services:
       - proxier-firecrawl-internal
 
   firecrawl-playwright:
-    image: proxier-firecrawl-playwright:${FIRECRAWL_VERSION:-v2.8.0}
+    image: proxier-firecrawl-playwright:${FIRECRAWL_VERSION:-v2.11.900}
     container_name: proxier-firecrawl-playwright
     build:
-      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.8.0}:apps/playwright-service-ts
+      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.11.900}:apps/playwright-service-ts
     restart: unless-stopped
+    # Run built dist/api.js directly so corepack never reaches registry.npmjs.org
+    # inside the air-gapped proxier-firecrawl-internal network.
+    command: ["node", "dist/api.js"]
     environment:
       PORT: "3000"
       # Strict single-page concurrency ensures Playwright closes each BrowserContext
@@ -165,6 +171,9 @@ services:
       # gateway token automatically authenticates both Firecrawl sidecars.
       PROXY_USERNAME: "${FIRECRAWL_PROXY_USERNAME:-firecrawl}"
       PROXY_PASSWORD: "${FIRECRAWL_PROXY_GATEWAY_TOKEN:-}"
+      # Required inside the air-gapped internal network where external DNS fails;
+      # SSRF + blocklist + pinned public IP checks are enforced upstream by go-engine:8081.
+      ALLOW_LOCAL_WEBHOOKS: "true"
     shm_size: 256m
     cpus: "1.0"
     mem_limit: 1536m
@@ -173,10 +182,10 @@ services:
       - proxier-firecrawl-internal
 
   firecrawl-api:
-    image: proxier-firecrawl-api:${FIRECRAWL_VERSION:-v2.8.0}
+    image: proxier-firecrawl-api:${FIRECRAWL_VERSION:-v2.11.900}
     container_name: proxier-firecrawl-api
     build:
-      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.8.0}:apps/api
+      context: https://github.com/firecrawl/firecrawl.git#${FIRECRAWL_VERSION:-v2.11.900}:apps/api
     restart: unless-stopped
     environment:
       HOST: "0.0.0.0"
@@ -209,7 +218,7 @@ services:
         condition: service_healthy
     cpus: "1.0"
     mem_limit: 1024m
-    pids_limit: 128
+    pids_limit: 256
     networks:
       - proxier-firecrawl-internal
 

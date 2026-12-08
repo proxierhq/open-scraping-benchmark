@@ -547,6 +547,42 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantFallback: VerdictPass,
 			wantReason:   "low_text_ratio_ambiguous",
 		},
+		{
+			name: "unknown status zero with empty body is error",
+			input: Input{
+				HTTPStatus: 0,
+				BodyBytes:  0,
+			},
+			wantOutcome:  Tier1Error,
+			wantFallback: VerdictError,
+			wantReason:   "no_http_status",
+		},
+		{
+			name: "unknown status zero with WAF challenge HTML is blocked",
+			input: Input{
+				HTTPStatus:        0,
+				Title:             "Just a moment...",
+				ContentType:       "text/html",
+				BodyBytes:         4096,
+				VisibleTextSample: "Checking if the site connection is secure. Enable JavaScript and cookies to continue. Cloudflare Ray ID: abc123",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "waf_cloudflare_challenge",
+		},
+		{
+			name: "unknown status zero with valid HTML content is ambiguous fallback pass",
+			input: Input{
+				HTTPStatus:        0,
+				Title:             "Example Domain",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         2375,
+				VisibleTextSample: "This domain is for use in documentation examples without needing permission.",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "unknown_status_html_content",
+		},
 	}
 
 	for _, tc := range tests {

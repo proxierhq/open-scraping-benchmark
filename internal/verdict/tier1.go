@@ -43,6 +43,36 @@ func ClassifyTier1(input Input) Tier1Result {
 		}
 	}
 	if input.HTTPStatus <= 0 {
+		// CLI-only adapters (such as Obscura `--dump html`) cannot report an HTTP
+		// status code. When a non-empty HTML body was returned with no error_kind,
+		// inspect it for hard WAF/CAPTCHA walls first and otherwise defer to
+		// Tier 2 (or fallback pass/blocked) instead of failing with no_http_status.
+		if input.HTTPStatus == 0 && input.BodyBytes > 0 && textRunes > 0 {
+			if reason, matched := matchHardWAFOrCaptcha(input, headers, lowerTitle, lowerText, lowerFinalURL, lowerContentType, uncappedRunes); matched {
+				return Tier1Result{
+					Outcome:              Tier1Blocked,
+					FallbackVerdict:      VerdictBlocked,
+					Reason:               reason,
+					SanitizedVisibleText: sanitized,
+				}
+			}
+			if hasBlockSignals(lowerTitle, lowerText) {
+				return Tier1Result{
+					Outcome:              Tier1Ambiguous,
+					FallbackVerdict:      VerdictBlocked,
+					Reason:               "unknown_status_block_signals",
+					SanitizedVisibleText: sanitized,
+				}
+			}
+			if input.BodyBytes >= minHTMLPassBodyBytes && (textRunes >= minHTMLPassRunes || lowerTitle != "") {
+				return Tier1Result{
+					Outcome:              Tier1Ambiguous,
+					FallbackVerdict:      VerdictPass,
+					Reason:               "unknown_status_html_content",
+					SanitizedVisibleText: sanitized,
+				}
+			}
+		}
 		return Tier1Result{
 			Outcome:              Tier1Error,
 			FallbackVerdict:      VerdictError,

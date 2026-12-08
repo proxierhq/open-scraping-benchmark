@@ -26,7 +26,6 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     with InvisiblePlaywright(**launch_kwargs) as browser:
         context = browser.new_context(
             viewport={"width": 1280, "height": 720},
-            ignore_https_errors=True,
         )
         try:
             page = context.new_page()

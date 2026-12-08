@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from clearcote import launch
@@ -15,8 +16,13 @@ from _shared.py_runtime import (
     serve_adapter,
 )
 
+# Clearcote keeps a module-level Playwright instance bound to the thread that
+# first initializes it; execute every scrape on one persistent worker thread so
+# the Playwright greenlet stays alive across consecutive HTTP requests.
+_PW_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clearcote-pw")
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+
+def _scrape_impl(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
     launch_kwargs: dict[str, Any] = {
         "headless": False,
@@ -73,6 +79,10 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         )
     finally:
         browser.close()
+
+
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    return _PW_EXECUTOR.submit(_scrape_impl, req).result()
 
 
 if __name__ == "__main__":

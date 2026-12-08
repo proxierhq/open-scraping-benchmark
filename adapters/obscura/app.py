@@ -20,7 +20,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(5.0, req.timeout_ms / 1000.0)
     cmd = [OBSCURA_BIN, "fetch", req.url, "--dump", "html", "--stealth"]
     if req.proxy_url:
-        cmd.extend(["--proxy", req.proxy_url])
+        # Permit connecting to an internal Docker egress proxy (e.g. go-engine:8081)
+        # which enforces SSRF + blocklist + pinned public IP resolution upstream.
+        cmd.extend(["--proxy", req.proxy_url, "--allow-private-network"])
 
     try:
         proc = subprocess.run(

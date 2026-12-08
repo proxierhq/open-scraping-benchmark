@@ -25,7 +25,7 @@ COPY seleniumbase/app.py /app/app.py
 
 RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
     && useradd --create-home --shell /bin/sh adapter \
-    && chown -R adapter:adapter /app
+    && chown -R adapter:adapter /app "$(python3 -c 'import seleniumbase, os; print(os.path.dirname(seleniumbase.__file__))')"
 
 USER adapter
 EXPOSE 8090

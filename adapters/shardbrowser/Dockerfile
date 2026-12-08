@@ -12,6 +12,8 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
+    unzip \
+    libatomic1 \
     ca-certificates \
     libnss3 \
     libatk1.0-0 \
@@ -43,6 +45,7 @@ RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
     && chown -R adapter:adapter /app
 
 USER adapter
+RUN python3 -c "from shardx import ShardX; ShardX().runtime.install()"
 EXPOSE 8090
 
 ENTRYPOINT ["/app/_shared/entrypoint-xvfb.sh", "python3", "/app/app.py"]

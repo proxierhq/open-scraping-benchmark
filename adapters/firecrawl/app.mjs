@@ -220,7 +220,7 @@ export function createFirecrawlScrapeFn({
 
     let cleanSidecarCompletion = false;
     try {
-      const endpoint = `${targetBaseUrl}/v1/scrape`;
+      const endpoint = `${targetBaseUrl}/v2/scrape`;
       // Give Firecrawl slightly less time than our HTTP client abort timeout so
       // Firecrawl's playwright sidecar finishes closing its BrowserContext cleanly
       // before our HTTP request aborts.
@@ -231,7 +231,6 @@ export function createFirecrawlScrapeFn({
         url: req.url,
         formats: req.capture_screenshot ? ["html", "screenshot"] : ["html"],
         timeout: sidecarTimeoutMs,
-        maxAge: 0,
       };
 
       let res = await callFirecrawl(
@@ -246,7 +245,7 @@ export function createFirecrawlScrapeFn({
       if (req.capture_screenshot && (!res.ok || !res.json?.success)) {
         res = await callFirecrawl(
           endpoint,
-          { url: req.url, formats: ["html"], timeout: sidecarTimeoutMs, maxAge: 0 },
+          { url: req.url, formats: ["html"], timeout: sidecarTimeoutMs },
           requestHeaders,
           clientAbortMs,
           fetchImpl,

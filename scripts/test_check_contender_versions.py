@@ -191,7 +191,7 @@ class TestVersionChecker(unittest.TestCase):
                     ]
                 if "repos/firecrawl/firecrawl/releases" in url:
                     return [
-                        {"tag_name": "v2.9.0", "published_at": "2026-12-04T00:00:00Z", "draft": False, "prerelease": False},
+                        {"tag_name": "v2.12.0", "published_at": "2026-12-04T00:00:00Z", "draft": False, "prerelease": False},
                     ]
                 if "chromiumdash.appspot.com/fetch_releases" in url:
                     return [
@@ -228,7 +228,7 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(bumped_map["curl-cffi"], "0.18.0")
             self.assertEqual(bumped_map["playwright"], "1.66.0")
             self.assertEqual(bumped_map["obscura"], "0.3.0")
-            self.assertEqual(bumped_map["firecrawl"], "2.9.0")
+            self.assertEqual(bumped_map["firecrawl"], "2.12.0")
             self.assertEqual(bumped_map["chrome-cdp"], "159.0.8200.50")
             self.assertNotIn("cloakbrowser", bumped_map)
 
@@ -242,9 +242,9 @@ class TestVersionChecker(unittest.TestCase):
             self.assertIn("ARG OBSCURA_VERSION=v0.3.0", (tmp_root / "adapters/obscura/Dockerfile").read_text())
             self.assertIn("ARG CHROMIUM_VERSION=159.0.8200.50", (tmp_root / "adapters/chrome-cdp/Dockerfile").read_text())
             compose_text = (tmp_root / "compose.adapters.yaml").read_text()
-            self.assertIn("proxier-firecrawl-api:${FIRECRAWL_VERSION:-v2.9.0}", compose_text)
-            self.assertIn("firecrawl.git#${FIRECRAWL_VERSION:-v2.9.0}:apps/api", compose_text)
-            self.assertIn('FIRECRAWL_VERSION: "${FIRECRAWL_VERSION:-v2.9.0}"', compose_text)
+            self.assertIn("proxier-firecrawl-api:${FIRECRAWL_VERSION:-v2.12.0}", compose_text)
+            self.assertIn("firecrawl.git#${FIRECRAWL_VERSION:-v2.12.0}:apps/api", compose_text)
+            self.assertIn('FIRECRAWL_VERSION: "${FIRECRAWL_VERSION:-v2.12.0}"', compose_text)
 
     def test_apply_update_spec_preserves_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
