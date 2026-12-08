@@ -294,6 +294,7 @@ class _ObscuraCDPSession:
         self._next_id = 1
         self.session_id: str = ""
         self.main_frame_id: str = ""
+        self.main_loader_id: str = ""
         self.main_status: int = 0
         self.main_headers: dict[str, Any] = {}
         self.final_url: str = ""
@@ -314,11 +315,19 @@ class _ObscuraCDPSession:
             if res_type == "document":
                 frame_id = str(params.get("frameId") or "")
                 loader_id = str(params.get("loaderId") or "")
-                # Filter out iframe/subframe Document responses using main_frame_id when present.
+                request_id = str(params.get("requestId") or "")
+                # Obscura v0.2.8 may emit iframe Document responses with the same frameId
+                # as the main page, but with a distinct requestId/loaderId. When main_loader_id
+                # is known, require matching loaderId/requestId in addition to frameId.
                 if self.main_frame_id and frame_id and frame_id != self.main_frame_id:
                     return
-                if self.main_frame_id and not frame_id and loader_id and loader_id.startswith("loader-blank-"):
+                if loader_id.startswith("loader-blank-"):
                     return
+                if self.main_loader_id:
+                    if loader_id and loader_id != self.main_loader_id:
+                        return
+                    if request_id and request_id != self.main_loader_id and loader_id != self.main_loader_id:
+                        return
                 resp = params.get("response") or {}
                 status = int(resp.get("status") or 0)
                 if status > 0:
@@ -330,15 +339,20 @@ class _ObscuraCDPSession:
                     self.nav_seq += 1
         elif method == "Network.loadingFailed":
             res_type = str(params.get("type") or "").lower()
+            loader_id = str(params.get("loaderId") or "")
             if res_type == "document" and self.main_status <= 0:
-                err_txt = str(params.get("errorText") or "")
-                if err_txt:
-                    self.loading_failed_error = err_txt
+                if not self.main_loader_id or not loader_id or loader_id == self.main_loader_id:
+                    err_txt = str(params.get("errorText") or "")
+                    if err_txt:
+                        self.loading_failed_error = err_txt
         elif method == "Page.frameNavigated":
             frame = params.get("frame") or {}
             if not frame.get("parentId"):
                 if frame.get("id"):
                     self.main_frame_id = str(frame["id"])
+                lid = str(frame.get("loaderId") or "")
+                if lid and not lid.startswith("loader-blank-"):
+                    self.main_loader_id = lid
                 if frame.get("url") and frame["url"] != "about:blank":
                     self.final_url = str(frame["url"])
         elif method == "Page.loadEventFired":
@@ -477,6 +491,8 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         nav_res = cdp.call("Page.navigate", {"url": req.url}, deadline=nav_deadline)
         if nav_res.get("frameId"):
             cdp.main_frame_id = str(nav_res["frameId"])
+        if nav_res.get("loaderId"):
+            cdp.main_loader_id = str(nav_res["loaderId"])
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
             return ScrapeResult(

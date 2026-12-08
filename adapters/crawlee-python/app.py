@@ -57,7 +57,6 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         goto_options={"wait_until": "load"},
         browser_new_context_options={
             "viewport": {"width": 1280, "height": 720},
-            "ignore_https_errors": True,
         },
         browser_launch_options={
             "args": ["--no-sandbox", "--disable-dev-shm-usage"],

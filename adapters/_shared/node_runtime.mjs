@@ -1241,25 +1241,29 @@ export async function navigateAndCapturePlaywright(
 
   let screenshotBytes = null;
   if (allowScreenshot && req.capture_screenshot && typeof page.screenshot === "function") {
-    const remShot = deadline - Date.now();
-    if (remShot > 500) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const remShot = deadline - Date.now();
+      if (remShot <= 250) {
+        break;
+      }
       const shotMs = Math.min(5000, remShot);
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          screenshotBytes = await page.screenshot({
-            type: "png",
-            fullPage: false,
-            timeout: shotMs,
-          });
-          break;
-        } catch (err) {
-          if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
-            await page.waitForLoadState("load", { timeout: Math.min(1500, Math.max(200, deadline - Date.now())) }).catch(() => {});
+      try {
+        screenshotBytes = await page.screenshot({
+          type: "png",
+          fullPage: false,
+          timeout: shotMs,
+        });
+        break;
+      } catch (err) {
+        if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
+          const loadBudget = deadline - Date.now();
+          if (loadBudget > 250) {
+            await page.waitForLoadState("load", { timeout: Math.min(1500, loadBudget) }).catch(() => {});
             continue;
           }
-          screenshotBytes = null;
-          break;
         }
+        screenshotBytes = null;
+        break;
       }
     }
   }

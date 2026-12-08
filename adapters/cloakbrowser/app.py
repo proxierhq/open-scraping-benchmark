@@ -7,13 +7,14 @@ import time
 from typing import Any
 
 # Freeze binary selection strictly to the build-time cloakbrowser 0.6.5 binary;
-# never background-download or auto-upgrade at runtime.
-os.environ.setdefault("CLOAKBROWSER_AUTO_UPDATE", "false")
+# never allow environment overrides or background auto-upgrades at runtime.
+os.environ["CLOAKBROWSER_AUTO_UPDATE"] = "false"
 
 from cloakbrowser import launch
 from cloakbrowser.config import get_chromium_version
 
-os.environ.setdefault("CLOAKBROWSER_VERSION", get_chromium_version())
+_PINNED_CHROMIUM_VERSION = get_chromium_version()
+os.environ["CLOAKBROWSER_VERSION"] = _PINNED_CHROMIUM_VERSION
 
 from _shared.py_runtime import (
     ScrapeRequest,

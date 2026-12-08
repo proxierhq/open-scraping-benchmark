@@ -982,6 +982,17 @@ def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | Non
     """Read page.content() with bounded retries if a navigation/challenge redirect is in flight."""
     last_exc: BaseException | None = None
     for attempt in range(max(1, retries)):
+        if deadline is not None:
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                if last_exc is not None:
+                    raise last_exc
+                raise TimeoutError("page.content exceeded scrape deadline")
+            if hasattr(page, "set_default_timeout"):
+                try:
+                    page.set_default_timeout(max(250, rem_ms))
+                except Exception:
+                    pass
         try:
             return str(page.content() or "")
         except Exception as exc:
@@ -1109,10 +1120,17 @@ def navigate_and_capture_playwright_sync(
             pass
 
     html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
-    try:
-        title = str(page.title() or "")
-    except Exception:
-        title = ""
+    title = ""
+    if time.monotonic() < hard_deadline:
+        if hasattr(page, "set_default_timeout"):
+            try:
+                page.set_default_timeout(max(250, min(2000, int((hard_deadline - time.monotonic()) * 1000))))
+            except Exception:
+                pass
+        try:
+            title = str(page.title() or "")
+        except Exception:
+            title = ""
     http_status, raw_headers = _resolve_response_meta(state, response)
 
     # Bounded challenge-settle loop (up to max_challenge_settle_sec within hard_deadline).
@@ -1142,36 +1160,45 @@ def navigate_and_capture_playwright_sync(
             html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
         except Exception:
             continue
-        try:
-            title = str(page.title() or "")
-        except Exception:
-            title = ""
+        if time.monotonic() < hard_deadline:
+            if hasattr(page, "set_default_timeout"):
+                try:
+                    page.set_default_timeout(max(250, min(2000, int((hard_deadline - time.monotonic()) * 1000))))
+                except Exception:
+                    pass
+            try:
+                title = str(page.title() or "")
+            except Exception:
+                title = ""
         http_status, raw_headers = _resolve_response_meta(state, response)
 
     headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
 
     screenshot_bytes: bytes | None = None
     if req.capture_screenshot:
-        rem_shot = int((hard_deadline - time.monotonic()) * 1000)
-        if rem_shot > 500:
+        for _ in range(2):
+            rem_shot = int((hard_deadline - time.monotonic()) * 1000)
+            if rem_shot <= 250:
+                break
             shot_ms = min(5000, rem_shot)
-            for _ in range(2):
-                try:
-                    screenshot_bytes = page.screenshot(
-                        type="png",
-                        full_page=False,
-                        timeout=shot_ms,
-                    )
-                    break
-                except Exception as exc:
-                    if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
+            try:
+                screenshot_bytes = page.screenshot(
+                    type="png",
+                    full_page=False,
+                    timeout=shot_ms,
+                )
+                break
+            except Exception as exc:
+                if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
+                    load_budget = int((hard_deadline - time.monotonic()) * 1000)
+                    if load_budget > 250:
                         try:
-                            page.wait_for_load_state("load", timeout=min(1500, max(200, int((hard_deadline - time.monotonic()) * 1000))))
+                            page.wait_for_load_state("load", timeout=min(1500, load_budget))
                         except Exception:
                             pass
                         continue
-                    screenshot_bytes = None
-                    break
+                screenshot_bytes = None
+                break
 
     final_url = ""
     try:
@@ -1284,26 +1311,29 @@ async def navigate_and_capture_playwright_async(
 
     screenshot_bytes: bytes | None = None
     if req.capture_screenshot:
-        rem_shot = int((hard_deadline - time.monotonic()) * 1000)
-        if rem_shot > 500:
+        for _ in range(2):
+            rem_shot = int((hard_deadline - time.monotonic()) * 1000)
+            if rem_shot <= 250:
+                break
             shot_ms = min(5000, rem_shot)
-            for _ in range(2):
-                try:
-                    screenshot_bytes = await page.screenshot(
-                        type="png",
-                        full_page=False,
-                        timeout=shot_ms,
-                    )
-                    break
-                except Exception as exc:
-                    if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
+            try:
+                screenshot_bytes = await page.screenshot(
+                    type="png",
+                    full_page=False,
+                    timeout=shot_ms,
+                )
+                break
+            except Exception as exc:
+                if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
+                    load_budget = int((hard_deadline - time.monotonic()) * 1000)
+                    if load_budget > 250:
                         try:
-                            await page.wait_for_load_state("load", timeout=min(1500, max(200, int((hard_deadline - time.monotonic()) * 1000))))
+                            await page.wait_for_load_state("load", timeout=min(1500, load_budget))
                         except Exception:
                             pass
                         continue
-                    screenshot_bytes = None
-                    break
+                screenshot_bytes = None
+                break
 
     final_url = ""
     try:

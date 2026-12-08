@@ -138,22 +138,29 @@ class TestObscuraProxyGating(unittest.TestCase):
     def test_cdp_session_ignores_iframe_document_response(self) -> None:
         cdp = _ObscuraCDPSession(ws=None)  # type: ignore[arg-type]
         cdp.main_frame_id = "page-1"
+        cdp.main_loader_id = "loader-main-1"
         cdp._handle_event(
             {
                 "method": "Network.responseReceived",
                 "params": {
                     "type": "Document",
                     "frameId": "page-1",
+                    "loaderId": "loader-main-1",
+                    "requestId": "loader-main-1",
                     "response": {"status": 403, "headers": {"server": "cloudflare"}, "url": "https://example.com/"},
                 },
             }
         )
+        # Upstream Obscura v0.2.8 emits iframe Document events with the same frameId
+        # ("page-1") but a distinct loaderId/requestId; must NOT overwrite main status.
         cdp._handle_event(
             {
                 "method": "Network.responseReceived",
                 "params": {
                     "type": "Document",
-                    "frameId": "iframe-99",
+                    "frameId": "page-1",
+                    "loaderId": "loader-iframe-99",
+                    "requestId": "req-iframe-99",
                     "response": {"status": 200, "headers": {"server": "iframe"}, "url": "https://cdn.example.com/ad"},
                 },
             }

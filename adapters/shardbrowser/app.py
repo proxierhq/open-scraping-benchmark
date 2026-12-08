@@ -52,9 +52,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 timeout=min(15.0, max(5.0, req.timeout_ms / 1000.0)),
             )
             try:
-                context = browser.contexts[0] if browser.contexts else await browser.new_context(
-                    ignore_https_errors=True,
-                )
+                context = browser.contexts[0] if browser.contexts else await browser.new_context()
                 page = await context.new_page()
                 return await navigate_and_capture_playwright_async(page, req)
             finally:
