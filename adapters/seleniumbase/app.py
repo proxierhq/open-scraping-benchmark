@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import sys
 import time
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -18,6 +20,8 @@ from _shared.py_runtime import (
     filter_headers_subset,
     looks_like_challenge,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
@@ -62,7 +66,7 @@ def _cdp_run_bounded(sb: Any, coro: Any, deadline: float, cap_sec: float | None 
         raise TimeoutError("seleniumbase CDP call timed out") from exc
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     sb_kwargs: dict[str, Any] = {
         "uc": True,
         "headed": True,
@@ -73,7 +77,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     if sb_proxy:
         sb_kwargs["proxy"] = sb_proxy
 
-    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     deadline = time.monotonic() + timeout_sec
 
     with SB(**sb_kwargs) as sb:
@@ -158,8 +162,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         sb.cdp.add_handler(mycdp.network.ResponseReceived, _on_response)
 
         nav_timed_out = False
+        nav_reserve_sec = min(4.0, max(1.5, timeout_sec * 0.15))
+        rem_before_nav = deadline - time.monotonic()
+        if rem_before_nav <= 0.05:
+            raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
+        if rem_before_nav > nav_reserve_sec + 0.5:
+            nav_deadline = deadline - nav_reserve_sec
+        else:
+            nav_deadline = min(deadline, time.monotonic() + max(0.05, rem_before_nav / 2.0))
         try:
-            _cdp_run_bounded(sb, sb.cdp.page.get(req.url), deadline)
+            _cdp_run_bounded(sb, sb.cdp.page.get(req.url), nav_deadline)
         except TimeoutError:
             nav_timed_out = True
 
@@ -256,5 +268,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         )
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    # Isolate each UC + CDP browser run in its own process group so a stalled
+    # driver/browser teardown cannot deadlock the container's concurrency-1 lock.
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="seleniumbase",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("seleniumbase", scrape, supports_screenshots=True, tool_version=resolve_package_version("seleniumbase"))

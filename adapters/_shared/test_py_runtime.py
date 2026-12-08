@@ -664,6 +664,383 @@ class PyRuntimeTest(unittest.TestCase):
         self.assertNotIn("x-kpsdk-ct", res.headers_subset)
         self.assertIn("Real Hotel Listings", res.html)
 
+    def test_goto_reserves_capture_budget_and_rescues_loaded_dom_on_load_timeout(self) -> None:
+        from _shared.py_runtime import navigate_and_capture_playwright_sync
+
+        seen_goto_timeouts: list[int] = []
+        networkidle_called = False
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], url: str, frame: object) -> None:
+                self.status = status
+                self.headers = headers
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self._listeners: list[object] = []
+                self.url = "https://example.com/slow-pixel"
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 30000) -> object:
+                seen_goto_timeouts.append(timeout)
+                resp = FakeResponse(200, {"content-type": "text/html"}, url, self.main_frame)
+                for fn in self._listeners:
+                    fn(resp)  # type: ignore[operator]
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+            def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                nonlocal networkidle_called
+                if state == "networkidle":
+                    networkidle_called = True
+
+            def content(self) -> str:
+                return "<html><head><title>Loaded Page</title></head><body><h1>Catalog</h1>" + ("item " * 80) + "</body></html>"
+
+            def title(self) -> str:
+                return "Loaded Page"
+
+        res = navigate_and_capture_playwright_sync(
+            FakePage(),
+            ScrapeRequest(url="https://example.com/slow-pixel", timeout_ms=30000),
+        )
+        self.assertEqual(res.http_status, 200)
+        self.assertEqual(res.title, "Loaded Page")
+        self.assertIn("Catalog", res.html)
+        self.assertFalse(networkidle_called)
+        self.assertEqual(len(seen_goto_timeouts), 1)
+        # Must reserve ~4s capture budget inside the 30s scrape deadline.
+        self.assertLessEqual(seen_goto_timeouts[0], 26500)
+        self.assertGreaterEqual(seen_goto_timeouts[0], 24000)
+
+    def test_run_scrape_in_subprocess_success_error_and_sigterm_immune_hang_cleanup(self) -> None:
+        import os
+        import tempfile
+        from _shared.py_runtime import run_scrape_in_subprocess
+
+        shared_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_script = os.path.join(tmpdir, "fake_worker.py")
+            pid_file = os.path.join(tmpdir, "grandchild.pid")
+            with open(worker_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""import os, signal, subprocess, sys, time
+sys.path.insert(0, {shared_dir!r})
+from _shared.py_runtime import ScrapeRequest, ScrapeResult, run_worker_cli
+
+def worker(req: ScrapeRequest) -> ScrapeResult:
+    if req.url.endswith("/ok"):
+        return ScrapeResult(
+            http_status=200,
+            final_url=req.url,
+            title="Subprocess OK",
+            content_type="text/html",
+            body_bytes=42,
+            headers_subset={{"content-type": "text/html"}},
+            html="<html><title>Subprocess OK</title><body>hi</body></html>",
+            screenshot_bytes=b"PNGDATA",
+        )
+    if req.url.endswith("/err"):
+        raise RuntimeError(f"boom via {{req.proxy_url}}")
+    if req.url.endswith("/hang"):
+        # Spawn a grandchild ignoring SIGTERM to verify SIGKILL process-group cleanup.
+        gc = subprocess.Popen(
+            [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+            start_new_session=True,
+        )
+        with open({pid_file!r}, "w", encoding="utf-8") as pf:
+            pf.write(str(gc.pid))
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(60)
+    if req.url.endswith("/crash"):
+        # Emit >4096 bytes of stderr with proxy credentials crossing the 4096-byte boundary.
+        sys.stderr.write("X" * 4088 + req.proxy_url + "\\n")
+        sys.stderr.flush()
+        os._exit(2)
+    raise RuntimeError("unexpected")
+
+if __name__ == "__main__":
+    raise SystemExit(run_worker_cli(worker))
+"""
+                )
+
+            ok = run_scrape_in_subprocess(
+                worker_script,
+                ScrapeRequest(url="https://example.com/ok", timeout_ms=5000, capture_screenshot=True),
+                adapter_slug="fake",
+                grace_sec=2.0,
+            )
+            self.assertEqual(ok.http_status, 200)
+            self.assertEqual(ok.title, "Subprocess OK")
+            self.assertEqual(ok.screenshot_bytes, b"PNGDATA")
+
+            err = run_scrape_in_subprocess(
+                worker_script,
+                ScrapeRequest(
+                    url="https://example.com/err",
+                    proxy_url="http://secretuser:secretpass@proxy.invalid:8080",
+                    timeout_ms=5000,
+                ),
+                adapter_slug="fake",
+                grace_sec=2.0,
+            )
+            self.assertEqual(err.error_kind, "proxy_error")
+            self.assertNotIn("secretuser", err.error_message)
+            self.assertNotIn("secretpass", err.error_message)
+
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                run_scrape_in_subprocess(
+                    worker_script,
+                    ScrapeRequest(url="https://example.com/hang", timeout_ms=200),
+                    adapter_slug="fake",
+                    grace_sec=0.5,
+                )
+            elapsed = time.monotonic() - t0
+            # Total wall time including SIGTERM wait + SIGKILL must stay within budget (+small OS jitter).
+            self.assertLess(elapsed, 1.05)
+            # Grandchild PID written before hang MUST be dead after process-group SIGKILL.
+            with open(pid_file, "r", encoding="utf-8") as pf:
+                gc_pid = int(pf.read().strip())
+            # Wait briefly for kernel reap/exit visibility.
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"grandchild pid {gc_pid} survived SIGKILL process-group cleanup")
+
+            # Raw crash stderr (including credential split across 4096B boundary) must NOT leak.
+            with self.assertRaises(RuntimeError) as crash_ctx:
+                run_scrape_in_subprocess(
+                    worker_script,
+                    ScrapeRequest(
+                        url="https://example.com/crash",
+                        proxy_url="http://bounduser:boundsecretpass@proxy.invalid:8080",
+                        timeout_ms=5000,
+                    ),
+                    adapter_slug="fake",
+                    grace_sec=2.0,
+                )
+            crash_msg = str(crash_ctx.exception)
+            self.assertIn("exit_code=2", crash_msg)
+            self.assertNotIn("bounduser", crash_msg)
+            self.assertNotIn("boundsec", crash_msg)
+            self.assertNotIn("XXXX", crash_msg)
+
+    def test_short_remaining_budget_never_overruns_deadline(self) -> None:
+        from _shared.py_runtime import _compute_goto_timeout_ms, navigate_and_capture_playwright_sync
+
+        tight_deadline = time.monotonic() + 0.05
+        goto_ms = _compute_goto_timeout_ms(tight_deadline, 30.0)
+        self.assertGreaterEqual(goto_ms, 1)
+        self.assertLessEqual(goto_ms, 50)
+
+        # Verify already-captured partial_html from goto timeout fallback is reused
+        # without requiring a second page.content() call.
+        content_calls = {"n": 0}
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, url: str, frame: object) -> None:
+                self.status = status
+                self.headers = {"content-type": "text/html"}
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self._listeners: list[object] = []
+                self.url = "https://example.com/bounded"
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 30000) -> object:
+                for fn in self._listeners:
+                    fn(FakeResponse(200, url, self.main_frame))  # type: ignore[operator]
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+            def content(self) -> str:
+                content_calls["n"] += 1
+                if content_calls["n"] == 1:
+                    return "<html><body><h1>Rescued Once</h1>" + ("data " * 60) + "</body></html>"
+                raise TimeoutError("second DOM read timed out")
+
+            def title(self) -> str:
+                return "Bounded Title"
+
+        res = navigate_and_capture_playwright_sync(
+            FakePage(),
+            ScrapeRequest(url="https://example.com/bounded", timeout_ms=5000),
+        )
+        self.assertEqual(res.http_status, 200)
+        self.assertEqual(res.title, "Bounded Title")
+        self.assertIn("Rescued Once", res.html)
+        self.assertEqual(content_calls["n"], 1)
+
+    def test_scrapling_worker_rescues_domcontentloaded_on_load_timeout(self) -> None:
+        import importlib.util
+        import os
+        import sys
+        import types
+
+        # Stub scrapling.fetchers.StealthySession to simulate HTTP 200 + domcontentloaded
+        # followed by Page.goto load timeout before page_action runs.
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, url: str, frame: object) -> None:
+                self.status = status
+                self.headers = {"content-type": "text/html; charset=utf-8"}
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class FakePage:
+            def __init__(self, url: str) -> None:
+                self.main_frame = FakeFrame()
+                self.url = url
+                self._listeners: dict[str, list[object]] = {}
+                self.emit_during_title = False
+
+            def on(self, event: str, fn: object) -> None:
+                self._listeners.setdefault(event, []).append(fn)
+
+            def emit(self, event: str, *args: object) -> None:
+                for fn in self._listeners.get(event, []):
+                    fn(*args)  # type: ignore[operator]
+
+            def content(self) -> str:
+                return "<html><head><title>DCL Rescued</title></head><body><h1>Catalog</h1>" + ("item " * 60) + "</body></html>"
+
+            def title(self) -> str:
+                if self.emit_during_title:
+                    later = FakeResponse(403, "https://example.com/blocked", self.main_frame)
+                    later.headers = {"content-type": "text/html", "cf-mitigated": "challenge"}
+                    self.emit("response", later)
+                return "DCL Rescued"
+
+        mode = {"case": "dcl_then_later_nav"}
+
+        class FakeStealthySession:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def __enter__(self) -> "FakeStealthySession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def fetch(self, url: str, timeout: int = 30000) -> object:
+                assert self.kwargs.get("retries") == 1
+                page = FakePage(url)
+                page_setup = self.kwargs.get("page_setup")
+                if callable(page_setup):
+                    page_setup(page)
+                if mode["case"] == "dcl_then_later_nav":
+                    page.emit("response", FakeResponse(200, url, page.main_frame))
+                    page.emit("domcontentloaded")
+                    # A subsequent navigation 403 must NOT overwrite the snapshot's 200 metadata.
+                    later = FakeResponse(403, "https://example.com/blocked", page.main_frame)
+                    later.headers = {"content-type": "text/html", "cf-mitigated": "challenge"}
+                    page.emit("response", later)
+                elif mode["case"] == "nav_during_title":
+                    page.emit_during_title = True
+                    page.emit("response", FakeResponse(200, url, page.main_frame))
+                    page.emit("domcontentloaded")
+                elif mode["case"] == "blank_url":
+                    page.url = "about:blank"
+                    page.emit("response", FakeResponse(200, "", page.main_frame))
+                    page.emit("domcontentloaded")
+                elif mode["case"] == "resp_without_dcl":
+                    page.emit("response", FakeResponse(200, url, page.main_frame))
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+        fake_scrapling = types.ModuleType("scrapling")
+        fake_fetchers = types.ModuleType("scrapling.fetchers")
+        fake_fetchers.StealthySession = FakeStealthySession  # type: ignore[attr-defined]
+        prev_scrapling = sys.modules.get("scrapling")
+        prev_fetchers = sys.modules.get("scrapling.fetchers")
+        sys.modules["scrapling"] = fake_scrapling
+        sys.modules["scrapling.fetchers"] = fake_fetchers
+        try:
+            scrapling_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "scrapling",
+                "app.py",
+            )
+            spec = importlib.util.spec_from_file_location("_test_scrapling_app", scrapling_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            res = mod._scrape_in_worker(ScrapeRequest(url="https://example.com/slow-asset", timeout_ms=5000))
+            self.assertEqual(res.http_status, 200)
+            self.assertNotIn("cf-mitigated", res.headers_subset)
+            self.assertEqual(res.title, "DCL Rescued")
+            self.assertIn("Catalog", res.html)
+
+            # A later 403 arriving mid-snapshot (during page.title()) must abort the snapshot
+            # rather than pairing earlier HTML with the later 403 status/headers.
+            mode["case"] = "nav_during_title"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/racy", timeout_ms=5000))
+
+            # Snapshot with blank/missing URL must NOT substitute req.url to pass validation.
+            mode["case"] = "blank_url"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/blank", timeout_ms=5000))
+
+            # HTTP 200 without domcontentloaded snapshot must preserve TimeoutError.
+            mode["case"] = "resp_without_dcl"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/no-dcl", timeout_ms=5000))
+
+            mode["case"] = "dead"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/dead", timeout_ms=5000))
+        finally:
+            if prev_scrapling is None:
+                sys.modules.pop("scrapling", None)
+            else:
+                sys.modules["scrapling"] = prev_scrapling
+            if prev_fetchers is None:
+                sys.modules.pop("scrapling.fetchers", None)
+            else:
+                sys.modules["scrapling.fetchers"] = prev_fetchers
+
 
 if __name__ == "__main__":
     unittest.main()

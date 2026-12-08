@@ -2,29 +2,98 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from typing import Any
 
-from scrapling.fetchers import StealthyFetcher
+from scrapling.fetchers import StealthySession
 
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
     attach_main_frame_response_tracker,
     filter_headers_subset,
+    is_timeout_error,
     navigate_and_capture_playwright_sync,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
-    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
     tracker_holder: dict[str, Any] = {"tracker": None}
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
+    dcl_snapshot: dict[str, Any] = {
+        "html": "",
+        "title": "",
+        "url": "",
+        "status": 0,
+        "headers": {},
+    }
 
     def page_setup(page: Any) -> None:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
+
+        def _on_domcontentloaded(*_args: Any) -> None:
+            # Snapshot response metadata BEFORE reading DOM/title and verify nav_seq
+            # did not advance mid-read so HTML and status/headers always match the
+            # exact same navigation.
+            try:
+                if time.monotonic() >= deadline:
+                    return
+                tracker = tracker_holder.get("tracker") or {}
+                nav_seq_before = int(tracker.get("nav_seq") or 0)
+                snap_status = int(tracker.get("status") or 0)
+                raw_headers = tracker.get("headers")
+                snap_headers = dict(raw_headers) if isinstance(raw_headers, dict) else {}
+                snap_tracker_url = str(tracker.get("url") or "")
+
+                html = str(page.content() or "")
+                if not html:
+                    return
+                title = ""
+                try:
+                    title = str(page.title() or "")
+                except Exception:
+                    title = ""
+                cur_url = ""
+                try:
+                    cur_url = str(page.url or "")
+                except Exception:
+                    cur_url = ""
+                if int(tracker.get("nav_seq") or 0) != nav_seq_before:
+                    return
+                resolved_url = cur_url if cur_url and cur_url != "about:blank" else snap_tracker_url
+                if not resolved_url or resolved_url == "about:blank":
+                    return
+                dcl_snapshot["html"] = html
+                dcl_snapshot["title"] = title
+                dcl_snapshot["url"] = resolved_url
+                dcl_snapshot["status"] = snap_status
+                dcl_snapshot["headers"] = snap_headers
+            except Exception:
+                pass
+
+        if hasattr(page, "on"):
+            page.on("domcontentloaded", _on_domcontentloaded)
+
+        rem_setup_ms = int((deadline - time.monotonic()) * 1000)
+        if rem_setup_ms > 0:
+            if hasattr(page, "set_default_navigation_timeout"):
+                try:
+                    page.set_default_navigation_timeout(rem_setup_ms)
+                except Exception:
+                    pass
+            if hasattr(page, "set_default_timeout"):
+                try:
+                    page.set_default_timeout(rem_setup_ms)
+                except Exception:
+                    pass
 
     def page_action(page: Any) -> Any:
         try:
@@ -40,20 +109,49 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         return page
 
     # Avoid hard network_idle=True (which hangs indefinitely on sites with continuous
-    # beacons/analytics and leaks Chromium processes); perform best-effort settle +
-    # bounded challenge settle inside page_action instead.
-    fetch_kwargs: dict[str, Any] = {
+    # beacons/analytics and leaks Chromium processes). Disable Scrapling's built-in
+    # multi-attempt retries (retries=1) and compute fetch timeout AFTER browser startup
+    # so navigation never consumes teardown grace past the caller's deadline.
+    session_kwargs: dict[str, Any] = {
         "headless": True,
         "network_idle": False,
-        "timeout": req.timeout_ms,
+        "retries": 1,
         "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
         "page_setup": page_setup,
         "page_action": page_action,
     }
     if req.proxy_url:
-        fetch_kwargs["proxy"] = req.proxy_url
+        session_kwargs["proxy"] = req.proxy_url
 
-    response = StealthyFetcher.fetch(req.url, **fetch_kwargs)
+    response = None
+    try:
+        with StealthySession(**session_kwargs) as session:
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
+            response = session.fetch(req.url, timeout=rem_ms)
+    except Exception as exc:
+        if not is_timeout_error(exc):
+            raise
+        rescued_html = str(dcl_snapshot["html"] or "")
+        rescued_url = str(dcl_snapshot["url"] or "")
+        rescued_status = int(dcl_snapshot["status"] or 0)
+        if len(rescued_html) >= 200 and rescued_url not in ("", "about:blank"):
+            headers_subset = filter_headers_subset(dcl_snapshot["headers"], req.proxy_url)
+            content_type = headers_subset.get("content-type", "")
+            if not content_type:
+                content_type = "text/html; charset=utf-8"
+            return ScrapeResult(
+                http_status=rescued_status,
+                final_url=rescued_url,
+                title=str(dcl_snapshot["title"] or ""),
+                content_type=content_type,
+                body_bytes=len(rescued_html.encode("utf-8", errors="replace")),
+                headers_subset=headers_subset,
+                html=rescued_html,
+                screenshot_bytes=None,
+            )
+        raise
 
     # Prefer the settled final-response capture from page_action when available.
     if captured_result["result"] is not None:
@@ -67,6 +165,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             if not res.content_type:
                 res.content_type = res.headers_subset.get("content-type", "")
         return res
+
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
 
     raw_body = getattr(response, "body", b"") or b""
     if isinstance(raw_body, str):
@@ -89,5 +190,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     )
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    # Run each StealthyFetcher scrape in an isolated session process group so a
+    # hung browser/driver close cannot deadlock the container's concurrency-1 lock.
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="scrapling",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("scrapling", scrape, supports_screenshots=True, tool_version=resolve_package_version("scrapling"))

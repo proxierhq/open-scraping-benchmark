@@ -625,6 +625,130 @@ test("navigateAndCapturePlaywright tracks final main-frame response across chall
   assert.match(res.html, /Real Product/);
 });
 
+test("navigateAndCapturePlaywright reserves capture budget from goto and rescues loaded DOM on load timeout", async () => {
+  const { navigateAndCapturePlaywright } = await import("./node_runtime.mjs");
+  const mainFrame = { id: "main" };
+  const listeners = [];
+  let seenGotoTimeout = 0;
+  let networkIdleCalled = false;
+
+  const fakePage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/slow-pixel",
+    on: (ev, fn) => {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto(url, opts) {
+      seenGotoTimeout = opts.timeout;
+      const resp = {
+        status: () => 200,
+        headers: () => ({ "content-type": "text/html" }),
+        url: () => url,
+        frame: () => mainFrame,
+        request: () => ({ isNavigationRequest: () => true }),
+      };
+      for (const fn of listeners) fn(resp);
+      throw new Error(`TimeoutError: page.goto: Timeout ${opts.timeout}ms exceeded.`);
+    },
+    async waitForLoadState(state) {
+      if (state === "networkidle") networkIdleCalled = true;
+    },
+    async content() {
+      return `<html><head><title>Rescued</title></head><body><h1>Catalog</h1>${"item ".repeat(60)}</body></html>`;
+    },
+    async title() {
+      return "Rescued";
+    },
+  };
+
+  const res = await navigateAndCapturePlaywright(fakePage, {
+    url: "https://example.com/slow-pixel",
+    proxy_url: "",
+    timeout_ms: 30000,
+    capture_screenshot: false,
+  });
+  assert.equal(res.http_status, 200);
+  assert.equal(res.title, "Rescued");
+  assert.equal(networkIdleCalled, false);
+  assert.ok(seenGotoTimeout <= 26500 && seenGotoTimeout >= 24000, `unexpected gotoTimeout=${seenGotoTimeout}`);
+
+  // With only 40ms remaining, title read and navigation never overrun the deadline.
+  const t0 = Date.now();
+  const tightPage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/tight",
+    on: () => {},
+    async content() {
+      return "<html><body>ok</body></html>";
+    },
+    async title() {
+      await new Promise((r) => setTimeout(r, 400));
+      return "Late Title";
+    },
+  };
+  const tightRes = await navigateAndCapturePlaywright(
+    tightPage,
+    { url: "https://example.com/tight", proxy_url: "", timeout_ms: 1000, capture_screenshot: false },
+    { skipGoto: true, deadlineMs: Date.now() + 45 },
+  );
+  assert.equal(tightRes.title, "");
+  assert.ok(Date.now() - t0 < 160, `title read overran tight deadline: ${Date.now() - t0}ms`);
+
+  // With only 10ms remaining, safePageContent must time out rather than waiting for a 50ms floor.
+  const { safePageContent } = await import("./node_runtime.mjs");
+  const slowContentPage = {
+    async content() {
+      await new Promise((r) => setTimeout(r, 45));
+      return "<html>late</html>";
+    },
+  };
+  await assert.rejects(
+    () => safePageContent(slowContentPage, 1, Date.now() + 10),
+    (err) => err && err.name === "TimeoutError",
+  );
+
+  // Goto timeout fallback must reuse already-captured partialHtml without failing on a second read.
+  let contentReads = 0;
+  const oncePage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/once",
+    on: (ev, fn) => {
+      if (ev === "response") {
+        oncePage._fn = fn;
+      }
+    },
+    async goto(url, opts) {
+      oncePage._fn?.({
+        status: () => 200,
+        headers: () => ({ "content-type": "text/html" }),
+        url: () => url,
+        frame: () => mainFrame,
+        request: () => ({ isNavigationRequest: () => true }),
+      });
+      throw new Error(`TimeoutError: page.goto: Timeout ${opts.timeout}ms exceeded.`);
+    },
+    async content() {
+      contentReads += 1;
+      if (contentReads === 1) {
+        return `<html><head><title>Once</title></head><body><h1>First Read</h1>${"x ".repeat(120)}</body></html>`;
+      }
+      throw new Error("TimeoutError: second read timed out");
+    },
+    async title() {
+      return "Once";
+    },
+  };
+  const onceRes = await navigateAndCapturePlaywright(oncePage, {
+    url: "https://example.com/once",
+    proxy_url: "",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(onceRes.http_status, 200);
+  assert.equal(contentReads, 1);
+  assert.match(onceRes.html, /First Read/);
+});
+
 test("firecrawl captured-error branch still fails closed when proxy gateway saw zero forwarded requests", async () => {
   const { createFirecrawlScrapeFn } = await import("../firecrawl/app.mjs");
   const fakeGateway = {
