@@ -233,6 +233,7 @@ export function createFirecrawlScrapeFn({
         timeout: sidecarTimeoutMs,
       };
 
+      const startedAt = Date.now();
       let res = await callFirecrawl(
         endpoint,
         baseBody,
@@ -241,23 +242,46 @@ export function createFirecrawlScrapeFn({
         fetchImpl,
       );
 
-      // Only retry without screenshot when Firecrawl appears to have rejected the
-      // screenshot format itself (not on target HTTP 403/429/503 blocks or timeouts).
+      // Retry without screenshot only when self-hosted Firecrawl rejected the
+      // screenshot format before issuing any upstream request (either 400/422/
+      // "screenshot", or HTTP 500 SCRAPE_ALL_ENGINES_FAILED with "Engines tried: []"),
+      // and only while positive scrape budget remains. Never retry on target HTTP
+      // blocks, timeouts, or once any proxied request has been forwarded (or when
+      // an external proxy gateway cannot verify zero forwarded egress).
       const initialErrText = String(res.json?.error || "").toLowerCase();
       const initialMetaStatus = Number(res.json?.data?.metadata?.statusCode || 0);
       const isTimeoutErr = initialErrText.includes("timed out") || initialErrText.includes("timeout");
+      const hasVerifiedZeroEgress =
+        !requestedProxy ||
+        (gatewaySession !== null &&
+          typeof gatewaySession.getObservedRequests === "function" &&
+          gatewaySession.getObservedRequests() === 0 &&
+          gatewaySession.getForwardedRequests() === 0);
+      const noEnginesTried =
+        res.status === 500 &&
+        res.json?.code === "SCRAPE_ALL_ENGINES_FAILED" &&
+        initialErrText.includes("engines tried: []");
+      const elapsedMs = Date.now() - startedAt;
+      const retrySidecarTimeoutMs = sidecarTimeoutMs - elapsedMs;
+      const retryClientAbortMs = clientAbortMs - elapsedMs;
       if (
         req.capture_screenshot &&
         (!res.ok || !res.json?.success) &&
         !isTimeoutErr &&
         initialMetaStatus === 0 &&
-        (initialErrText.includes("screenshot") || res.status === 400 || res.status === 422)
+        hasVerifiedZeroEgress &&
+        retrySidecarTimeoutMs > 0 &&
+        retryClientAbortMs > 0 &&
+        (initialErrText.includes("screenshot") ||
+          noEnginesTried ||
+          res.status === 400 ||
+          res.status === 422)
       ) {
         res = await callFirecrawl(
           endpoint,
-          { url: req.url, formats: ["html"], timeout: sidecarTimeoutMs },
+          { url: req.url, formats: ["html"], timeout: retrySidecarTimeoutMs },
           requestHeaders,
-          clientAbortMs,
+          retryClientAbortMs,
           fetchImpl,
         );
       }
