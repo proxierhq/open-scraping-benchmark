@@ -756,8 +756,31 @@ func (r *Runner) executeAttempt(
 	resp, scrapeErr := r.adapterClient.Scrape(ctx, baseURL, scrapeReq)
 	elapsedMS := int(time.Since(start).Milliseconds())
 
-	if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok && adapterProxyURL != "" {
-		if infraErr := checker.SessionInfraError(adapterProxyURL); infraErr != nil {
+	if adapterProxyURL != "" && r.liveEgressProxy != nil {
+		var infraErr error
+		if targetChecker, ok := r.liveEgressProxy.(interface {
+			SessionInfraErrorForTarget(string, string, ...string) error
+		}); ok {
+			targetHosts := []string{target.Domain}
+			if parsedDisp, err := url.Parse(dispatchURL); err == nil && parsedDisp.Hostname() != "" {
+				targetHosts = append(targetHosts, parsedDisp.Hostname())
+			}
+			if resp != nil && strings.TrimSpace(resp.FinalURL) != "" {
+				if parsedFinal, err := url.Parse(strings.TrimSpace(resp.FinalURL)); err == nil && parsedFinal.Hostname() != "" {
+					targetHosts = append(targetHosts, parsedFinal.Hostname())
+				}
+			}
+			failedErrText := ""
+			if scrapeErr != nil {
+				failedErrText = scrapeErr.Error()
+			} else if resp != nil && strings.TrimSpace(resp.ErrorKind) != "" {
+				failedErrText = resp.ErrorMessage
+			}
+			infraErr = targetChecker.SessionInfraErrorForTarget(adapterProxyURL, failedErrText, targetHosts...)
+		} else if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok {
+			infraErr = checker.SessionInfraError(adapterProxyURL)
+		}
+		if infraErr != nil {
 			return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
 		}
 	}

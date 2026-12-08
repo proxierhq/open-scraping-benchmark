@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -1182,5 +1183,44 @@ func TestEgressProxyReturns503AndRecordsInfraErrorOnRedirectDNSTimeout(t *testin
 	infraErr := proxySrv.SessionInfraError(sessionProxyURL)
 	if !errors.Is(infraErr, ssrf.ErrDNSResolutionFailed) {
 		t.Fatalf("SessionInfraError = %v, want wrapped ssrf.ErrDNSResolutionFailed", infraErr)
+	}
+}
+
+func TestIsDNSInfraErrorIgnoresClientCancelAndNXDOMAIN(t *testing.T) {
+	liveCtx := context.Background()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// 1. Client-canceled DNS lookup (e.g. browser closed subresource socket) -> NOT infra error.
+	cancelErr := fmt.Errorf("%w: %w", ssrf.ErrDNSResolutionFailed, &net.DNSError{
+		Err:  context.Canceled.Error(),
+		Name: "token.awswaf.com",
+	})
+	if isDNSInfraError(canceledCtx, cancelErr) {
+		t.Fatal("expected canceled request context DNS error to be ignored as non-infra")
+	}
+	wrappedCancelErr := fmt.Errorf("%w: %w", ssrf.ErrDNSResolutionFailed, context.Canceled)
+	if isDNSInfraError(liveCtx, wrappedCancelErr) {
+		t.Fatal("expected wrapped context.Canceled DNS error to be ignored as non-infra")
+	}
+
+	// 2. Authoritative NXDOMAIN -> resolver is healthy, NOT infra error.
+	nxErr := fmt.Errorf("%w: %w", ssrf.ErrDNSResolutionFailed, &net.DNSError{
+		Err:        "no such host",
+		Name:       "dead-tracker.example.com",
+		IsNotFound: true,
+	})
+	if isDNSInfraError(liveCtx, nxErr) {
+		t.Fatal("expected authoritative NXDOMAIN to be ignored as non-infra")
+	}
+
+	// 3. Genuine resolver timeout on live context -> IS infra error.
+	timeoutErr := fmt.Errorf("%w: %w", ssrf.ErrDNSResolutionFailed, &net.DNSError{
+		Err:       "i/o timeout",
+		Name:      "example.com",
+		IsTimeout: true,
+	})
+	if !isDNSInfraError(liveCtx, timeoutErr) {
+		t.Fatal("expected genuine DNS timeout on live context to be recorded as infra error")
 	}
 }

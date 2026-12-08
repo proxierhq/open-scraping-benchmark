@@ -25,11 +25,11 @@ COPY lightpanda/package.json /app/package.json
 RUN npm install --omit=dev
 
 COPY _shared/node_runtime.mjs /app/_shared/node_runtime.mjs
-COPY lightpanda/app.mjs /app/app.mjs
+COPY lightpanda/app.mjs /app/lightpanda/app.mjs
 
 RUN chown -R node:node /app
 
 USER node
 EXPOSE 8090
 
-ENTRYPOINT ["node", "/app/app.mjs"]
+ENTRYPOINT ["node", "/app/lightpanda/app.mjs"]

@@ -1633,6 +1633,431 @@ func TestRunnerDailyRunSSRFBlocklistAndEgressProxyEnforcement(t *testing.T) {
 			t.Fatalf("persisted attempts = %d (%+v), want 0 on egress DNS outage", len(store.attempts), store.attempts)
 		}
 	})
+
+	t.Run("subresource DNS timeout on otherwise loaded HTTP 200 page does not abort daily run", func(t *testing.T) {
+		timeoutErr := &net.DNSError{Err: "i/o timeout", Name: "tracker.example.net", IsTimeout: true}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: mixedResolver{
+				ips: map[string][]net.IPAddr{
+					"start.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+				errs: map[string]error{
+					"tracker.example.net": timeoutErr,
+				},
+			},
+		})
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><head><title>Real Page</title></head><body>" + strings.Repeat("Article content loaded cleanly. ", 15) + "</body></html>"))
+		}))
+		defer originSrv.Close()
+		originAddr := strings.TrimPrefix(originSrv.URL, "http://")
+
+		egressSrv, err := egressproxy.NewServer(egressproxy.Options{
+			Validator: validator,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:80" {
+					return (&net.Dialer{}).DialContext(ctx, network, originAddr)
+				}
+				return nil, errors.New("unexpected dial: " + addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+			t.Fatalf("egressproxy.Start: %v", err)
+		}
+		defer func() { _ = egressSrv.Close(context.Background()) }()
+
+		// Adapter loads primary page (200) while a background subresource hits DNS timeout (503).
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			parsedProxy, _ := url.Parse(req.ProxyURL)
+			hc := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+			}
+			// Background third-party tracker fails DNS -> 503 recorded in session infra error.
+			if subResp, err := hc.Get("http://tracker.example.net/pixel.js"); err == nil {
+				_ = subResp.Body.Close()
+			}
+			// Primary target succeeds with HTTP 200.
+			resp, err := hc.Get(req.URL)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        resp.StatusCode,
+				FinalURL:          req.URL,
+				Title:             "Real Page",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         int64(len(bodyBytes)),
+				VisibleTextSample: strings.Repeat("Article content loaded cleanly. ", 15),
+				TimingMS:          30,
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "cccccccc-dddd-eeee-ffff-111111111111"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "UK (London)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "start.example.com", URL: "http://start.example.com/page", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			Validator:       validator,
+			LiveEgressProxy: egressSrv,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		if err := r.ExecuteRun(context.Background(), runID); err != nil {
+			t.Fatalf("ExecuteRun unexpectedly failed on background subresource DNS timeout: %v", err)
+		}
+		if len(store.attempts) != 1 || store.attempts[0].Verdict != "pass" {
+			t.Fatalf("attempts = %+v, want 1 pass attempt", store.attempts)
+		}
+	})
+
+	t.Run("subresource DNS timeout does not abort daily run when origin returns genuine HTTP 503 challenge", func(t *testing.T) {
+		timeoutErr := &net.DNSError{Err: "i/o timeout", Name: "tracker.example.net", IsTimeout: true}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: mixedResolver{
+				ips: map[string][]net.IPAddr{
+					"challenge.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+				errs: map[string]error{
+					"tracker.example.net": timeoutErr,
+				},
+			},
+		})
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Server", "cloudflare")
+			w.Header().Set("CF-Mitigated", "challenge")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<html><head><title>Just a moment...</title></head><body>Checking if the site connection is secure. Cloudflare Ray ID: abc123</body></html>"))
+		}))
+		defer originSrv.Close()
+		originAddr := strings.TrimPrefix(originSrv.URL, "http://")
+
+		egressSrv, err := egressproxy.NewServer(egressproxy.Options{
+			Validator: validator,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:80" {
+					return (&net.Dialer{}).DialContext(ctx, network, originAddr)
+				}
+				return nil, errors.New("unexpected dial: " + addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+			t.Fatalf("egressproxy.Start: %v", err)
+		}
+		defer func() { _ = egressSrv.Close(context.Background()) }()
+
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			parsedProxy, _ := url.Parse(req.ProxyURL)
+			hc := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+			}
+			// Third-party tracker hits DNS timeout (503).
+			if subResp, err := hc.Get("http://tracker.example.net/pixel.js"); err == nil {
+				_ = subResp.Body.Close()
+			}
+			// Origin itself returns genuine Cloudflare 503 challenge.
+			resp, err := hc.Get(req.URL)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        resp.StatusCode,
+				FinalURL:          req.URL,
+				Title:             "Just a moment...",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         int64(len(bodyBytes)),
+				VisibleTextSample: "Checking if the site connection is secure. Cloudflare Ray ID: abc123",
+				HeadersSubset: map[string]string{
+					"server":       "cloudflare",
+					"cf-mitigated": "challenge",
+				},
+				TimingMS: 35,
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "dddddddd-eeee-ffff-1111-222222222222"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "UK (London)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "challenge.example.com", URL: "http://challenge.example.com/", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			Validator:       validator,
+			LiveEgressProxy: egressSrv,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		if err := r.ExecuteRun(context.Background(), runID); err != nil {
+			t.Fatalf("ExecuteRun unexpectedly aborted on origin 503 with unrelated subresource DNS timeout: %v", err)
+		}
+		if len(store.attempts) != 1 || store.attempts[0].Verdict != "blocked" {
+			t.Fatalf("attempts = %+v, want 1 blocked attempt", store.attempts)
+		}
+	})
+
+	t.Run("third-party HTTP redirect DNS timeout does not abort daily run on origin HTTP 503", func(t *testing.T) {
+		timeoutErr := &net.DNSError{Err: "i/o timeout", Name: "dead-hop.example.net", IsTimeout: true}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: mixedResolver{
+				ips: map[string][]net.IPAddr{
+					"challenge.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+					"tracker.example.net":   {{IP: net.ParseIP("93.184.216.35")}},
+				},
+				errs: map[string]error{
+					"dead-hop.example.net": timeoutErr,
+				},
+			},
+		})
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.EqualFold(r.Host, "tracker.example.net") {
+				http.Redirect(w, r, "http://dead-hop.example.net/pixel.js", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Server", "cloudflare")
+			w.Header().Set("CF-Mitigated", "challenge")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<html><head><title>Just a moment...</title></head><body>Checking if the site connection is secure. Cloudflare Ray ID: abc123</body></html>"))
+		}))
+		defer originSrv.Close()
+		originAddr := strings.TrimPrefix(originSrv.URL, "http://")
+
+		egressSrv, err := egressproxy.NewServer(egressproxy.Options{
+			Validator: validator,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:80" || addr == "93.184.216.35:80" {
+					return (&net.Dialer{}).DialContext(ctx, network, originAddr)
+				}
+				return nil, errors.New("unexpected dial: " + addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+			t.Fatalf("egressproxy.Start: %v", err)
+		}
+		defer func() { _ = egressSrv.Close(context.Background()) }()
+
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			parsedProxy, _ := url.Parse(req.ProxyURL)
+			hc := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			// Third-party tracker redirects to dead-hop.example.net -> proxy returns 503 on redirect DNS timeout.
+			if subResp, err := hc.Get("http://tracker.example.net/pixel.js"); err == nil {
+				_ = subResp.Body.Close()
+			}
+			// Origin returns genuine Cloudflare 503 challenge.
+			resp, err := hc.Get(req.URL)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        resp.StatusCode,
+				FinalURL:          req.URL,
+				Title:             "Just a moment...",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         int64(len(bodyBytes)),
+				VisibleTextSample: "Checking if the site connection is secure. Cloudflare Ray ID: abc123",
+				HeadersSubset: map[string]string{
+					"server":       "cloudflare",
+					"cf-mitigated": "challenge",
+				},
+				TimingMS: 35,
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "eeeeeeee-ffff-1111-2222-333333333333"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "UK (London)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "challenge.example.com", URL: "http://challenge.example.com/", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			Validator:       validator,
+			LiveEgressProxy: egressSrv,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		if err := r.ExecuteRun(context.Background(), runID); err != nil {
+			t.Fatalf("ExecuteRun unexpectedly aborted on third-party redirect DNS timeout: %v", err)
+		}
+		if len(store.attempts) != 1 || store.attempts[0].Verdict != "blocked" {
+			t.Fatalf("attempts = %+v, want 1 blocked attempt", store.attempts)
+		}
+	})
+
+	t.Run("cross-host HTTPS redirect CONNECT DNS outage triggers retry even when adapter reports initial final_url", func(t *testing.T) {
+		timeoutErr := &net.DNSError{Err: "i/o timeout", Name: "dest.example.net", IsTimeout: true}
+		validator := ssrf.NewValidator(ssrf.ValidatorOptions{
+			Resolver: mixedResolver{
+				ips: map[string][]net.IPAddr{
+					"start.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+				},
+				errs: map[string]error{
+					"dest.example.net": timeoutErr,
+				},
+			},
+		})
+
+		egressSrv, err := egressproxy.NewServer(egressproxy.Options{
+			Validator: validator,
+		})
+		if err != nil {
+			t.Fatalf("egressproxy.NewServer: %v", err)
+		}
+		if _, err := egressSrv.Start("127.0.0.1:0"); err != nil {
+			t.Fatalf("egressproxy.Start: %v", err)
+		}
+		defer func() { _ = egressSrv.Close(context.Background()) }()
+
+		adapterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req adapter.ScrapeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			parsedProxy, _ := url.Parse(req.ProxyURL)
+			hc := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+			}
+			// Simulate browser following HTTPS redirect to dest.example.net -> CONNECT hits DNS timeout.
+			_, _ = hc.Get("https://dest.example.net/landing")
+			// Shared Node runtime returns original request URL as final_url alongside navigation error.
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:   0,
+				FinalURL:     req.URL,
+				ErrorKind:    "network_error",
+				ErrorMessage: "net::ERR_TUNNEL_CONNECTION_FAILED at https://dest.example.net/landing",
+				TimingMS:     40,
+			})
+		}))
+		defer adapterSrv.Close()
+
+		store := newMemRunStore()
+		runID := "ffffffff-1111-2222-3333-444444444444"
+		store.runs[runID] = &db.Run{
+			ID:             runID,
+			RunType:        "daily",
+			Status:         "queued",
+			RunnerLocation: "UK (London)",
+			JudgeMode:      "none",
+		}
+		store.contenders = []db.Contender{
+			{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+		}
+		store.targets = []db.Target{
+			{ID: 1, Domain: "start.example.com", URL: "https://start.example.com/", Enabled: true},
+		}
+
+		r, err := New(Options{
+			Store:           store,
+			AdapterClient:   adapter.NewClient(nil),
+			AdapterURL:      func(db.Contender) string { return adapterSrv.URL },
+			Validator:       validator,
+			LiveEgressProxy: egressSrv,
+			VerdictEngine:   verdict.NewEngine(nil),
+			RunnerMode:      "mock",
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		execErr := r.ExecuteRun(context.Background(), runID)
+		if !errors.Is(execErr, ssrf.ErrDNSResolutionFailed) {
+			t.Fatalf("ExecuteRun error = %v, want wrapped ssrf.ErrDNSResolutionFailed", execErr)
+		}
+		if len(store.attempts) != 0 {
+			t.Fatalf("persisted attempts = %d, want 0 on cross-host HTTPS redirect DNS outage", len(store.attempts))
+		}
+	})
 }
 
 type mixedResolver struct {
