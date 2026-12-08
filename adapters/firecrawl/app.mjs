@@ -252,7 +252,11 @@ export function createFirecrawlScrapeFn({
       const initialMetaStatus = Number(res.json?.data?.metadata?.statusCode || 0);
       const isTimeoutErr = initialErrText.includes("timed out") || initialErrText.includes("timeout");
       const hasVerifiedZeroEgress =
-        !requestedProxy || (gatewaySession !== null && gatewaySession.getForwardedRequests() === 0);
+        !requestedProxy ||
+        (gatewaySession !== null &&
+          typeof gatewaySession.getObservedRequests === "function" &&
+          gatewaySession.getObservedRequests() === 0 &&
+          gatewaySession.getForwardedRequests() === 0);
       const noEnginesTried =
         res.status === 500 &&
         res.json?.code === "SCRAPE_ALL_ENGINES_FAILED" &&

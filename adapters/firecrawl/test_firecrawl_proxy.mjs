@@ -1327,6 +1327,54 @@ test("firecrawl retries with html-only when self-hosted engine selection returns
     });
     assert.equal(outExpired.error_kind, "scrape_error");
     assert.equal(seenExpired.length, 1);
+
+    // HTTP 503 from upstream leaves forwardedRequests at 0, so observedRequests > 0 must block retry.
+    let upstream503Hits = 0;
+    const upstream503 = http.createServer((_req, res) => {
+      upstream503Hits += 1;
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("service unavailable");
+    });
+    const up503Addr = await listenServer(upstream503);
+    try {
+      const seen503 = [];
+      const scrape503 = createFirecrawlScrapeFn({
+        apiUrl: "http://firecrawl-api:3002",
+        proxyGateway: gw,
+        fetchImpl: async (_url, opts) => {
+          const body = JSON.parse(opts.body);
+          seen503.push(body);
+          await sendProxyHttpGet({
+            proxyHost: gwAddr.host,
+            proxyPort: gwAddr.port,
+            targetUrl: body.url,
+          });
+          return {
+            ok: false,
+            status: 500,
+            text: async () =>
+              JSON.stringify({
+                success: false,
+                code: "SCRAPE_ALL_ENGINES_FAILED",
+                error: "All scraping engines failed to retrieve content from this URL. Engines tried: [].",
+              }),
+          };
+        },
+        postCompleteQuietMs: 0,
+        abortDrainQuietMs: 0,
+      });
+      const out503 = await scrape503({
+        url: "http://example.com/upstream-503",
+        proxy_url: `http://u7:p7@127.0.0.1:${up503Addr.port}`,
+        timeout_ms: 10000,
+        capture_screenshot: true,
+      });
+      assert.equal(out503.error_kind, "scrape_error");
+      assert.equal(seen503.length, 1);
+      assert.equal(upstream503Hits, 1);
+    } finally {
+      await closeServer(upstream503);
+    }
   } finally {
     await gw.close();
     await closeServer(upstreamProxy);
