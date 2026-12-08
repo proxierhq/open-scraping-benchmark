@@ -405,7 +405,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	if ddVal, hasDD := headers["x-datadome"]; hasDD {
 		if input.HTTPStatus == 401 || input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 ||
 			containsAny(ddVal, "block", "captcha", "interstitial") ||
-			containsAny(combined, "datadome", "captcha", "access denied", "blocked", "verify you are human") ||
+			(isChallengeSized && containsAny(combined, "datadome", "captcha", "access denied", "blocked", "verify you are human")) ||
 			uncappedRunes < minHTMLPassRunes {
 			return "waf_datadome_interstitial", true
 		}
@@ -448,7 +448,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	if hasHeaderPrefix(headers, "x-kpsdk") &&
 		(input.HTTPStatus == 401 || input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 ||
 			uncappedRunes < minHTMLPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minHTMLNoTitleBodyBytes) ||
-			containsAny(combined, "challenge", "verify", "blocked")) {
+			(isChallengeSized && containsAny(combined, "challenge", "verify", "blocked"))) {
 		return "waf_kasada_challenge", true
 	}
 	if strings.Contains(combined, "149e9513-01fa-4fb0-aad4-566afd725d1b") ||
