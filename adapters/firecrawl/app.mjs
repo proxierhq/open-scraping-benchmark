@@ -272,9 +272,18 @@ export function createFirecrawlScrapeFn({
             : "";
         const errStatusCode = Number(errMeta.statusCode || 0);
         // If Firecrawl captured an actual HTTP response (e.g. 403/429/503 WAF page),
-        // return it cleanly for verdict classification instead of reporting scrape_error.
+        // verify enforced proxy egress before returning it for verdict classification.
         if (errStatusCode > 0 && errHtml) {
           cleanSidecarCompletion = true;
+          if (gatewaySession && gatewaySession.getForwardedRequests() === 0) {
+            return {
+              http_status: 0,
+              final_url: req.url,
+              error_kind: "proxy_error",
+              error_message:
+                "firecrawl returned error response without upstream-accepted egress through enforced per-attempt proxy gateway",
+            };
+          }
           const errContentType = String(
             errMeta["content-type"] || errMeta.contentType || "text/html; charset=utf-8",
           );

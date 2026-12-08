@@ -11,7 +11,9 @@ import {
 } from "./_shared/node_runtime.mjs";
 
 async function scrape(req) {
-  const timeoutSecs = Math.max(5, Math.ceil(req.timeout_ms / 1000));
+  const timeoutMs = Math.max(5000, Number(req.timeout_ms) || 30000);
+  const deadlineMs = Date.now() + timeoutMs;
+  const timeoutSecs = Math.max(5, Math.ceil(timeoutMs / 1000));
   const memoryMbytes = Number.parseInt(process.env.CRAWLEE_MEMORY_MBYTES || "1800", 10) || 1800;
   const config = new Configuration({
     persistStorage: false,
@@ -59,6 +61,7 @@ async function scrape(req) {
           skipGoto: true,
           initialResponse: response,
           tracker,
+          deadlineMs,
         });
       },
       async failedRequestHandler({ page, response }, error) {
@@ -71,6 +74,7 @@ async function scrape(req) {
               skipGoto: true,
               initialResponse: response,
               tracker,
+              deadlineMs,
             });
             return;
           } catch {

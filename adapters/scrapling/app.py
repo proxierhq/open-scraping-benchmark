@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from scrapling.fetchers import StealthyFetcher
@@ -18,6 +19,7 @@ from _shared.py_runtime import (
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
+    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
     tracker_holder: dict[str, Any] = {"tracker": None}
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
 
@@ -31,6 +33,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 req,
                 skip_goto=True,
                 tracker=tracker_holder["tracker"],
+                deadline=deadline,
             )
         except Exception:
             captured_result["result"] = None

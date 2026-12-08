@@ -183,6 +183,7 @@ class _MinimalWS:
     def __init__(self, host: str, port: int, path: str, timeout: float = 5.0) -> None:
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._buf = bytearray()
+        self._fragments: list[bytes] = []
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         handshake = (
             f"GET {path} HTTP/1.1\r\n"
@@ -211,22 +212,20 @@ class _MinimalWS:
         except OSError:
             pass
 
-    def _read_exact(self, n: int, deadline: float) -> bytes:
-        while len(self._buf) < n:
+    def _fill_until(self, needed: int, deadline: float) -> None:
+        """Buffer incoming bytes until len(self._buf) >= needed without consuming partial data."""
+        while len(self._buf) < needed:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError("obscura WebSocket read timed out")
             self._sock.settimeout(min(1.0, max(0.05, rem)))
             try:
-                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+                chunk = self._sock.recv(max(4096, needed - len(self._buf)))
             except socket.timeout:
                 continue
             if not chunk:
                 raise ConnectionError("obscura WebSocket closed")
             self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
 
     def send_frame(self, opcode: int, payload: bytes) -> None:
         mask = os.urandom(4)
@@ -247,19 +246,30 @@ class _MinimalWS:
         self.send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
     def recv_json(self, deadline: float) -> dict[str, Any]:
-        fragments: list[bytes] = []
+        """Receive one complete JSON WebSocket message without losing framing on timeout."""
         while True:
-            hdr = self._read_exact(2, deadline)
-            fin = bool(hdr[0] & 0x80)
-            opcode = hdr[0] & 0x0F
-            masked = bool(hdr[1] & 0x80)
-            length = hdr[1] & 0x7F
+            self._fill_until(2, deadline)
+            fin = bool(self._buf[0] & 0x80)
+            opcode = self._buf[0] & 0x0F
+            masked = bool(self._buf[1] & 0x80)
+            length = self._buf[1] & 0x7F
+            offset = 2
             if length == 126:
-                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+                self._fill_until(offset + 2, deadline)
+                length = struct.unpack("!H", bytes(self._buf[offset : offset + 2]))[0]
+                offset += 2
             elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
-            mask_key = self._read_exact(4, deadline) if masked else b""
-            payload = self._read_exact(length, deadline) if length > 0 else b""
+                self._fill_until(offset + 8, deadline)
+                length = struct.unpack("!Q", bytes(self._buf[offset : offset + 8]))[0]
+                offset += 8
+            mask_len = 4 if masked else 0
+            total_frame = offset + mask_len + length
+            self._fill_until(total_frame, deadline)
+
+            # Complete frame is buffered; now consume atomically from self._buf.
+            mask_key = bytes(self._buf[offset : offset + mask_len]) if masked else b""
+            payload = bytes(self._buf[offset + mask_len : total_frame])
+            del self._buf[:total_frame]
             if masked:
                 payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
 
@@ -271,9 +281,11 @@ class _MinimalWS:
             if opcode == 0x8:  # Close
                 raise ConnectionError("obscura WebSocket closed by server")
             if opcode in (0x1, 0x2, 0x0):
-                fragments.append(payload)
+                self._fragments.append(payload)
                 if fin:
-                    return json.loads(b"".join(fragments).decode("utf-8", errors="replace"))
+                    full = b"".join(self._fragments)
+                    self._fragments.clear()
+                    return json.loads(full.decode("utf-8", errors="replace"))
 
 
 class _ObscuraCDPSession:
@@ -300,6 +312,13 @@ class _ObscuraCDPSession:
         if method == "Network.responseReceived":
             res_type = str(params.get("type") or "").lower()
             if res_type == "document":
+                frame_id = str(params.get("frameId") or "")
+                loader_id = str(params.get("loaderId") or "")
+                # Filter out iframe/subframe Document responses using main_frame_id when present.
+                if self.main_frame_id and frame_id and frame_id != self.main_frame_id:
+                    return
+                if self.main_frame_id and not frame_id and loader_id and loader_id.startswith("loader-blank-"):
+                    return
                 resp = params.get("response") or {}
                 status = int(resp.get("status") or 0)
                 if status > 0:
@@ -368,31 +387,37 @@ class _ObscuraCDPSession:
 
 
 def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
+    """Terminate the entire process group unconditionally so surviving children
+    never outlive a group leader that already exited."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    if proc.poll() is None:
         try:
-            proc.terminate()
-        except OSError:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
             pass
-    try:
-        proc.wait(timeout=2.0)
-        return
-    except subprocess.TimeoutExpired:
-        pass
+    else:
+        time.sleep(0.1)
+    # Always send SIGKILL to the process group to reap any surviving descendants.
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    if proc.poll() is None:
         try:
-            proc.kill()
-        except OSError:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
             pass
-    try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
@@ -426,6 +451,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         target_id = str(created.get("targetId") or "")
         if not target_id:
             raise RuntimeError("obscura Target.createTarget returned empty targetId")
+        cdp.main_frame_id = target_id
 
         attached = cdp.call(
             "Target.attachToTarget",
@@ -449,6 +475,8 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
         nav_deadline = max(time.monotonic() + 2.0, deadline - min(2.0, timeout_sec * 0.15))
         nav_res = cdp.call("Page.navigate", {"url": req.url}, deadline=nav_deadline)
+        if nav_res.get("frameId"):
+            cdp.main_frame_id = str(nav_res["frameId"])
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
             return ScrapeResult(

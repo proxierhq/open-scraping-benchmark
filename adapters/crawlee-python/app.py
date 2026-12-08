@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import os
+import time
 from typing import Any
 
 from crawlee.configuration import Configuration
@@ -30,6 +31,7 @@ _ALL_NON_BLOCKING_STATUSES = [401, 403, 405, 429, 500, 502, 503, 504]
 
 async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
     outcome: dict[str, Any] = {}
     tracker_holder: dict[str, Any] = {"tracker": None, "page": None}
 
@@ -75,6 +77,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             skip_goto=True,
             initial_response=context.response,
             tracker=tracker_holder["tracker"],
+            deadline=deadline,
         )
 
     async def _capture_from_error_context(context: Any, error: Exception) -> None:
@@ -91,6 +94,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                     skip_goto=True,
                     initial_response=response,
                     tracker=tracker,
+                    deadline=deadline,
                 )
                 return
             except Exception:

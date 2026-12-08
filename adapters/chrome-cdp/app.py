@@ -220,31 +220,36 @@ class _CDPSession:
 
 
 def _terminate_proc_group(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
+    """Terminate the entire process group unconditionally so surviving Chromium
+    renderers/GPU children never outlive a leader that already exited."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    if proc.poll() is None:
         try:
-            proc.terminate()
-        except OSError:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
             pass
-    try:
-        proc.wait(timeout=3.0)
-        return
-    except subprocess.TimeoutExpired:
-        pass
+    else:
+        time.sleep(0.1)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    if proc.poll() is None:
         try:
-            proc.kill()
-        except OSError:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
             pass
-    try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
@@ -264,7 +269,6 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         "--window-size=1280,720",
         "--no-sandbox",
         "--disable-dev-shm-usage",
-        "--ignore-certificate-errors",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",

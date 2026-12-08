@@ -978,7 +978,7 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
     return state
 
 
-def safe_page_content_sync(page: Any, *, retries: int = 3) -> str:
+def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | None = None) -> str:
     """Read page.content() with bounded retries if a navigation/challenge redirect is in flight."""
     last_exc: BaseException | None = None
     for attempt in range(max(1, retries)):
@@ -988,39 +988,56 @@ def safe_page_content_sync(page: Any, *, retries: int = 3) -> str:
             last_exc = exc
             if not is_navigation_in_flight_error(exc) or attempt + 1 >= retries:
                 raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            rem_ms = 2000 if deadline is None else max(100, min(2000, int((deadline - time.monotonic()) * 1000)))
             try:
-                page.wait_for_load_state("load", timeout=2000)
+                page.wait_for_load_state("load", timeout=rem_ms)
             except Exception:
                 pass
-            try:
-                page.wait_for_timeout(300)
-            except Exception:
-                time.sleep(0.3)
+            if deadline is not None and time.monotonic() >= deadline:
+                continue
+            sleep_ms = 300 if deadline is None else max(0, min(300, int((deadline - time.monotonic()) * 1000)))
+            if sleep_ms > 0:
+                try:
+                    page.wait_for_timeout(sleep_ms)
+                except Exception:
+                    time.sleep(sleep_ms / 1000.0)
     if last_exc is not None:
         raise last_exc
     return ""
 
 
-async def safe_page_content_async(page: Any, *, retries: int = 3) -> str:
+async def safe_page_content_async(page: Any, *, retries: int = 3, deadline: float | None = None) -> str:
     """Async counterpart to safe_page_content_sync."""
     import asyncio
 
     last_exc: BaseException | None = None
     for attempt in range(max(1, retries)):
         try:
+            if deadline is not None:
+                rem = max(0.5, deadline - time.monotonic())
+                return str(await asyncio.wait_for(page.content(), timeout=rem) or "")
             return str(await page.content() or "")
         except Exception as exc:
             last_exc = exc
             if not is_navigation_in_flight_error(exc) or attempt + 1 >= retries:
                 raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            rem_ms = 2000 if deadline is None else max(100, min(2000, int((deadline - time.monotonic()) * 1000)))
             try:
-                await page.wait_for_load_state("load", timeout=2000)
+                await page.wait_for_load_state("load", timeout=rem_ms)
             except Exception:
                 pass
-            try:
-                await page.wait_for_timeout(300)
-            except Exception:
-                await asyncio.sleep(0.3)
+            if deadline is not None and time.monotonic() >= deadline:
+                continue
+            sleep_ms = 300 if deadline is None else max(0, min(300, int((deadline - time.monotonic()) * 1000)))
+            if sleep_ms > 0:
+                try:
+                    await page.wait_for_timeout(sleep_ms)
+                except Exception:
+                    await asyncio.sleep(sleep_ms / 1000.0)
     if last_exc is not None:
         raise last_exc
     return ""
@@ -1050,24 +1067,23 @@ def navigate_and_capture_playwright_sync(
     skip_goto: bool = False,
     initial_response: Any = None,
     tracker: dict[str, Any] | None = None,
+    deadline: float | None = None,
     max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
 ) -> ScrapeResult:
     """Navigate (unless skip_goto=True), track final main-frame response, wait for
     load + networkidle + bounded challenge settle, and safely capture HTML & screenshot."""
     timeout_sec = max(0.5, req.timeout_ms / 1000.0)
-    deadline = time.monotonic() + timeout_sec
+    hard_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
 
     response = initial_response
     if not skip_goto:
-        goto_ms = max(500, int((deadline - time.monotonic()) * 1000))
+        goto_ms = max(500, int((hard_deadline - time.monotonic()) * 1000))
         try:
             response = page.goto(req.url, wait_until="load", timeout=goto_ms)
         except Exception as exc:
             if not is_timeout_error(exc):
                 raise
-            # Load timed out (e.g. hung third-party beacon): inspect whatever loaded
-            # instead of aborting if we received a real document response or DOM content.
             cur_url = ""
             try:
                 cur_url = str(page.url or "")
@@ -1075,7 +1091,7 @@ def navigate_and_capture_playwright_sync(
                 cur_url = ""
             partial_html = ""
             try:
-                partial_html = safe_page_content_sync(page, retries=2)
+                partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
             except Exception:
                 partial_html = ""
             if int(state.get("status") or 0) <= 0 and (
@@ -1084,7 +1100,7 @@ def navigate_and_capture_playwright_sync(
                 raise
 
     # Best-effort networkidle settle within remaining budget.
-    rem_ms = int((deadline - time.monotonic()) * 1000)
+    rem_ms = int((hard_deadline - time.monotonic()) * 1000)
     if rem_ms > 1500:
         idle_ms = min(3000, max(500, rem_ms // 4))
         try:
@@ -1092,16 +1108,16 @@ def navigate_and_capture_playwright_sync(
         except Exception:
             pass
 
-    html_text = safe_page_content_sync(page, retries=3)
+    html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
     try:
         title = str(page.title() or "")
     except Exception:
         title = ""
     http_status, raw_headers = _resolve_response_meta(state, response)
 
-    # Bounded challenge-settle loop (up to max_challenge_settle_sec within timeout_ms).
+    # Bounded challenge-settle loop (up to max_challenge_settle_sec within hard_deadline).
     reserve_sec = min(2.0, timeout_sec * 0.15)
-    settle_deadline = min(deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
+    settle_deadline = min(hard_deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
     while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
         prev_seq = int(state.get("nav_seq") or 0)
         step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
@@ -1123,7 +1139,7 @@ def navigate_and_capture_playwright_sync(
                     except Exception:
                         pass
         try:
-            html_text = safe_page_content_sync(page, retries=3)
+            html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
         except Exception:
             continue
         try:
@@ -1136,24 +1152,26 @@ def navigate_and_capture_playwright_sync(
 
     screenshot_bytes: bytes | None = None
     if req.capture_screenshot:
-        shot_ms = min(5000, max(1500, int((deadline - time.monotonic()) * 1000)))
-        for _ in range(2):
-            try:
-                screenshot_bytes = page.screenshot(
-                    type="png",
-                    full_page=False,
-                    timeout=shot_ms,
-                )
-                break
-            except Exception as exc:
-                if is_navigation_in_flight_error(exc):
-                    try:
-                        page.wait_for_load_state("load", timeout=1500)
-                    except Exception:
-                        pass
-                    continue
-                screenshot_bytes = None
-                break
+        rem_shot = int((hard_deadline - time.monotonic()) * 1000)
+        if rem_shot > 500:
+            shot_ms = min(5000, rem_shot)
+            for _ in range(2):
+                try:
+                    screenshot_bytes = page.screenshot(
+                        type="png",
+                        full_page=False,
+                        timeout=shot_ms,
+                    )
+                    break
+                except Exception as exc:
+                    if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
+                        try:
+                            page.wait_for_load_state("load", timeout=min(1500, max(200, int((hard_deadline - time.monotonic()) * 1000))))
+                        except Exception:
+                            pass
+                        continue
+                    screenshot_bytes = None
+                    break
 
     final_url = ""
     try:
@@ -1182,18 +1200,19 @@ async def navigate_and_capture_playwright_async(
     skip_goto: bool = False,
     initial_response: Any = None,
     tracker: dict[str, Any] | None = None,
+    deadline: float | None = None,
     max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
 ) -> ScrapeResult:
     """Async counterpart to navigate_and_capture_playwright_sync."""
     import asyncio
 
     timeout_sec = max(0.5, req.timeout_ms / 1000.0)
-    deadline = time.monotonic() + timeout_sec
+    hard_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
 
     response = initial_response
     if not skip_goto:
-        goto_ms = max(500, int((deadline - time.monotonic()) * 1000))
+        goto_ms = max(500, int((hard_deadline - time.monotonic()) * 1000))
         try:
             response = await page.goto(req.url, wait_until="load", timeout=goto_ms)
         except Exception as exc:
@@ -1206,7 +1225,7 @@ async def navigate_and_capture_playwright_async(
                 cur_url = ""
             partial_html = ""
             try:
-                partial_html = await safe_page_content_async(page, retries=2)
+                partial_html = await safe_page_content_async(page, retries=2, deadline=hard_deadline)
             except Exception:
                 partial_html = ""
             if int(state.get("status") or 0) <= 0 and (
@@ -1214,7 +1233,7 @@ async def navigate_and_capture_playwright_async(
             ):
                 raise
 
-    rem_ms = int((deadline - time.monotonic()) * 1000)
+    rem_ms = int((hard_deadline - time.monotonic()) * 1000)
     if rem_ms > 1500:
         idle_ms = min(3000, max(500, rem_ms // 4))
         try:
@@ -1222,15 +1241,15 @@ async def navigate_and_capture_playwright_async(
         except Exception:
             pass
 
-    html_text = await safe_page_content_async(page, retries=3)
+    html_text = await safe_page_content_async(page, retries=3, deadline=hard_deadline)
     try:
-        title = str(await page.title() or "")
+        title = str(await asyncio.wait_for(page.title(), timeout=max(0.5, min(3.0, hard_deadline - time.monotonic()))) or "")
     except Exception:
         title = ""
     http_status, raw_headers = _resolve_response_meta(state, response)
 
     reserve_sec = min(2.0, timeout_sec * 0.15)
-    settle_deadline = min(deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
+    settle_deadline = min(hard_deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
     while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
         prev_seq = int(state.get("nav_seq") or 0)
         step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
@@ -1252,11 +1271,11 @@ async def navigate_and_capture_playwright_async(
                     except Exception:
                         pass
         try:
-            html_text = await safe_page_content_async(page, retries=3)
+            html_text = await safe_page_content_async(page, retries=3, deadline=hard_deadline)
         except Exception:
             continue
         try:
-            title = str(await page.title() or "")
+            title = str(await asyncio.wait_for(page.title(), timeout=max(0.5, min(2.0, hard_deadline - time.monotonic()))) or "")
         except Exception:
             title = ""
         http_status, raw_headers = _resolve_response_meta(state, response)
@@ -1265,24 +1284,26 @@ async def navigate_and_capture_playwright_async(
 
     screenshot_bytes: bytes | None = None
     if req.capture_screenshot:
-        shot_ms = min(5000, max(1500, int((deadline - time.monotonic()) * 1000)))
-        for _ in range(2):
-            try:
-                screenshot_bytes = await page.screenshot(
-                    type="png",
-                    full_page=False,
-                    timeout=shot_ms,
-                )
-                break
-            except Exception as exc:
-                if is_navigation_in_flight_error(exc):
-                    try:
-                        await page.wait_for_load_state("load", timeout=1500)
-                    except Exception:
-                        pass
-                    continue
-                screenshot_bytes = None
-                break
+        rem_shot = int((hard_deadline - time.monotonic()) * 1000)
+        if rem_shot > 500:
+            shot_ms = min(5000, rem_shot)
+            for _ in range(2):
+                try:
+                    screenshot_bytes = await page.screenshot(
+                        type="png",
+                        full_page=False,
+                        timeout=shot_ms,
+                    )
+                    break
+                except Exception as exc:
+                    if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
+                        try:
+                            await page.wait_for_load_state("load", timeout=min(1500, max(200, int((hard_deadline - time.monotonic()) * 1000))))
+                        except Exception:
+                            pass
+                        continue
+                    screenshot_bytes = None
+                    break
 
     final_url = ""
     try:

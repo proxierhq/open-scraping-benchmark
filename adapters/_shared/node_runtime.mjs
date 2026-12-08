@@ -1077,21 +1077,52 @@ export function attachMainFrameResponseTracker(page) {
   return state;
 }
 
-export async function safePageContent(page, retries = 3) {
+function raceDeadline(promise, ms, label = "operation timed out") {
+  const budget = Math.max(50, Number(ms) || 50);
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(label);
+      err.name = "TimeoutError";
+      reject(err);
+    }, budget);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export async function safePageContent(page, retries = 3, deadlineMs = null) {
   let lastErr = null;
   const maxAttempts = Math.max(1, Number(retries) || 1);
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      return String((await page.content()) || "");
+      const p = page.content();
+      if (deadlineMs !== null) {
+        const rem = Math.max(250, deadlineMs - Date.now());
+        return String((await raceDeadline(p, rem, "page.content timed out")) || "");
+      }
+      return String((await p) || "");
     } catch (err) {
       lastErr = err;
       if (!isNavigationInFlightError(err) || attempt + 1 >= maxAttempts) {
         throw err;
       }
-      if (typeof page.waitForLoadState === "function") {
-        await page.waitForLoadState("load", { timeout: 2000 }).catch(() => {});
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        throw err;
       }
-      await new Promise((r) => setTimeout(r, 300));
+      const loadRem = deadlineMs === null ? 2000 : Math.max(100, Math.min(2000, deadlineMs - Date.now()));
+      if (typeof page.waitForLoadState === "function") {
+        await page.waitForLoadState("load", { timeout: loadRem }).catch(() => {});
+      }
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        continue;
+      }
+      const sleepMs = deadlineMs === null ? 300 : Math.max(0, Math.min(300, deadlineMs - Date.now()));
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs));
+      }
     }
   }
   if (lastErr) throw lastErr;
@@ -1125,12 +1156,13 @@ export async function navigateAndCapturePlaywright(
     skipGoto = false,
     initialResponse = null,
     tracker = null,
+    deadlineMs = null,
     maxChallengeSettleMs = CHALLENGE_SETTLE_MAX_MS,
     allowScreenshot = true,
   } = {},
 ) {
   const timeoutMs = Math.max(500, Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS);
-  const deadline = Date.now() + timeoutMs;
+  const deadline = deadlineMs !== null ? deadlineMs : Date.now() + timeoutMs;
   const state = tracker || attachMainFrameResponseTracker(page);
 
   let response = initialResponse;
@@ -1153,7 +1185,7 @@ export async function navigateAndCapturePlaywright(
       }
       let partialHtml = "";
       try {
-        partialHtml = await safePageContent(page, 2);
+        partialHtml = await safePageContent(page, 2, deadline);
       } catch {
         partialHtml = "";
       }
@@ -1172,8 +1204,8 @@ export async function navigateAndCapturePlaywright(
     await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
   }
 
-  let html = await safePageContent(page, 3);
-  let title = await page.title().catch(() => "");
+  let html = await safePageContent(page, 3, deadline);
+  let title = await raceDeadline(page.title().catch(() => ""), Math.max(250, Math.min(2000, deadline - Date.now()))).catch(() => "");
   let { status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response);
 
   const reserveMs = Math.min(2000, Math.floor(timeoutMs * 0.15));
@@ -1197,11 +1229,11 @@ export async function navigateAndCapturePlaywright(
       }
     }
     try {
-      html = await safePageContent(page, 3);
+      html = await safePageContent(page, 3, deadline);
     } catch {
       continue;
     }
-    title = await page.title().catch(() => "");
+    title = await raceDeadline(page.title().catch(() => ""), Math.max(250, Math.min(2000, deadline - Date.now()))).catch(() => "");
     ({ status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response));
   }
 
@@ -1209,22 +1241,25 @@ export async function navigateAndCapturePlaywright(
 
   let screenshotBytes = null;
   if (allowScreenshot && req.capture_screenshot && typeof page.screenshot === "function") {
-    const shotMs = Math.min(5000, Math.max(1500, deadline - Date.now()));
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        screenshotBytes = await page.screenshot({
-          type: "png",
-          fullPage: false,
-          timeout: shotMs,
-        });
-        break;
-      } catch (err) {
-        if (isNavigationInFlightError(err) && typeof page.waitForLoadState === "function") {
-          await page.waitForLoadState("load", { timeout: 1500 }).catch(() => {});
-          continue;
+    const remShot = deadline - Date.now();
+    if (remShot > 500) {
+      const shotMs = Math.min(5000, remShot);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          screenshotBytes = await page.screenshot({
+            type: "png",
+            fullPage: false,
+            timeout: shotMs,
+          });
+          break;
+        } catch (err) {
+          if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
+            await page.waitForLoadState("load", { timeout: Math.min(1500, Math.max(200, deadline - Date.now())) }).catch(() => {});
+            continue;
+          }
+          screenshotBytes = null;
+          break;
         }
-        screenshotBytes = null;
-        break;
       }
     }
   }

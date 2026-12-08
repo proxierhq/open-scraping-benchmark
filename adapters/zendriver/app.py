@@ -73,7 +73,6 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     browser_args = [
         "--window-size=1280,720",
         "--disable-dev-shm-usage",
-        "--ignore-certificate-errors",
     ]
     if proxy_server:
         browser_args.append(f"--proxy-server={proxy_server}")

@@ -624,3 +624,40 @@ test("navigateAndCapturePlaywright tracks final main-frame response across chall
   assert.equal(res.headers_subset["cf-mitigated"], undefined);
   assert.match(res.html, /Real Product/);
 });
+
+test("firecrawl captured-error branch still fails closed when proxy gateway saw zero forwarded requests", async () => {
+  const { createFirecrawlScrapeFn } = await import("../firecrawl/app.mjs");
+  const fakeGateway = {
+    isRunning: () => true,
+    beginSession: () => ({
+      getForwardedRequests: () => 0,
+      end: () => {},
+    }),
+    waitForQuiet: async () => {},
+  };
+  const scrapeFn = createFirecrawlScrapeFn({
+    apiUrl: "http://127.0.0.1:3999",
+    proxyGateway: fakeGateway,
+    playwrightUrl: "",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          error: "blocked",
+          data: {
+            html: "<html><body>Access Denied</body></html>",
+            metadata: { statusCode: 403, sourceURL: "https://example.com/" },
+          },
+        }),
+        { status: 403, headers: { "Content-Type": "application/json" } },
+      ),
+  });
+  const res = await scrapeFn({
+    url: "https://example.com/",
+    proxy_url: "http://u:p@go-engine:8081",
+    timeout_ms: 5000,
+    capture_screenshot: false,
+  });
+  assert.equal(res.error_kind, "proxy_error");
+  assert.equal(res.http_status, 0);
+});

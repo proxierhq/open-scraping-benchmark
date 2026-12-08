@@ -5,7 +5,14 @@ from __future__ import annotations
 import unittest
 
 from _shared.py_runtime import ScrapeRequest, scrub_proxy_credentials
-from obscura.app import build_fetch_command, build_serve_command, scrape, validate_proxy_url
+from obscura.app import (
+    _MinimalWS,
+    _ObscuraCDPSession,
+    build_fetch_command,
+    build_serve_command,
+    scrape,
+    validate_proxy_url,
+)
 
 
 class TestObscuraProxyGating(unittest.TestCase):
@@ -90,6 +97,69 @@ class TestObscuraProxyGating(unittest.TestCase):
         )
         self.assertIn("--proxy", untrusted)
         self.assertNotIn("--allow-private-network", untrusted)
+
+    def test_ws_recv_json_preserves_framing_across_mid_frame_timeout(self) -> None:
+        import json as _json
+        import socket as _socket
+        import time as _time
+
+        payload = _json.dumps({"id": 7, "result": {"ok": True}}).encode("utf-8")
+        frame = bytes([0x81, len(payload)]) + payload
+
+        class ChunkedSocket:
+            def __init__(self, chunks: list[bytes | None]) -> None:
+                self._chunks = list(chunks)
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def recv(self, _n: int) -> bytes:
+                if not self._chunks:
+                    raise _socket.timeout()
+                nxt = self._chunks.pop(0)
+                if nxt is None:
+                    raise _socket.timeout()
+                return nxt
+
+        ws = object.__new__(_MinimalWS)
+        ws._sock = ChunkedSocket([frame[:5], None])
+        ws._buf = bytearray()
+        ws._fragments = []
+
+        # First call receives only 5 bytes then times out; must NOT consume partial frame header.
+        with self.assertRaises(TimeoutError):
+            ws.recv_json(_time.monotonic() + 0.08)
+
+        # Deliver remaining bytes on next read; must decode the exact intact JSON frame.
+        ws._sock = ChunkedSocket([frame[5:]])
+        decoded = ws.recv_json(_time.monotonic() + 1.0)
+        self.assertEqual(decoded, {"id": 7, "result": {"ok": True}})
+
+    def test_cdp_session_ignores_iframe_document_response(self) -> None:
+        cdp = _ObscuraCDPSession(ws=None)  # type: ignore[arg-type]
+        cdp.main_frame_id = "page-1"
+        cdp._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "page-1",
+                    "response": {"status": 403, "headers": {"server": "cloudflare"}, "url": "https://example.com/"},
+                },
+            }
+        )
+        cdp._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "iframe-99",
+                    "response": {"status": 200, "headers": {"server": "iframe"}, "url": "https://cdn.example.com/ad"},
+                },
+            }
+        )
+        self.assertEqual(cdp.main_status, 403)
+        self.assertEqual(cdp.main_headers, {"server": "cloudflare"})
 
 
 if __name__ == "__main__":

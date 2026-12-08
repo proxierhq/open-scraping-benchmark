@@ -5,6 +5,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
+    CLOAKBROWSER_AUTO_UPDATE=false \
     ADAPTER_BIND_ADDR=:8090
 
 WORKDIR /app
@@ -32,7 +33,7 @@ RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
     && chown -R adapter:adapter /app
 
 USER adapter
-RUN python3 -c "from cloakbrowser.download import ensure_binary; ensure_binary()" \
+RUN python3 -c "from cloakbrowser.config import get_chromium_version; from cloakbrowser.download import ensure_binary; ensure_binary(browser_version=get_chromium_version())" \
     && python3 -c "from cloakbrowser.geoip import _ensure_geoip_db; db = _ensure_geoip_db(); assert db is not None, 'GeoIP DB download failed'"
 
 EXPOSE 8090

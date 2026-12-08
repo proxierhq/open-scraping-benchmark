@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import time
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import mycdp
 from seleniumbase import SB
@@ -23,6 +24,8 @@ from _shared.py_runtime import (
 
 
 def _format_sb_proxy(proxy_url: str) -> str | None:
+    """Format proxy_url as [user:pass@]host[:port] while preserving percent-encoding
+    so reserved '@' or ':' characters in credentials never confuse SeleniumBase's parser."""
     cleaned = (proxy_url or "").strip()
     if not cleaned:
         return None
@@ -34,10 +37,31 @@ def _format_sb_proxy(proxy_url: str) -> str | None:
         host = f"[{host}]"
     host_port = f"{host}:{parsed.port}" if parsed.port else host
     if parsed.username is not None:
-        user = unquote(parsed.username)
-        pwd = unquote(parsed.password or "")
-        return f"{user}:{pwd}@{host_port}"
+        creds = f"{parsed.username}:{parsed.password or ''}"
+        return f"{creds}@{host_port}"
     return host_port
+
+
+def _cdp_navigate_bounded(sb: Any, url: str, deadline: float) -> bool:
+    """Drive sb.cdp.page.get() and page.wait() directly with req.timeout_ms bounds
+    instead of sb.cdp.open()'s hardcoded 90s + 75s timeouts. Returns True if navigation
+    timed out before completing."""
+    loop = sb.cdp.loop
+    page = sb.cdp.page
+    nav_budget = max(1.0, deadline - time.monotonic())
+    timed_out = False
+    try:
+        loop.run_until_complete(asyncio.wait_for(page.get(url), timeout=nav_budget))
+    except asyncio.TimeoutError:
+        timed_out = True
+    rem = deadline - time.monotonic()
+    if not timed_out and rem > 1.5:
+        wait_budget = min(2.5, rem * 0.25)
+        try:
+            loop.run_until_complete(asyncio.wait_for(page.wait(), timeout=wait_budget))
+        except Exception:
+            pass
+    return timed_out
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
@@ -97,20 +121,20 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 pass
 
         sb.cdp.add_handler(mycdp.network.ResponseReceived, _on_response)
-        sb.cdp.open(req.url)
-
-        # Wait briefly for initial load/hydration to settle.
-        initial_wait = min(2.0, max(0.3, (deadline - time.monotonic()) * 0.15))
-        sb.cdp.sleep(initial_wait)
+        nav_timed_out = _cdp_navigate_bounded(sb, req.url, deadline)
 
         def _read_page() -> tuple[str, str, str]:
             html_val = ""
             for _ in range(3):
+                if time.monotonic() >= deadline + 1.0:
+                    break
                 try:
                     html_val = str(sb.cdp.get_page_source() or "")
                     break
                 except Exception:
-                    sb.cdp.sleep(0.3)
+                    if time.monotonic() >= deadline:
+                        break
+                    sb.cdp.sleep(0.25)
             try:
                 title_val = str(sb.cdp.get_title() or "")
             except Exception:
@@ -122,6 +146,8 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             return html_val, title_val, url_val
 
         html_text, title, final_url = _read_page()
+        if nav_timed_out and int(captured["status"]) <= 0 and len(html_text) < 200:
+            raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
 
         # Bounded challenge-settle loop (up to 12s within timeout_ms) for JS challenges.
         reserve_sec = min(2.0, timeout_sec * 0.15)
@@ -137,7 +163,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             html_text, title, final_url = _read_page()
 
         screenshot_bytes: bytes | None = None
-        if req.capture_screenshot:
+        if req.capture_screenshot and time.monotonic() < deadline + 1.0:
             tmp_path = ""
             try:
                 with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
