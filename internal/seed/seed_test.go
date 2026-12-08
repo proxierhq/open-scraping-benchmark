@@ -1,7 +1,9 @@
 package seed
 
 import (
+	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -96,6 +98,33 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	}
 	if len(targets) != 121 {
 		t.Fatalf("targets count = %d, want 121", len(targets))
+	}
+
+	localeRootRe := regexp.MustCompile(`^/([a-z]{2}([-_][a-z]{2})?(/[a-z]{2})?)(/(home|index\.html?|english))?$`)
+	bannedRootPaths := map[string]bool{
+		"":                           true,
+		"/home":                      true,
+		"/homepage.do":               true,
+		"/index.html":                true,
+		"/index.htm":                 true,
+		"/about":                     true,
+		"/wiki/wiktionary:main_page": true,
+	}
+	for _, sample := range []string{"", "/", "/fr/", "/fr-fr/", "/en-au/", "/us/en", "/en-us/home", "/us/english", "/homePage.do", "/about"} {
+		norm := strings.ToLower(strings.TrimRight(sample, "/"))
+		if !bannedRootPaths[norm] && !localeRootRe.MatchString(norm) {
+			t.Fatalf("locale/homepage guard failed to reject %q", sample)
+		}
+	}
+	for _, tgt := range targets {
+		u, err := url.Parse(tgt.URL)
+		if err != nil {
+			t.Fatalf("target %q invalid url %q: %v", tgt.Domain, tgt.URL, err)
+		}
+		normPath := strings.ToLower(strings.TrimRight(u.Path, "/"))
+		if bannedRootPaths[normPath] || localeRootRe.MatchString(normPath) {
+			t.Errorf("target %q uses bare homepage/locale-root URL %q; expected real-world inner page URL", tgt.Domain, tgt.URL)
+		}
 	}
 }
 
