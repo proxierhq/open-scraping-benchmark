@@ -1207,6 +1207,126 @@ test("firecrawl retries with html-only when self-hosted engine selection returns
     });
     assert.equal(outFail.error_kind, "scrape_error");
     assert.equal(seenFailed.length, 1);
+
+    // Even a 400/screenshot error must NOT retry once a proxied request was forwarded.
+    const seenAfterEgress = [];
+    const scrapeNoRetryOn400AfterEgress = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      proxyGateway: gw,
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        seenAfterEgress.push(body);
+        await sendProxyHttpGet({
+          proxyHost: gwAddr.host,
+          proxyPort: gwAddr.port,
+          targetUrl: body.url,
+        });
+        return {
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ success: false, error: "screenshot capture failed" }),
+        };
+      },
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+    });
+    const out400 = await scrapeNoRetryOn400AfterEgress({
+      url: "http://example.com/after-egress",
+      proxy_url: `http://u3:p3@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 10000,
+      capture_screenshot: true,
+    });
+    assert.equal(out400.error_kind, "scrape_error");
+    assert.equal(seenAfterEgress.length, 1);
+
+    // External gateway without egress count must NOT assume zero egress on proxied retry.
+    const seenExternal = [];
+    const scrapeExternal = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      proxyEnforcedGatewayUrl: "http://external-gateway:8091",
+      fetchImpl: async (_url, opts) => {
+        seenExternal.push(JSON.parse(opts.body));
+        return {
+          ok: false,
+          status: 500,
+          text: async () =>
+            JSON.stringify({
+              success: false,
+              code: "SCRAPE_ALL_ENGINES_FAILED",
+              error: "All scraping engines failed to retrieve content from this URL. Engines tried: [].",
+            }),
+        };
+      },
+    });
+    const outExt = await scrapeExternal({
+      url: "http://example.com/ext",
+      proxy_url: `http://u4:p4@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 10000,
+      capture_screenshot: true,
+    });
+    assert.equal(outExt.error_kind, "scrape_error");
+    assert.equal(seenExternal.length, 1);
+
+    // Non-500 or wrong error code with "Engines tried: []" must NOT trigger fallback.
+    const seenWrongCode = [];
+    const scrapeWrongCode = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      proxyGateway: gw,
+      fetchImpl: async (_url, opts) => {
+        seenWrongCode.push(JSON.parse(opts.body));
+        return {
+          ok: false,
+          status: 503,
+          text: async () =>
+            JSON.stringify({
+              success: false,
+              code: "SERVICE_UNAVAILABLE",
+              error: "Engines tried: [].",
+            }),
+        };
+      },
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+    });
+    const outWrong = await scrapeWrongCode({
+      url: "http://example.com/wrong-code",
+      proxy_url: `http://u5:p5@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 10000,
+      capture_screenshot: true,
+    });
+    assert.equal(outWrong.error_kind, "scrape_error");
+    assert.equal(seenWrongCode.length, 1);
+
+    // Exhausted scrape budget must skip retry rather than extending deadline.
+    const seenExpired = [];
+    const scrapeExpired = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      proxyGateway: gw,
+      fetchImpl: async (_url, opts) => {
+        seenExpired.push(JSON.parse(opts.body));
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return {
+          ok: false,
+          status: 500,
+          text: async () =>
+            JSON.stringify({
+              success: false,
+              code: "SCRAPE_ALL_ENGINES_FAILED",
+              error: "All scraping engines failed to retrieve content from this URL. Engines tried: [].",
+            }),
+        };
+      },
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+    });
+    const outExpired = await scrapeExpired({
+      url: "http://example.com/expired",
+      proxy_url: `http://u6:p6@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 40,
+      capture_screenshot: true,
+    });
+    assert.equal(outExpired.error_kind, "scrape_error");
+    assert.equal(seenExpired.length, 1);
   } finally {
     await gw.close();
     await closeServer(upstreamProxy);

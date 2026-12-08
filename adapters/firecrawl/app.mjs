@@ -242,29 +242,37 @@ export function createFirecrawlScrapeFn({
         fetchImpl,
       );
 
-      // Retry without screenshot when self-hosted Firecrawl rejects the screenshot
-      // format (either explicitly via 400/422/"screenshot", or because no configured
-      // self-hosted engine supports screenshots: "Engines tried: []" with zero
-      // upstream requests). Never retry on target HTTP blocks or timeouts.
+      // Retry without screenshot only when self-hosted Firecrawl rejected the
+      // screenshot format before issuing any upstream request (either 400/422/
+      // "screenshot", or HTTP 500 SCRAPE_ALL_ENGINES_FAILED with "Engines tried: []"),
+      // and only while positive scrape budget remains. Never retry on target HTTP
+      // blocks, timeouts, or once any proxied request has been forwarded (or when
+      // an external proxy gateway cannot verify zero forwarded egress).
       const initialErrText = String(res.json?.error || "").toLowerCase();
       const initialMetaStatus = Number(res.json?.data?.metadata?.statusCode || 0);
       const isTimeoutErr = initialErrText.includes("timed out") || initialErrText.includes("timeout");
+      const hasVerifiedZeroEgress =
+        !requestedProxy || (gatewaySession !== null && gatewaySession.getForwardedRequests() === 0);
       const noEnginesTried =
-        initialErrText.includes("engines tried: []") &&
-        (!gatewaySession || gatewaySession.getForwardedRequests() === 0);
+        res.status === 500 &&
+        res.json?.code === "SCRAPE_ALL_ENGINES_FAILED" &&
+        initialErrText.includes("engines tried: []");
+      const elapsedMs = Date.now() - startedAt;
+      const retrySidecarTimeoutMs = sidecarTimeoutMs - elapsedMs;
+      const retryClientAbortMs = clientAbortMs - elapsedMs;
       if (
         req.capture_screenshot &&
         (!res.ok || !res.json?.success) &&
         !isTimeoutErr &&
         initialMetaStatus === 0 &&
+        hasVerifiedZeroEgress &&
+        retrySidecarTimeoutMs > 0 &&
+        retryClientAbortMs > 0 &&
         (initialErrText.includes("screenshot") ||
           noEnginesTried ||
           res.status === 400 ||
           res.status === 422)
       ) {
-        const elapsedMs = Date.now() - startedAt;
-        const retrySidecarTimeoutMs = Math.max(1000, sidecarTimeoutMs - elapsedMs);
-        const retryClientAbortMs = Math.max(1500, clientAbortMs - elapsedMs);
         res = await callFirecrawl(
           endpoint,
           { url: req.url, formats: ["html"], timeout: retrySidecarTimeoutMs },
