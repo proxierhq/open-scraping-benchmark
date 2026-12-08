@@ -51,7 +51,7 @@ jobs:
           python3 -m unittest scripts/test_check_contender_versions.py
 
       - name: Node adapter runtime tests
-        run: node --test adapters/_shared/test_node_runtime.mjs adapters/firecrawl/test_firecrawl_proxy.mjs
+        run: node --test adapters/_shared/test_node_runtime.mjs adapters/firecrawl/test_firecrawl_proxy.mjs adapters/lightpanda/test_lightpanda.mjs
 
   postgres-integration:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

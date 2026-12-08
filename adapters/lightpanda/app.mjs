@@ -60,7 +60,6 @@ function withTimeout(promise, ms, message, onTimeout) {
       err.name = "TimeoutError";
       reject(err);
     }, ms);
-    timer.unref?.();
   });
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timer) clearTimeout(timer);

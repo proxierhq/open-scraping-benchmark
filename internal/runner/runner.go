@@ -759,7 +759,7 @@ func (r *Runner) executeAttempt(
 	if adapterProxyURL != "" && r.liveEgressProxy != nil {
 		var infraErr error
 		if targetChecker, ok := r.liveEgressProxy.(interface {
-			SessionInfraErrorForTarget(string, ...string) error
+			SessionInfraErrorForTarget(string, string, ...string) error
 		}); ok {
 			targetHosts := []string{target.Domain}
 			if parsedDisp, err := url.Parse(dispatchURL); err == nil && parsedDisp.Hostname() != "" {
@@ -770,7 +770,13 @@ func (r *Runner) executeAttempt(
 					targetHosts = append(targetHosts, parsedFinal.Hostname())
 				}
 			}
-			infraErr = targetChecker.SessionInfraErrorForTarget(adapterProxyURL, targetHosts...)
+			failedErrText := ""
+			if scrapeErr != nil {
+				failedErrText = scrapeErr.Error()
+			} else if resp != nil && strings.TrimSpace(resp.ErrorKind) != "" {
+				failedErrText = resp.ErrorMessage
+			}
+			infraErr = targetChecker.SessionInfraErrorForTarget(adapterProxyURL, failedErrText, targetHosts...)
 		} else if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok {
 			infraErr = checker.SessionInfraError(adapterProxyURL)
 		}

@@ -60,11 +60,11 @@ type Options struct {
 }
 
 type sessionEntry struct {
-	token            string
-	upstreamProxyURL string
-	infraErr         error
-	redirectInfraErr error
-	infraHostErrs    map[string]error
+	token                 string
+	upstreamProxyURL      string
+	infraErr              error
+	infraHostErrs         map[string]error
+	redirectInfraBySource map[string]error
 }
 
 type bufferedConn struct {
@@ -274,10 +274,11 @@ func (s *Server) SessionInfraError(proxyURL string) error {
 
 // SessionInfraErrorForTarget returns any resolver/infrastructure error recorded
 // during an active egress proxy session that affected the primary navigation
-// host(s) or an HTTP redirect chain, ignoring unrelated third-party subresource
-// DNS timeouts so a flaky tracker never aborts a daily sweep (including when
-// the primary origin returns a genuine HTTP 502/503 WAF challenge).
-func (s *Server) SessionInfraErrorForTarget(proxyURL string, targetHosts ...string) error {
+// host(s) (including HTTP redirects issued by those primary hosts or a failed
+// navigation host referenced in failedErrText when the attempt itself errored),
+// ignoring unrelated third-party subresource DNS timeouts and third-party
+// redirects so a flaky tracker never aborts a daily sweep.
+func (s *Server) SessionInfraErrorForTarget(proxyURL string, failedErrText string, targetHosts ...string) error {
 	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
 	if err != nil || parsed.User == nil {
 		return nil
@@ -292,36 +293,44 @@ func (s *Server) SessionInfraErrorForTarget(proxyURL string, targetHosts ...stri
 	if !exists {
 		return nil
 	}
-	if entry.redirectInfraErr != nil {
-		return entry.redirectInfraErr
-	}
-	if len(entry.infraHostErrs) == 0 {
-		return nil
-	}
 	for _, rawHost := range targetHosts {
 		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
 		if h == "" {
 			continue
 		}
-		if herr, found := entry.infraHostErrs[h]; found {
-			return herr
-		}
 		alt := strings.TrimPrefix(h, "www.")
 		if alt == h {
 			alt = "www." + h
 		}
-		if herr, found := entry.infraHostErrs[alt]; found {
-			return herr
+		for _, candidate := range []string{h, alt} {
+			if herr, found := entry.redirectInfraBySource[candidate]; found {
+				return herr
+			}
+			if herr, found := entry.infraHostErrs[candidate]; found {
+				return herr
+			}
+		}
+	}
+	// When the primary navigation itself failed/threw (e.g. cross-host HTTPS
+	// redirect followed by CONNECT DNS outage where the adapter reports the
+	// initial URL as final_url), match recorded failed CONNECT hosts against
+	// the adapter's navigation error text.
+	if lowerErr := strings.ToLower(strings.TrimSpace(failedErrText)); lowerErr != "" {
+		for host, herr := range entry.infraHostErrs {
+			if host != "" && strings.Contains(lowerErr, host) {
+				return herr
+			}
 		}
 	}
 	return nil
 }
 
-func (s *Server) recordSessionInfraError(token, host string, isRedirect bool, err error) {
+func (s *Server) recordSessionInfraError(token, failedHost, redirectSourceHost string, err error) {
 	if token == "" || err == nil {
 		return
 	}
-	normalizedHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	normalizedFailed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(failedHost), "."))
+	normalizedSource := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(redirectSourceHost), "."))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, exists := s.sessions[token]
@@ -331,15 +340,20 @@ func (s *Server) recordSessionInfraError(token, host string, isRedirect bool, er
 	if entry.infraErr == nil {
 		entry.infraErr = err
 	}
-	if isRedirect && entry.redirectInfraErr == nil {
-		entry.redirectInfraErr = err
+	if normalizedSource != "" {
+		if entry.redirectInfraBySource == nil {
+			entry.redirectInfraBySource = make(map[string]error)
+		}
+		if _, existsSrc := entry.redirectInfraBySource[normalizedSource]; !existsSrc {
+			entry.redirectInfraBySource[normalizedSource] = err
+		}
 	}
-	if normalizedHost != "" {
+	if normalizedFailed != "" {
 		if entry.infraHostErrs == nil {
 			entry.infraHostErrs = make(map[string]error)
 		}
-		if _, existsHost := entry.infraHostErrs[normalizedHost]; !existsHost {
-			entry.infraHostErrs[normalizedHost] = err
+		if _, existsHost := entry.infraHostErrs[normalizedFailed]; !existsHost {
+			entry.infraHostErrs[normalizedFailed] = err
 		}
 	}
 	s.sessions[token] = entry
@@ -443,7 +457,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionTo
 	if err != nil || len(addrs) == 0 {
 		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
 			if isDNSInfraError(r.Context(), err) {
-				s.recordSessionInfraError(sessionToken, normalizedHost, false, err)
+				s.recordSessionInfraError(sessionToken, normalizedHost, "", err)
 			}
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
@@ -524,7 +538,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 	if err != nil || len(addrs) == 0 {
 		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
 			if isDNSInfraError(r.Context(), err) {
-				s.recordSessionInfraError(sessionToken, r.URL.Hostname(), false, err)
+				s.recordSessionInfraError(sessionToken, r.URL.Hostname(), "", err)
 			}
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
@@ -624,7 +638,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 							if parsedLoc, parseErr := url.Parse(loc); parseErr == nil {
 								redirHost = parsedLoc.Hostname()
 							}
-							s.recordSessionInfraError(sessionToken, redirHost, true, redirErr)
+							s.recordSessionInfraError(sessionToken, redirHost, target.Host, redirErr)
 						}
 						http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 						return
