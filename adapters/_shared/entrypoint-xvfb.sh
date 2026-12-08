@@ -37,7 +37,8 @@ try:
     # Little-endian X11 protocol 11.0 client connection setup (no auth)
     sock.sendall(b"l\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00")
     resp = sock.recv(1)
-    sys.exit(0 if resp in (b"\x01", b"\x00", b"\x02") else 1)
+    # Require strictly X11 Setup Success (0x01); reject Failed (0x00) and Authenticate (0x02).
+    sys.exit(0 if resp == b"\x01" else 1)
 except OSError:
     sys.exit(1)
 finally:

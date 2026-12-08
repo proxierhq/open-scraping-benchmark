@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import subprocess
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from _shared.py_runtime import (
     ScrapeRequest,
@@ -16,6 +18,9 @@ from _shared.py_runtime import (
 
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
 
 
 def _parse_allowed_private_proxy_hosts(raw: str | None = None) -> frozenset[str]:
@@ -25,28 +30,66 @@ def _parse_allowed_private_proxy_hosts(raw: str | None = None) -> frozenset[str]
 
 
 def validate_proxy_url(proxy_url: str) -> tuple[str, str]:
-    """Validate proxy_url strictly before launching Obscura.
+    """Strictly validate and canonically rebuild proxy_url before launching Obscura.
 
     Obscura v0.2.8 silently falls back to a direct connection if its HTTP client
-    rejects a malformed proxy URL, so fail closed before invoking the binary.
-    Returns (normalized_proxy_url, lowercase_hostname).
+    rejects a malformed proxy URL, so validate scheme, authority, host/IP, port,
+    and credentials strictly and rebuild a canonical URL before invoking the binary.
+    Returns (canonical_proxy_url, lowercase_hostname).
     """
     raw = proxy_url.strip()
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         raise ValueError("proxy_url contains invalid whitespace or control characters")
-    parsed = urlsplit(raw)
-    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES:
-        raise ValueError(f"unsupported proxy_url scheme: {parsed.scheme!r}")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise ValueError("proxy_url missing hostname")
     try:
-        port = parsed.port
+        parsed = urlsplit(raw)
     except ValueError as exc:
-        raise ValueError("proxy_url has invalid port") from exc
+        raise ValueError("proxy_url could not be parsed") from exc
+
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_PROXY_SCHEMES:
+        raise ValueError(f"unsupported proxy_url scheme: {parsed.scheme!r}")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("proxy_url must not contain a path, query, or fragment")
+
+    # Reject ambiguous multiple '@' characters in netloc (e.g. unencoded '@' in password).
+    if parsed.netloc.count("@") > 1:
+        raise ValueError("proxy_url authority contains multiple '@' separators")
+
+    try:
+        raw_host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+        username = parsed.username
+        password = parsed.password
+    except ValueError as exc:
+        raise ValueError("proxy_url has invalid authority") from exc
+
+    if not raw_host:
+        raise ValueError("proxy_url missing hostname")
     if port is None or port < 1 or port > 65535:
         raise ValueError("proxy_url missing valid port")
-    return raw, host
+
+    # Validate host as either a literal IPv4/IPv6 address or RFC 1123 hostname.
+    try:
+        ip_obj = ipaddress.ip_address(raw_host)
+        canonical_host = str(ip_obj)
+        host_part = f"[{canonical_host}]" if ip_obj.version == 6 else canonical_host
+    except ValueError:
+        if len(raw_host) > 253 or not _HOSTNAME_RE.match(raw_host):
+            raise ValueError("proxy_url contains invalid hostname") from None
+        canonical_host = raw_host
+        host_part = canonical_host
+
+    userinfo = ""
+    if username is not None:
+        enc_user = quote(unquote(username), safe="")
+        if password is not None:
+            enc_pass = quote(unquote(password), safe="")
+            userinfo = f"{enc_user}:{enc_pass}@"
+        else:
+            userinfo = f"{enc_user}@"
+
+    canonical_url = f"{scheme}://{userinfo}{host_part}:{port}"
+    return canonical_url, canonical_host
 
 
 def build_fetch_command(
@@ -57,8 +100,8 @@ def build_fetch_command(
 ) -> list[str]:
     cmd = [obscura_bin, "fetch", req.url, "--dump", "html", "--stealth"]
     if req.proxy_url:
-        normalized_proxy, proxy_host = validate_proxy_url(req.proxy_url)
-        cmd.extend(["--proxy", normalized_proxy])
+        canonical_proxy, proxy_host = validate_proxy_url(req.proxy_url)
+        cmd.extend(["--proxy", canonical_proxy])
         allowed_hosts = (
             _parse_allowed_private_proxy_hosts()
             if allowed_private_proxy_hosts is None

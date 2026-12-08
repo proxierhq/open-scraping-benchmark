@@ -193,20 +193,32 @@ def scrub_proxy_credentials(text: str, proxy_url: str = "") -> str:
     scrubbed = _URL_CREDENTIALS_RE.sub(r"\1<redacted>@", str(text))
     cleaned_proxy = (proxy_url or "").strip()
     if cleaned_proxy:
-        parsed = urlparse(cleaned_proxy)
         safe_proxy = _URL_CREDENTIALS_RE.sub(r"\1<redacted>@", cleaned_proxy)
         scrubbed = scrubbed.replace(cleaned_proxy, safe_proxy)
         candidates: list[str] = []
-        if "@" in parsed.netloc:
-            userinfo = parsed.netloc.rsplit("@", 1)[0]
+        try:
+            parsed = urlparse(cleaned_proxy)
+            netloc = parsed.netloc
+        except ValueError:
+            parsed = None
+            netloc = cleaned_proxy.split("://", 1)[1].split("/", 1)[0] if "://" in cleaned_proxy else ""
+        if "@" in netloc:
+            userinfo = netloc.rsplit("@", 1)[0]
             candidates.append(userinfo)
             candidates.append(unquote(userinfo))
-        if parsed.username:
-            candidates.append(parsed.username)
-            candidates.append(unquote(parsed.username))
-        if parsed.password:
-            candidates.append(parsed.password)
-            candidates.append(unquote(parsed.password))
+            if ":" in userinfo:
+                raw_u, raw_p = userinfo.split(":", 1)
+                candidates.extend((raw_u, unquote(raw_u), raw_p, unquote(raw_p)))
+        if parsed is not None:
+            try:
+                if parsed.username:
+                    candidates.append(parsed.username)
+                    candidates.append(unquote(parsed.username))
+                if parsed.password:
+                    candidates.append(parsed.password)
+                    candidates.append(unquote(parsed.password))
+            except ValueError:
+                pass
         # Replace longest secrets first to avoid partial remnants.
         for secret in sorted({c for c in candidates if c}, key=len, reverse=True):
             scrubbed = scrubbed.replace(secret, "<redacted>")
