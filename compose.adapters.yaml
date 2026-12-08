@@ -462,6 +462,7 @@ services:
     restart: unless-stopped
     environment:
       ADAPTER_BIND_ADDR: ":8090"
+      OBSCURA_ALLOW_PRIVATE_PROXY_HOSTS: "${OBSCURA_ALLOW_PRIVATE_PROXY_HOSTS:-go-engine}"
     cpus: "1.0"
     mem_limit: 512m
     pids_limit: 128

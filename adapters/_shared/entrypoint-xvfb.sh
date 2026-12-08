@@ -3,7 +3,8 @@ set -eu
 
 # Minimal Xvfb wrapper used strictly by adapters with headed=true.
 # Launches Xvfb directly on a local Unix socket (no TCP) to avoid Debian
-# xvfb-run's SIGUSR1/wait race condition on fast multi-core hosts.
+# xvfb-run's SIGUSR1/wait race condition on fast multi-core hosts, and verifies
+# readiness via a bounded X11 client setup handshake while monitoring Xvfb PID.
 XVFB_DISPLAY="${XVFB_DISPLAY:-:99}"
 XVFB_SCREEN="${XVFB_SCREEN:-1280x720x24}"
 DISPLAY_NUM="${XVFB_DISPLAY#:}"
@@ -26,15 +27,36 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
+x11_ready() {
+  python3 - "$1" <<'PY'
+import socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(0.2)
+try:
+    sock.connect(sys.argv[1])
+    # Little-endian X11 protocol 11.0 client connection setup (no auth)
+    sock.sendall(b"l\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    resp = sock.recv(1)
+    sys.exit(0 if resp in (b"\x01", b"\x00", b"\x02") else 1)
+except OSError:
+    sys.exit(1)
+finally:
+    sock.close()
+PY
+}
+
 i=0
-while [ ! -S "${SOCKET_FILE}" ]; do
+while true; do
   if ! kill -0 "${XVFB_PID}" 2>/dev/null; then
-    echo "entrypoint-xvfb: Xvfb exited before socket ${SOCKET_FILE} became ready" >&2
+    echo "entrypoint-xvfb: Xvfb exited before accepting X11 connections on ${SOCKET_FILE}" >&2
     exit 1
+  fi
+  if [ -S "${SOCKET_FILE}" ] && x11_ready "${SOCKET_FILE}"; then
+    break
   fi
   i=$((i + 1))
   if [ "${i}" -ge 100 ]; then
-    echo "entrypoint-xvfb: timed out waiting for ${SOCKET_FILE}" >&2
+    echo "entrypoint-xvfb: timed out waiting for X11 handshake on ${SOCKET_FILE}" >&2
     exit 1
   fi
   sleep 0.05

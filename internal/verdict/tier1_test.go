@@ -583,6 +583,47 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantFallback: VerdictPass,
 			wantReason:   "unknown_status_html_content",
 		},
+		{
+			name: "unknown status zero with non-HTML image/png stays no_http_status error",
+			input: Input{
+				HTTPStatus:        0,
+				Title:             "PNG",
+				ContentType:       "image/png",
+				BodyBytes:         4096,
+				VisibleTextSample: "binary image payload decoded text sample",
+			},
+			wantOutcome:  Tier1Error,
+			wantFallback: VerdictError,
+			wantReason:   "no_http_status",
+		},
+		{
+			name: "unknown status zero with valid thin 460-byte HTML routes to Tier 2 ambiguous",
+			input: Input{
+				HTTPStatus:        0,
+				Title:             "Tiny Page",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         460,
+				VisibleTextSample: "Welcome to our minimal status page with a clean summary of today's live metrics and release notes.",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "unknown_status_thin_html_ambiguous",
+		},
+		{
+			name: "unknown status zero preserves challenge-size safeguard on rich hCaptcha guide article",
+			input: Input{
+				TargetURL:         "https://docs.example.com/guides/hcaptcha",
+				FinalURL:          "https://docs.example.com/guides/hcaptcha",
+				HTTPStatus:        0,
+				Title:             "Integrating hCaptcha into Your Web Application",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         24000,
+				VisibleTextSample: "This comprehensive engineering guide explains how to integrate hCaptcha widget endpoints and verify tokens server-side with hcaptcha.com API keys. " + strings.Repeat("Detailed technical documentation covering frontend callbacks, accessibility considerations, backend verification retries, and latency budgets. ", 8),
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "unknown_status_html_content",
+		},
 	}
 
 	for _, tc := range tests {

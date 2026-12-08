@@ -44,10 +44,10 @@ func ClassifyTier1(input Input) Tier1Result {
 	}
 	if input.HTTPStatus <= 0 {
 		// CLI-only adapters (such as Obscura `--dump html`) cannot report an HTTP
-		// status code. When a non-empty HTML body was returned with no error_kind,
-		// inspect it for hard WAF/CAPTCHA walls first and otherwise defer to
-		// Tier 2 (or fallback pass/blocked) instead of failing with no_http_status.
-		if input.HTTPStatus == 0 && input.BodyBytes > 0 && textRunes > 0 {
+		// status code. When non-empty HTML is returned with no error_kind, inspect
+		// it for hard WAF/CAPTCHA walls first (preserving challenge-size safeguards)
+		// and route valid or thin HTML to Tier 2 instead of failing with no_http_status.
+		if input.HTTPStatus == 0 && isHTMLContentType(lowerContentType) && input.BodyBytes > 0 && uncappedRunes > 0 {
 			if reason, matched := matchHardWAFOrCaptcha(input, headers, lowerTitle, lowerText, lowerFinalURL, lowerContentType, uncappedRunes); matched {
 				return Tier1Result{
 					Outcome:              Tier1Blocked,
@@ -56,7 +56,7 @@ func ClassifyTier1(input Input) Tier1Result {
 					SanitizedVisibleText: sanitized,
 				}
 			}
-			if hasBlockSignals(lowerTitle, lowerText) {
+			if hasSoftWallSignals(lowerTitle, lowerText) || (uncappedRunes < maxGenericCaptchaPassRunes && hasBlockSignals(lowerTitle, lowerText)) {
 				return Tier1Result{
 					Outcome:              Tier1Ambiguous,
 					FallbackVerdict:      VerdictBlocked,
@@ -64,13 +64,24 @@ func ClassifyTier1(input Input) Tier1Result {
 					SanitizedVisibleText: sanitized,
 				}
 			}
-			if input.BodyBytes >= minHTMLPassBodyBytes && (textRunes >= minHTMLPassRunes || lowerTitle != "") {
+			hasTitle := lowerTitle != ""
+			if input.BodyBytes >= minHTMLPassBodyBytes && (uncappedRunes >= minHTMLPassRunes || hasTitle) {
 				return Tier1Result{
 					Outcome:              Tier1Ambiguous,
 					FallbackVerdict:      VerdictPass,
 					Reason:               "unknown_status_html_content",
 					SanitizedVisibleText: sanitized,
 				}
+			}
+			fallback := VerdictPass
+			if uncappedRunes < 50 || (!hasTitle && input.BodyBytes < 1024) {
+				fallback = VerdictBlocked
+			}
+			return Tier1Result{
+				Outcome:              Tier1Ambiguous,
+				FallbackVerdict:      fallback,
+				Reason:               "unknown_status_thin_html_ambiguous",
+				SanitizedVisibleText: sanitized,
 			}
 		}
 		return Tier1Result{
@@ -350,7 +361,8 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	combined := lowerTitle + "\n" + lowerText
 	server := headers["server"]
 	location := headers["location"]
-	isChallengeSized := input.HTTPStatus != 200 || uncappedRunes < maxGenericCaptchaPassRunes
+	isNonOKStatus := input.HTTPStatus != 0 && input.HTTPStatus != 200
+	isChallengeSized := isNonOKStatus || uncappedRunes < maxGenericCaptchaPassRunes
 
 	// 1. Cloudflare Turnstile (specific marker takes precedence over generic Cloudflare challenge).
 	if (containsAny(combined, "cf-turnstile", "challenges.cloudflare.com/turnstile") && isChallengeSized) ||
@@ -399,7 +411,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		}
 	}
 	if strings.Contains(combined, "datadome") &&
-		(input.HTTPStatus != 200 || containsAny(combined, "captcha", "blocked", "verify", "access denied", "interstitial", "human") || uncappedRunes < 250) {
+		(isNonOKStatus || containsAny(combined, "captcha", "blocked", "verify", "access denied", "interstitial", "human") || uncappedRunes < 250) {
 		return "waf_datadome_interstitial", true
 	}
 
@@ -415,7 +427,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		containsAny(combined, "px-captcha", "_pxcaptcha") ||
 		containsAny(lowerFinalURL, "px-captcha", "_pxcaptcha") ||
 		(containsAny(combined, "press & hold", "press and hold") &&
-			(input.HTTPStatus != 200 || containsAny(combined, "human", "bot", "confirm", "verify", "perimeterx", "blocked") || uncappedRunes < 300)) ||
+			(isNonOKStatus || containsAny(combined, "human", "bot", "confirm", "verify", "perimeterx", "blocked") || uncappedRunes < 300)) ||
 		(strings.Contains(combined, "perimeterx") && containsAny(combined, "blocked", "captcha", "human", "access", "verify")) {
 		return "waf_perimeterx_challenge", true
 	}
@@ -461,7 +473,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	// are not falsely blocked.
 	if containsAny(lowerFinalURL, "hcaptcha.com/") ||
 		(isChallengeSized && (containsAny(combined, "h-captcha", "hcaptcha.com") ||
-			(strings.Contains(combined, "hcaptcha") && (input.HTTPStatus != 200 || containsAny(combined, "verify", "challenge", "human", "captcha", "robot", "continue"))))) {
+			(strings.Contains(combined, "hcaptcha") && (isNonOKStatus || containsAny(combined, "verify", "challenge", "human", "captcha", "robot", "continue"))))) {
 		return "captcha_hcaptcha", true
 	}
 	if containsAny(lowerFinalURL, "google.com/recaptcha", "recaptcha.net/") ||

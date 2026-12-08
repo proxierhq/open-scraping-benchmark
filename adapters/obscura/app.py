@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from urllib.parse import urlsplit
 
 from _shared.py_runtime import (
     ScrapeRequest,
@@ -14,15 +15,73 @@ from _shared.py_runtime import (
 )
 
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
+ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def _parse_allowed_private_proxy_hosts(raw: str | None = None) -> frozenset[str]:
+    val = os.environ.get("OBSCURA_ALLOW_PRIVATE_PROXY_HOSTS", "") if raw is None else raw
+    hosts = {item.strip().lower().strip("[]") for item in val.split(",") if item.strip()}
+    return frozenset(hosts)
+
+
+def validate_proxy_url(proxy_url: str) -> tuple[str, str]:
+    """Validate proxy_url strictly before launching Obscura.
+
+    Obscura v0.2.8 silently falls back to a direct connection if its HTTP client
+    rejects a malformed proxy URL, so fail closed before invoking the binary.
+    Returns (normalized_proxy_url, lowercase_hostname).
+    """
+    raw = proxy_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("proxy_url contains invalid whitespace or control characters")
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES:
+        raise ValueError(f"unsupported proxy_url scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("proxy_url missing hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("proxy_url has invalid port") from exc
+    if port is None or port < 1 or port > 65535:
+        raise ValueError("proxy_url missing valid port")
+    return raw, host
+
+
+def build_fetch_command(
+    req: ScrapeRequest,
+    *,
+    obscura_bin: str = OBSCURA_BIN,
+    allowed_private_proxy_hosts: frozenset[str] | None = None,
+) -> list[str]:
+    cmd = [obscura_bin, "fetch", req.url, "--dump", "html", "--stealth"]
+    if req.proxy_url:
+        normalized_proxy, proxy_host = validate_proxy_url(req.proxy_url)
+        cmd.extend(["--proxy", normalized_proxy])
+        allowed_hosts = (
+            _parse_allowed_private_proxy_hosts()
+            if allowed_private_proxy_hosts is None
+            else allowed_private_proxy_hosts
+        )
+        # Only permit dialing a private-network proxy when the proxy hostname
+        # explicitly matches our configured SSRF-enforcing egress proxy host.
+        if proxy_host in allowed_hosts:
+            cmd.append("--allow-private-network")
+    return cmd
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(5.0, req.timeout_ms / 1000.0)
-    cmd = [OBSCURA_BIN, "fetch", req.url, "--dump", "html", "--stealth"]
-    if req.proxy_url:
-        # Permit connecting to an internal Docker egress proxy (e.g. go-engine:8081)
-        # which enforces SSRF + blocklist + pinned public IP resolution upstream.
-        cmd.extend(["--proxy", req.proxy_url, "--allow-private-network"])
+    try:
+        cmd = build_fetch_command(req)
+    except ValueError as exc:
+        return ScrapeResult(
+            http_status=0,
+            final_url=req.url,
+            error_kind="proxy_error",
+            error_message=scrub_proxy_credentials(str(exc), req.proxy_url),
+        )
 
     try:
         proc = subprocess.run(
