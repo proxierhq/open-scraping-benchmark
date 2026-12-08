@@ -554,6 +554,116 @@ class PyRuntimeTest(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_navigation_final_response_challenge_settle_and_content_retry(self) -> None:
+        from _shared.py_runtime import (
+            filter_headers_subset,
+            looks_like_challenge,
+            navigate_and_capture_playwright_sync,
+        )
+
+        # Expanded WAF header allowlist preserves PX, Imperva, AWS WAF, and x-kpsdk-* headers.
+        filtered = filter_headers_subset(
+            {
+                "Content-Type": "text/html",
+                "X-PX-Blocked": "1",
+                "X-Iinfo": "10-1234",
+                "X-Amzn-Errortype": "WAF",
+                "X-Kpsdk-Cd": "abc",
+                "Set-Cookie": "secret=1",
+            }
+        )
+        self.assertEqual(filtered["x-px-blocked"], "1")
+        self.assertEqual(filtered["x-iinfo"], "10-1234")
+        self.assertEqual(filtered["x-amzn-errortype"], "WAF")
+        self.assertEqual(filtered["x-kpsdk-cd"], "abc")
+        self.assertNotIn("set-cookie", filtered)
+
+        self.assertTrue(looks_like_challenge(429, {"x-kpsdk-ct": "tok"}, "", "<html><script src='/ips.js'></script></html>"))
+        self.assertTrue(looks_like_challenge(403, {"cf-mitigated": "challenge"}, "Just a moment...", "<html><body>Checking</body></html>"))
+        self.assertFalse(looks_like_challenge(200, {"content-type": "text/html"}, "Hotel Reservations", "<html><body><h1>Welcome to Hyatt Hotels</h1>" + ("room details " * 40) + "</body></html>"))
+
+        # Simulate Kasada 429 initial response -> JS challenge reload -> 200 real page,
+        # plus a transient "page is navigating" error on page.content().
+        class FakeRequest:
+            def __init__(self, is_nav: bool) -> None:
+                self._is_nav = is_nav
+
+            def is_navigation_request(self) -> bool:
+                return self._is_nav
+
+        class FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], url: str, frame: object, is_nav: bool = True) -> None:
+                self.status = status
+                self.headers = headers
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest(is_nav)
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.main_frame = object()
+                self.sub_frame = object()
+                self.url = "https://example.com/hotels"
+                self._listeners: list = []
+                self._step = 0
+                self._content_calls = 0
+
+            def on(self, event: str, fn) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def _emit(self, resp: FakeResponse) -> None:
+                for fn in self._listeners:
+                    fn(resp)
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 10000):
+                initial = FakeResponse(429, {"x-kpsdk-ct": "tok", "content-type": "text/html"}, url, self.main_frame, True)
+                self._emit(initial)
+                # Subframe 200 must NOT overwrite main_frame 429!
+                self._emit(FakeResponse(200, {"content-type": "text/html"}, "https://sub.example.com", self.sub_frame, True))
+                return initial
+
+            def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                return
+
+            def wait_for_timeout(self, ms: int) -> None:
+                self._step += 1
+                if self._step == 1:
+                    # Challenge solves and main frame reloads to 200!
+                    self._emit(
+                        FakeResponse(
+                            200,
+                            {"content-type": "text/html; charset=utf-8"},
+                            "https://example.com/hotels/nyc",
+                            self.main_frame,
+                            True,
+                        )
+                    )
+                    self.url = "https://example.com/hotels/nyc"
+
+            def content(self) -> str:
+                self._content_calls += 1
+                if self._content_calls == 2:
+                    raise RuntimeError("Page.content: Unable to retrieve content because the page is navigating and changing the content.")
+                if self._step == 0:
+                    return "<html><head><title></title></head><body><script src='/ips.js'></script></body></html>"
+                return "<html><head><title>NYC Hotels</title></head><body><h1>Real Hotel Listings</h1>" + ("room rate " * 50) + "</body></html>"
+
+            def title(self) -> str:
+                return "" if self._step == 0 else "NYC Hotels"
+
+        page = FakePage()
+        res = navigate_and_capture_playwright_sync(
+            page,
+            ScrapeRequest(url="https://example.com/hotels", timeout_ms=10000),
+            max_challenge_settle_sec=5.0,
+        )
+        self.assertEqual(res.http_status, 200)
+        self.assertEqual(res.final_url, "https://example.com/hotels/nyc")
+        self.assertEqual(res.title, "NYC Hotels")
+        self.assertNotIn("x-kpsdk-ct", res.headers_subset)
+        self.assertIn("Real Hotel Listings", res.html)
+
 
 if __name__ == "__main__":
     unittest.main()

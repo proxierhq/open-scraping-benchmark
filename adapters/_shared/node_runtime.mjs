@@ -44,9 +44,14 @@ export const ALLOWED_HEADERS = new Set([
   "x-datadome",
   "x-kpsdk-ct",
   "x-amzn-waf-action",
+  "x-amzn-errortype",
+  "x-px-blocked",
+  "x-px-captcha",
+  "x-iinfo",
   "x-frame-options",
   "location",
 ]);
+export const ALLOWED_HEADER_PREFIXES = ["x-kpsdk-"];
 
 const URL_CREDENTIALS_RE = /((?:https?|socks[45]h?):\/\/)([^/\s@]+)@/gi;
 const VERSION_TOKEN_RE = /\b(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9._-]+)?)\b/;
@@ -243,7 +248,7 @@ export function filterHeadersSubset(headers, proxyUrl = "") {
       continue;
     }
     const key = String(rawKey).trim().toLowerCase();
-    if (!ALLOWED_HEADERS.has(key)) {
+    if (!ALLOWED_HEADERS.has(key) && !ALLOWED_HEADER_PREFIXES.some((p) => key.startsWith(p))) {
       continue;
     }
     const valRaw = Array.isArray(rawVal) ? rawVal.join(", ") : String(rawVal);
@@ -934,4 +939,353 @@ export function serveAdapter({
   });
 
   return server;
+}
+
+// ---------------------------------------------------------------------------
+// Shared browser navigation, challenge-settle & final-response helpers
+// ---------------------------------------------------------------------------
+
+export const CHALLENGE_SETTLE_MAX_MS = 12_000;
+const CHALLENGE_STATUSES = new Set([202, 403, 405, 429, 503]);
+const CHALLENGE_HEADERS = new Set([
+  "cf-mitigated",
+  "x-amzn-waf-action",
+  "x-datadome",
+  "x-kpsdk-ct",
+  "x-px-blocked",
+  "x-px-captcha",
+  "x-iinfo",
+]);
+const CHALLENGE_TITLE_TOKENS = [
+  "just a moment",
+  "checking your browser",
+  "attention required",
+  "one more step",
+  "ddos-guard",
+  "pardon our interruption",
+  "human verification",
+  "verify you are human",
+  "robot or human",
+  "access to this page has been denied",
+  "bot verification",
+];
+const CHALLENGE_HTML_TOKENS = [
+  "/cdn-cgi/challenge-platform",
+  "window._cf_chl_opt",
+  "cf-browser-verification",
+  "cf-turnstile",
+  "challenges.cloudflare.com",
+  "awswaf",
+  "aws-waf-captcha",
+  "gokuprops",
+  "challenge.js",
+  "captcha-delivery.com",
+  "geo.captcha-delivery.com",
+  "_kpsdk",
+  "ips.js",
+  "_incapsula_resource",
+  "px-captcha",
+  "bm-verify",
+  'http-equiv="refresh"',
+  "http-equiv='refresh'",
+];
+
+export function isNavigationInFlightError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("page is navigating") ||
+    msg.includes("execution context was destroyed") ||
+    msg.includes("navigating and changing the content")
+  );
+}
+
+export function isTimeoutError(err) {
+  const name = String(err?.name || "").toLowerCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  return name.includes("timeout") || msg.includes("timeout") || msg.includes("timed out");
+}
+
+export function looksLikeChallenge(httpStatus, headers, title, htmlText) {
+  const lowerTitle = String(title || "").trim().toLowerCase();
+  if (lowerTitle && CHALLENGE_TITLE_TOKENS.some((tok) => lowerTitle.includes(tok))) {
+    return true;
+  }
+
+  const html = String(htmlText || "");
+  const sampleHtml = html.slice(0, 32768).toLowerCase();
+  if (CHALLENGE_HTML_TOKENS.some((tok) => sampleHtml.includes(tok))) {
+    if (CHALLENGE_STATUSES.has(Number(httpStatus)) || html.length < 40_000) {
+      return true;
+    }
+  }
+
+  const headerEntries = headers && typeof headers === "object" ? Object.entries(headers) : [];
+  const hasWafHeader = headerEntries.some(([k]) => {
+    const lk = String(k).trim().toLowerCase();
+    return CHALLENGE_HEADERS.has(lk) || lk.startsWith("x-kpsdk-");
+  });
+
+  const { visibleTextSample } = extractHtmlMetadata(html.slice(0, 65536), 400);
+  if (CHALLENGE_STATUSES.has(Number(httpStatus))) {
+    if (hasWafHeader || visibleTextSample.length < 250 || html.length < 20_000) {
+      return true;
+    }
+  }
+
+  if (html.length < 12_000 && visibleTextSample.length < 40) {
+    return true;
+  }
+
+  return false;
+}
+
+export function attachMainFrameResponseTracker(page) {
+  const state = {
+    status: 0,
+    headers: {},
+    url: "",
+    navSeq: 0,
+  };
+
+  const onResponse = (resp) => {
+    try {
+      const frame = typeof resp?.frame === "function" ? resp.frame() : resp?.frame;
+      const mainFrame = typeof page?.mainFrame === "function" ? page.mainFrame() : page?.mainFrame;
+      if (mainFrame && frame && frame !== mainFrame) {
+        return;
+      }
+      const reqObj = typeof resp?.request === "function" ? resp.request() : resp?.request;
+      if (reqObj && typeof reqObj.isNavigationRequest === "function" && !reqObj.isNavigationRequest()) {
+        return;
+      }
+      const status = Number(typeof resp?.status === "function" ? resp.status() : resp?.status || 0);
+      if (status > 0) {
+        state.status = status;
+        const hdrs = typeof resp?.headers === "function" ? resp.headers() : resp?.headers;
+        state.headers = hdrs && typeof hdrs === "object" ? { ...hdrs } : {};
+        state.url = String(typeof resp?.url === "function" ? resp.url() : resp?.url || "");
+        state.navSeq += 1;
+      }
+    } catch {
+      // ignore response listener errors on torn-down pages
+    }
+  };
+
+  if (page && typeof page.on === "function") {
+    page.on("response", onResponse);
+  }
+  return state;
+}
+
+function raceDeadline(promise, ms, label = "operation timed out") {
+  const budget = Math.max(50, Number(ms) || 50);
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(label);
+      err.name = "TimeoutError";
+      reject(err);
+    }, budget);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export async function safePageContent(page, retries = 3, deadlineMs = null) {
+  let lastErr = null;
+  const maxAttempts = Math.max(1, Number(retries) || 1);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const p = page.content();
+      if (deadlineMs !== null) {
+        const rem = Math.max(250, deadlineMs - Date.now());
+        return String((await raceDeadline(p, rem, "page.content timed out")) || "");
+      }
+      return String((await p) || "");
+    } catch (err) {
+      lastErr = err;
+      if (!isNavigationInFlightError(err) || attempt + 1 >= maxAttempts) {
+        throw err;
+      }
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        throw err;
+      }
+      const loadRem = deadlineMs === null ? 2000 : Math.max(100, Math.min(2000, deadlineMs - Date.now()));
+      if (typeof page.waitForLoadState === "function") {
+        await page.waitForLoadState("load", { timeout: loadRem }).catch(() => {});
+      }
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        continue;
+      }
+      const sleepMs = deadlineMs === null ? 300 : Math.max(0, Math.min(300, deadlineMs - Date.now()));
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs));
+      }
+    }
+  }
+  if (lastErr) throw lastErr;
+  return "";
+}
+
+function resolveResponseMeta(tracker, initialResponse) {
+  let status = Number(tracker?.status || 0);
+  let headers = tracker?.headers && typeof tracker.headers === "object" ? { ...tracker.headers } : {};
+  if (status <= 0 && initialResponse) {
+    try {
+      status = Number(
+        typeof initialResponse.status === "function" ? initialResponse.status() : initialResponse.status || 0,
+      );
+      const hdrs =
+        typeof initialResponse.headers === "function" ? initialResponse.headers() : initialResponse.headers;
+      if (hdrs && typeof hdrs === "object") {
+        headers = { ...hdrs };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { status, headers };
+}
+
+export async function navigateAndCapturePlaywright(
+  page,
+  req,
+  {
+    skipGoto = false,
+    initialResponse = null,
+    tracker = null,
+    deadlineMs = null,
+    maxChallengeSettleMs = CHALLENGE_SETTLE_MAX_MS,
+    allowScreenshot = true,
+  } = {},
+) {
+  const timeoutMs = Math.max(500, Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS);
+  const deadline = deadlineMs !== null ? deadlineMs : Date.now() + timeoutMs;
+  const state = tracker || attachMainFrameResponseTracker(page);
+
+  let response = initialResponse;
+  if (!skipGoto) {
+    const gotoTimeout = Math.max(500, deadline - Date.now());
+    try {
+      response = await page.goto(req.url, {
+        waitUntil: "load",
+        timeout: gotoTimeout,
+      });
+    } catch (err) {
+      if (!isTimeoutError(err)) {
+        throw err;
+      }
+      let curUrl = "";
+      try {
+        curUrl = String((typeof page.url === "function" ? page.url() : page.url) || "");
+      } catch {
+        curUrl = "";
+      }
+      let partialHtml = "";
+      try {
+        partialHtml = await safePageContent(page, 2, deadline);
+      } catch {
+        partialHtml = "";
+      }
+      if (
+        Number(state.status || 0) <= 0 &&
+        (!partialHtml || partialHtml.length < 200 || curUrl === "" || curUrl === "about:blank")
+      ) {
+        throw err;
+      }
+    }
+  }
+
+  const remMs = deadline - Date.now();
+  if (remMs > 1500 && typeof page.waitForLoadState === "function") {
+    const idleMs = Math.min(3000, Math.max(500, Math.floor(remMs / 4)));
+    await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
+  }
+
+  let html = await safePageContent(page, 3, deadline);
+  let title = await raceDeadline(page.title().catch(() => ""), Math.max(250, Math.min(2000, deadline - Date.now()))).catch(() => "");
+  let { status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response);
+
+  const reserveMs = Math.min(2000, Math.floor(timeoutMs * 0.15));
+  const settleDeadline = Math.min(deadline - reserveMs, Date.now() + maxChallengeSettleMs);
+  while (Date.now() < settleDeadline && looksLikeChallenge(httpStatus, rawHeaders, title, html)) {
+    const prevSeq = state.navSeq;
+    const stepMs = Math.max(200, Math.min(1000, settleDeadline - Date.now()));
+    if (typeof page.waitForTimeout === "function") {
+      await page.waitForTimeout(stepMs).catch(() => {});
+    } else {
+      await new Promise((r) => setTimeout(r, stepMs));
+    }
+    if (state.navSeq > prevSeq && typeof page.waitForLoadState === "function") {
+      const loadRem = settleDeadline - Date.now();
+      if (loadRem > 300) {
+        await page.waitForLoadState("load", { timeout: Math.min(3000, loadRem) }).catch(() => {});
+        const idleRem = settleDeadline - Date.now();
+        if (idleRem > 300) {
+          await page.waitForLoadState("networkidle", { timeout: Math.min(1500, idleRem) }).catch(() => {});
+        }
+      }
+    }
+    try {
+      html = await safePageContent(page, 3, deadline);
+    } catch {
+      continue;
+    }
+    title = await raceDeadline(page.title().catch(() => ""), Math.max(250, Math.min(2000, deadline - Date.now()))).catch(() => "");
+    ({ status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response));
+  }
+
+  const headersSubset = filterHeadersSubset(rawHeaders, req.proxy_url);
+
+  let screenshotBytes = null;
+  if (allowScreenshot && req.capture_screenshot && typeof page.screenshot === "function") {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const remShot = deadline - Date.now();
+      if (remShot <= 250) {
+        break;
+      }
+      const shotMs = Math.min(5000, remShot);
+      try {
+        screenshotBytes = await page.screenshot({
+          type: "png",
+          fullPage: false,
+          timeout: shotMs,
+        });
+        break;
+      } catch (err) {
+        if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
+          const loadBudget = deadline - Date.now();
+          if (loadBudget > 250) {
+            await page.waitForLoadState("load", { timeout: Math.min(1500, loadBudget) }).catch(() => {});
+            continue;
+          }
+        }
+        screenshotBytes = null;
+        break;
+      }
+    }
+  }
+
+  let finalUrl = "";
+  try {
+    finalUrl = String((typeof page.url === "function" ? page.url() : page.url) || "");
+  } catch {
+    finalUrl = "";
+  }
+  if (!finalUrl || finalUrl === "about:blank") {
+    finalUrl = state.url || req.url;
+  }
+
+  return {
+    http_status: httpStatus,
+    final_url: finalUrl,
+    title: String(title || ""),
+    content_type: headersSubset["content-type"] || "",
+    body_bytes: Buffer.byteLength(html, "utf8"),
+    headers_subset: headersSubset,
+    html,
+    screenshot_bytes: screenshotBytes,
+  };
 }

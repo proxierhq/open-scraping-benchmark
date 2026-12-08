@@ -4,17 +4,26 @@
 
 import { Configuration, PlaywrightCrawler, ProxyConfiguration } from "crawlee";
 import {
-  filterHeadersSubset,
+  attachMainFrameResponseTracker,
+  navigateAndCapturePlaywright,
   resolvePackageVersion,
   serveAdapter,
 } from "./_shared/node_runtime.mjs";
 
 async function scrape(req) {
-  const timeoutSecs = Math.max(5, Math.ceil(req.timeout_ms / 1000));
-  const config = new Configuration({ persistStorage: false });
+  const timeoutMs = Math.max(5000, Number(req.timeout_ms) || 30000);
+  const deadlineMs = Date.now() + timeoutMs;
+  const timeoutSecs = Math.max(5, Math.ceil(timeoutMs / 1000));
+  const memoryMbytes = Number.parseInt(process.env.CRAWLEE_MEMORY_MBYTES || "1800", 10) || 1800;
+  const config = new Configuration({
+    persistStorage: false,
+    memoryMbytes,
+  });
 
   let captured = null;
   let capturedErr = null;
+  let tracker = null;
+  let trackedPage = null;
 
   const proxyConfiguration = req.proxy_url
     ? new ProxyConfiguration({ proxyUrls: [req.proxy_url] })
@@ -25,8 +34,9 @@ async function scrape(req) {
       headless: true,
       maxConcurrency: 1,
       maxRequestRetries: 0,
+      useSessionPool: false,
       navigationTimeoutSecs: timeoutSecs,
-      requestHandlerTimeoutSecs: timeoutSecs + 5,
+      requestHandlerTimeoutSecs: timeoutSecs + 15,
       proxyConfiguration,
       launchContext: {
         launchOptions: {
@@ -37,40 +47,40 @@ async function scrape(req) {
         useFingerprints: true,
       },
       preNavigationHooks: [
-        async ({ page }) => {
-          await page.setViewportSize({ width: 1280, height: 720 });
+        async ({ page }, gotoOptions) => {
+          trackedPage = page;
+          tracker = attachMainFrameResponseTracker(page);
+          await page.setViewportSize({ width: 1280, height: 720 }).catch(() => {});
+          if (gotoOptions && typeof gotoOptions === "object") {
+            gotoOptions.waitUntil = "load";
+          }
         },
       ],
       async requestHandler({ page, response }) {
-        const html = await page.content();
-        const title = await page.title().catch(() => "");
-        const headersSubset = filterHeadersSubset(response?.headers(), req.proxy_url);
-
-        let screenshotBytes = null;
-        if (req.capture_screenshot) {
+        captured = await navigateAndCapturePlaywright(page, req, {
+          skipGoto: true,
+          initialResponse: response,
+          tracker,
+          deadlineMs,
+        });
+      },
+      async failedRequestHandler({ page, response }, error) {
+        // If Crawlee aborted after a real HTTP response (e.g. 403/429/503 or load timeout
+        // on a page whose DOM already loaded), capture the response cleanly instead of throwing.
+        const activePage = page || trackedPage;
+        if (activePage && tracker && tracker.status > 0) {
           try {
-            screenshotBytes = await page.screenshot({
-              type: "png",
-              fullPage: false,
-              timeout: Math.min(5000, req.timeout_ms),
+            captured = await navigateAndCapturePlaywright(activePage, req, {
+              skipGoto: true,
+              initialResponse: response,
+              tracker,
+              deadlineMs,
             });
+            return;
           } catch {
-            screenshotBytes = null;
+            // Fall through to report the underlying error.
           }
         }
-
-        captured = {
-          http_status: response ? response.status() : 0,
-          final_url: page.url() || req.url,
-          title,
-          content_type: headersSubset["content-type"] || "",
-          body_bytes: Buffer.byteLength(html, "utf8"),
-          headers_subset: headersSubset,
-          html,
-          screenshot_bytes: screenshotBytes,
-        };
-      },
-      failedRequestHandler(_ctx, error) {
         capturedErr = error;
       },
     },
@@ -78,7 +88,7 @@ async function scrape(req) {
   );
 
   try {
-    await crawler.run([{ url: req.url, uniqueKey: `${Date.now()}-${Math.random()}` }]);
+    await crawler.run([req.url]);
   } finally {
     await crawler.teardown().catch(() => {});
   }

@@ -241,8 +241,18 @@ export function createFirecrawlScrapeFn({
         fetchImpl,
       );
 
-      // Self-hosted Firecrawl deployments may reject screenshot format; retry cleanly without it.
-      if (req.capture_screenshot && (!res.ok || !res.json?.success)) {
+      // Only retry without screenshot when Firecrawl appears to have rejected the
+      // screenshot format itself (not on target HTTP 403/429/503 blocks or timeouts).
+      const initialErrText = String(res.json?.error || "").toLowerCase();
+      const initialMetaStatus = Number(res.json?.data?.metadata?.statusCode || 0);
+      const isTimeoutErr = initialErrText.includes("timed out") || initialErrText.includes("timeout");
+      if (
+        req.capture_screenshot &&
+        (!res.ok || !res.json?.success) &&
+        !isTimeoutErr &&
+        initialMetaStatus === 0 &&
+        (initialErrText.includes("screenshot") || res.status === 400 || res.status === 422)
+      ) {
         res = await callFirecrawl(
           endpoint,
           { url: req.url, formats: ["html"], timeout: sidecarTimeoutMs },
@@ -253,12 +263,56 @@ export function createFirecrawlScrapeFn({
       }
 
       if (!res.ok || !res.json?.success) {
-        const errDetail = res.json?.error || `firecrawl sidecar returned HTTP ${res.status}`;
+        const errData = res.json?.data || {};
+        const errMeta = errData.metadata || {};
+        const errHtml = typeof errData.html === "string"
+          ? errData.html
+          : typeof errData.rawHtml === "string"
+            ? errData.rawHtml
+            : "";
+        const errStatusCode = Number(errMeta.statusCode || 0);
+        // If Firecrawl captured an actual HTTP response (e.g. 403/429/503 WAF page),
+        // verify enforced proxy egress before returning it for verdict classification.
+        if (errStatusCode > 0 && errHtml) {
+          cleanSidecarCompletion = true;
+          if (gatewaySession && gatewaySession.getForwardedRequests() === 0) {
+            return {
+              http_status: 0,
+              final_url: req.url,
+              error_kind: "proxy_error",
+              error_message:
+                "firecrawl returned error response without upstream-accepted egress through enforced per-attempt proxy gateway",
+            };
+          }
+          const errContentType = String(
+            errMeta["content-type"] || errMeta.contentType || "text/html; charset=utf-8",
+          );
+          const errHeaders = filterHeadersSubset(
+            { "content-type": errContentType, ...(errMeta.headers || {}) },
+            req.proxy_url,
+          );
+          return {
+            http_status: errStatusCode,
+            final_url: String(errMeta.sourceURL || errMeta.url || req.url),
+            title: String(errMeta.title || ""),
+            content_type: errContentType,
+            body_bytes: Buffer.byteLength(errHtml, "utf8"),
+            headers_subset: errHeaders,
+            html: errHtml,
+          };
+        }
+
+        const errDetail = String(res.json?.error || `firecrawl sidecar returned HTTP ${res.status}`);
+        const lowerErr = errDetail.toLowerCase();
+        const errKind =
+          lowerErr.includes("timed out") || lowerErr.includes("timeout")
+            ? "timeout"
+            : "scrape_error";
         return {
-          http_status: Number(res.json?.data?.metadata?.statusCode || 0),
+          http_status: errStatusCode,
           final_url: req.url,
-          error_kind: "scrape_error",
-          error_message: scrubProxyCredentials(String(errDetail), requestedProxy),
+          error_kind: errKind,
+          error_message: scrubProxyCredentials(errDetail, requestedProxy),
         };
       }
 

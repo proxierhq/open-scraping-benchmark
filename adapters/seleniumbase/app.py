@@ -1,87 +1,65 @@
-"""SeleniumBase UC mode adapter (headed via Xvfb)."""
+"""SeleniumBase UC + CDP mode adapter (headed via Xvfb)."""
 
 from __future__ import annotations
 
-import json
+import asyncio
+import base64
+import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
+import mycdp
 from seleniumbase import SB
 
 from _shared.py_runtime import (
+    CHALLENGE_SETTLE_MAX_SEC,
     ScrapeRequest,
     ScrapeResult,
     filter_headers_subset,
+    looks_like_challenge,
     resolve_package_version,
     serve_adapter,
 )
 
 
-def _format_sb_proxy(proxy_url: str) -> str | None:
+def _format_sb_proxy(proxy_url: str) -> tuple[str | None, tuple[str, str] | None, str]:
+    """Parse proxy_url into (sb_proxy_arg, cdp_auth_fallback, host_port).
+
+    Decodes percent-encoded userinfo so SeleniumBase does not send literal '%40'
+    to the proxy. When decoded credentials contain delimiter characters ('@' or ':')
+    that SeleniumBase 4.59.2's split-based parser would misparse, pass only host:port
+    to SB(...) and supply decoded credentials through CDP Fetch.AuthRequired instead.
+    """
     cleaned = (proxy_url or "").strip()
     if not cleaned:
-        return None
+        return None, None, ""
     parsed = urlparse(cleaned)
     if not parsed.hostname:
-        return None
-    host_port = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+        return None, None, ""
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    host_port = f"{host}:{parsed.port}" if parsed.port else host
     if parsed.username is not None:
-        creds = f"{parsed.username}:{parsed.password or ''}"
-        return f"{creds}@{host_port}"
-    return host_port
+        user = unquote(parsed.username)
+        pwd = unquote(parsed.password or "")
+        if "@" in user or ":" in user or "@" in pwd or ":" in pwd:
+            return host_port, (user, pwd), host_port
+        return f"{user}:{pwd}@{host_port}", None, host_port
+    return host_port, None, host_port
 
 
-def _get_root_frame_id(driver: Any) -> str:
+def _cdp_run_bounded(sb: Any, coro: Any, deadline: float, cap_sec: float | None = None) -> Any:
+    rem = deadline - time.monotonic()
+    if rem <= 0.05:
+        if hasattr(coro, "close"):
+            coro.close()
+        raise TimeoutError("seleniumbase CDP call exceeded scrape deadline")
+    budget = min(rem, cap_sec) if cap_sec is not None else rem
     try:
-        tree = driver.execute_cdp_cmd("Page.getFrameTree", {})
-        frame = (tree or {}).get("frameTree", {}).get("frame") or {}
-        return str(frame.get("id") or "")
-    except Exception:
-        return ""
-
-
-def _extract_top_level_status_from_perf_logs(driver: Any, root_frame_id: str) -> tuple[int, dict[str, Any]]:
-    """Extract top-level Document status/headers strictly for a known root_frame_id."""
-    if not root_frame_id:
-        return 0, {}
-    try:
-        entries = driver.get_log("performance")
-    except Exception:
-        return 0, {}
-    status = 0
-    headers: dict[str, Any] = {}
-    for entry in entries or []:
-        try:
-            msg = json.loads(entry.get("message", "")).get("message", {})
-        except Exception:
-            continue
-        if msg.get("method") != "Network.responseReceived":
-            continue
-        params = msg.get("params") or {}
-        if params.get("type") != "Document":
-            continue
-        frame_id = str(params.get("frameId") or "")
-        if not frame_id or frame_id != root_frame_id:
-            continue
-        resp = params.get("response") or {}
-        code = int(resp.get("status") or 0)
-        if code > 0:
-            status = code
-            headers = resp.get("headers") or {}
-    return status, headers
-
-
-def _verify_viewport(driver: Any, expected_w: int = 1280, expected_h: int = 720) -> bool:
-    try:
-        dims = driver.execute_script("return [window.innerWidth, window.innerHeight];")
-        return (
-            isinstance(dims, (list, tuple))
-            and len(dims) == 2
-            and int(dims[0]) == expected_w
-            and int(dims[1]) == expected_h
-        )
-    except Exception:
-        return False
+        return sb.cdp.loop.run_until_complete(asyncio.wait_for(coro, timeout=budget))
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError("seleniumbase CDP call timed out") from exc
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
@@ -91,65 +69,183 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         "headless": False,
         "page_load_strategy": "normal",
     }
-    sb_proxy = _format_sb_proxy(req.proxy_url)
+    sb_proxy, cdp_proxy_auth, proxy_host_port = _format_sb_proxy(req.proxy_url)
     if sb_proxy:
         sb_kwargs["proxy"] = sb_proxy
 
-    timeout_sec = max(5, int(req.timeout_ms / 1000))
+    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
+
     with SB(**sb_kwargs) as sb:
-        sb.set_window_size(1280, 720)
-        # Enforce exact 1280x720 inner page viewport via CDP (not just outer window chrome).
+        sb.activate_cdp_mode("about:blank")
+
+        captured: dict[str, Any] = {
+            "status": 0,
+            "headers": {},
+            "url": "",
+            "main_frame_id": "",
+            "nav_seq": 0,
+        }
+
+        if cdp_proxy_auth is not None:
+            def _on_paused(event: mycdp.fetch.RequestPaused) -> None:
+                try:
+                    sb.cdp.loop.create_task(sb.cdp.page.send(mycdp.fetch.continue_request(request_id=event.request_id)))
+                except Exception:
+                    pass
+
+            def _on_auth(event: mycdp.fetch.AuthRequired) -> None:
+                try:
+                    chal = getattr(event, "auth_challenge", None)
+                    src = str(getattr(chal, "source", "") or "").lower()
+                    origin = str(getattr(chal, "origin", "") or "").lower()
+                    if src == "proxy" and proxy_host_port.lower() in origin:
+                        resp = mycdp.fetch.AuthChallengeResponse(
+                            response="ProvideCredentials",
+                            username=cdp_proxy_auth[0],
+                            password=cdp_proxy_auth[1],
+                        )
+                    elif src == "proxy":
+                        resp = mycdp.fetch.AuthChallengeResponse(response="CancelAuth")
+                    else:
+                        resp = mycdp.fetch.AuthChallengeResponse(response="Default")
+                    sb.cdp.loop.create_task(
+                        sb.cdp.page.send(
+                            mycdp.fetch.continue_with_auth(
+                                request_id=event.request_id,
+                                auth_challenge_response=resp,
+                            )
+                        )
+                    )
+                except Exception:
+                    pass
+
+            sb.cdp.add_handler(mycdp.fetch.RequestPaused, _on_paused)
+            sb.cdp.add_handler(mycdp.fetch.AuthRequired, _on_auth)
+            _cdp_run_bounded(sb, sb.cdp.page.send(mycdp.fetch.enable(handle_auth_requests=True)), deadline, cap_sec=3.0)
+
         try:
-            sb.driver.execute_cdp_cmd(
-                "Emulation.setDeviceMetricsOverride",
-                {
-                    "width": 1280,
-                    "height": 720,
-                    "deviceScaleFactor": 1,
-                    "mobile": False,
-                },
-            )
+            tree = _cdp_run_bounded(sb, sb.cdp.page.send(mycdp.page.get_frame_tree()), deadline, cap_sec=3.0)
+            frame = getattr(tree, "frame", None)
+            fid = getattr(frame, "id_", None) or getattr(frame, "id", None)
+            if fid:
+                captured["main_frame_id"] = str(fid)
         except Exception:
             pass
 
-        sb.driver.set_page_load_timeout(timeout_sec)
-        sb.uc_open_with_reconnect(req.url, reconnect_time=3)
+        def _on_response(event: mycdp.network.ResponseReceived) -> None:
+            try:
+                res_type = str(getattr(event, "type_", "") or "").lower()
+                if not res_type.endswith("document"):
+                    return
+                frame_id = str(getattr(event, "frame_id", "") or "")
+                if captured["main_frame_id"]:
+                    if frame_id and frame_id != captured["main_frame_id"]:
+                        return
+                elif frame_id:
+                    captured["main_frame_id"] = frame_id
+                resp = getattr(event, "response", None)
+                status = int(getattr(resp, "status", 0) or 0)
+                if status > 0:
+                    captured["status"] = status
+                    raw_h = getattr(resp, "headers", None)
+                    captured["headers"] = dict(raw_h) if isinstance(raw_h, dict) else {}
+                    captured["url"] = str(getattr(resp, "url", "") or "")
+                    captured["nav_seq"] = int(captured["nav_seq"]) + 1
+            except Exception:
+                pass
 
-        html_text = str(sb.get_page_source() or "")
-        final_url = str(sb.get_current_url() or req.url)
-        title = str(sb.get_title() or "")
+        sb.cdp.add_handler(mycdp.network.ResponseReceived, _on_response)
 
-        # Re-assert inner viewport and verify actual dimensions before screenshot.
+        nav_timed_out = False
         try:
-            sb.driver.execute_cdp_cmd(
-                "Emulation.setDeviceMetricsOverride",
-                {
-                    "width": 1280,
-                    "height": 720,
-                    "deviceScaleFactor": 1,
-                    "mobile": False,
-                },
-            )
-        except Exception:
-            pass
+            _cdp_run_bounded(sb, sb.cdp.page.get(req.url), deadline)
+        except TimeoutError:
+            nav_timed_out = True
+
+        if not nav_timed_out and (deadline - time.monotonic()) > 1.5:
+            try:
+                _cdp_run_bounded(sb, sb.cdp.page.wait(), deadline, cap_sec=2.0)
+            except Exception:
+                pass
+
+        if nav_timed_out and time.monotonic() >= deadline and int(captured["status"]) <= 0:
+            raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
+
+        def _read_page_bounded() -> tuple[str, str, str]:
+            html_val = ""
+            for _ in range(3):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    html_val = str(
+                        _cdp_run_bounded(sb, sb.cdp.page.get_content(), deadline, cap_sec=3.0) or ""
+                    )
+                    break
+                except Exception:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.3:
+                        break
+                    sb.cdp.sleep(min(0.25, rem))
+            title_val = ""
+            if time.monotonic() < deadline:
+                try:
+                    raw_t = _cdp_run_bounded(sb, sb.cdp.page.evaluate("document.title"), deadline, cap_sec=1.5)
+                    if isinstance(raw_t, str):
+                        title_val = raw_t
+                except Exception:
+                    title_val = ""
+            url_val = ""
+            if time.monotonic() < deadline:
+                try:
+                    raw_u = _cdp_run_bounded(sb, sb.cdp.page.evaluate("window.location.href"), deadline, cap_sec=1.5)
+                    if isinstance(raw_u, str):
+                        url_val = raw_u
+                except Exception:
+                    url_val = ""
+            return html_val, title_val, url_val
+
+        html_text, title, final_url = _read_page_bounded()
+        if nav_timed_out and int(captured["status"]) <= 0 and len(html_text) < 200:
+            raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
+
+        # Bounded challenge-settle loop (up to 12s within timeout_ms) for JS challenges.
+        reserve_sec = min(2.0, timeout_sec * 0.15)
+        settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
+        while time.monotonic() < settle_deadline and looks_like_challenge(
+            int(captured["status"]),
+            captured["headers"],
+            title,
+            html_text,
+        ):
+            step = min(1.0, max(0.2, settle_deadline - time.monotonic()))
+            sb.cdp.sleep(step)
+            html_text, title, final_url = _read_page_bounded()
 
         screenshot_bytes: bytes | None = None
-        if req.capture_screenshot and _verify_viewport(sb.driver, 1280, 720):
+        if req.capture_screenshot and (deadline - time.monotonic()) > 0.3:
             try:
-                screenshot_bytes = sb.driver.get_screenshot_as_png()
+                shot_b64 = _cdp_run_bounded(
+                    sb,
+                    sb.cdp.page.send(mycdp.page.capture_screenshot(format_="png")),
+                    deadline,
+                    cap_sec=4.0,
+                )
+                if isinstance(shot_b64, str) and shot_b64:
+                    screenshot_bytes = base64.b64decode(shot_b64)
             except Exception:
                 screenshot_bytes = None
 
-        # Never fabricate HTTP 200; require a verified root frame ID or report 0.
-        root_frame_id = _get_root_frame_id(sb.driver)
-        http_status, raw_headers = _extract_top_level_status_from_perf_logs(sb.driver, root_frame_id)
-        headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
+        headers_subset = filter_headers_subset(captured["headers"], req.proxy_url)
         content_type = headers_subset.get("content-type", "")
         if not content_type and html_text:
             content_type = "text/html; charset=utf-8"
 
+        if not final_url or final_url == "about:blank":
+            final_url = str(captured["url"] or req.url)
+
         return ScrapeResult(
-            http_status=http_status,
+            http_status=int(captured["status"]),
             final_url=final_url,
             title=title,
             content_type=content_type,

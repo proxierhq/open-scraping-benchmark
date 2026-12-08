@@ -1,3 +1,5 @@
 cloakbrowser==0.6.5
+geoip2>=4.0
+socksio>=1.0
 playwright==1.64.1
 Pillow>=11.0,<13.0

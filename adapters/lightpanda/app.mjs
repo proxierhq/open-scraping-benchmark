@@ -6,8 +6,13 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import { pathToFileURL } from "node:url";
 import {
+  CHALLENGE_SETTLE_MAX_MS,
+  attachMainFrameResponseTracker,
   filterHeadersSubset,
+  isTimeoutError,
+  looksLikeChallenge,
   resolveCommandVersion,
+  safePageContent,
   serveAdapter,
 } from "../_shared/node_runtime.mjs";
 
@@ -107,6 +112,7 @@ export function createLightpandaScrapeFn({
     );
 
     const timeoutMs = resolveTimeoutMs(req.timeout_ms, 30000);
+    const deadline = Date.now() + timeoutMs;
     const hardDeadlineMs = timeoutMs + Math.max(0, Number(deadlineGraceMs) || 0);
     let browser = null;
     let timedOut = false;
@@ -147,21 +153,63 @@ export function createLightpandaScrapeFn({
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
       }
 
-      const response = await page.goto(req.url, {
-        waitUntil: "domcontentloaded",
-        timeout: timeoutMs,
-      });
+      const tracker = attachMainFrameResponseTracker(page);
+      let response = null;
+      const gotoBudget = Math.max(500, deadline - Date.now());
+      try {
+        response = await page.goto(req.url, {
+          waitUntil: "load",
+          timeout: gotoBudget,
+        });
+      } catch (err) {
+        if (!isTimeoutError(err) || timedOut) {
+          throw err;
+        }
+        const partial = await safePageContent(page, 2).catch(() => "");
+        if (tracker.status <= 0 && partial.length < 200) {
+          throw err;
+        }
+      }
       if (timedOut) {
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
       }
 
-      const html = await page.content();
-      const title = await page.title().catch(() => "");
-      const headersSubset = filterHeadersSubset(response?.headers(), req.proxy_url);
+      let html = await safePageContent(page, 3);
+      let title = await page.title().catch(() => "");
+      let httpStatus = tracker.status || (response ? response.status() : 0);
+      let rawHeaders = Object.keys(tracker.headers).length > 0
+        ? tracker.headers
+        : (response?.headers?.() || {});
+
+      // Bounded challenge-settle loop within remaining timeout budget.
+      const reserveMs = Math.min(1500, Math.floor(timeoutMs * 0.15));
+      const settleDeadline = Math.min(deadline - reserveMs, Date.now() + CHALLENGE_SETTLE_MAX_MS);
+      while (!timedOut && Date.now() < settleDeadline && looksLikeChallenge(httpStatus, rawHeaders, title, html)) {
+        const stepMs = Math.max(200, Math.min(1000, settleDeadline - Date.now()));
+        await new Promise((r) => setTimeout(r, stepMs));
+        if (timedOut) break;
+        html = await safePageContent(page, 2).catch(() => html);
+        title = await page.title().catch(() => title);
+        if (tracker.status > 0) {
+          httpStatus = tracker.status;
+          rawHeaders = tracker.headers;
+        }
+      }
+
+      const headersSubset = filterHeadersSubset(rawHeaders, req.proxy_url);
+      let finalUrl = "";
+      try {
+        finalUrl = String(page.url() || "");
+      } catch {
+        finalUrl = "";
+      }
+      if (!finalUrl || finalUrl === "about:blank") {
+        finalUrl = tracker.url || req.url;
+      }
 
       return {
-        http_status: response ? response.status() : 0,
-        final_url: page.url() || req.url,
+        http_status: httpStatus,
+        final_url: finalUrl,
         title,
         content_type: headersSubset["content-type"] || (html ? "text/html; charset=utf-8" : ""),
         body_bytes: Buffer.byteLength(html, "utf8"),

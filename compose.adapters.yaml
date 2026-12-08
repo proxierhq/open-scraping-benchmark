@@ -5,6 +5,7 @@ services:
   # HTTP Adapters (2)
   # ---------------------------------------------------------------------------
   adapter-curl-cffi:
+    init: true
     image: proxier-adapter-curl-cffi:latest
     container_name: proxier-adapter-curl-cffi
     build:
@@ -20,6 +21,7 @@ services:
       - proxier-adapters-net
 
   adapter-scrapy:
+    init: true
     image: proxier-adapter-scrapy:latest
     container_name: proxier-adapter-scrapy
     build:
@@ -38,6 +40,7 @@ services:
   # Node.js Browser Adapters (3) + Self-Hosted Firecrawl Sidecars
   # ---------------------------------------------------------------------------
   adapter-playwright:
+    init: true
     image: proxier-adapter-playwright:latest
     container_name: proxier-adapter-playwright
     build:
@@ -54,6 +57,7 @@ services:
       - proxier-adapters-net
 
   adapter-crawlee-js:
+    init: true
     image: proxier-adapter-crawlee-js:latest
     container_name: proxier-adapter-crawlee-js
     build:
@@ -61,6 +65,7 @@ services:
       dockerfile: crawlee-js/Dockerfile
     restart: unless-stopped
     environment:
+      CRAWLEE_MEMORY_MBYTES: "1800"
       ADAPTER_BIND_ADDR: ":8090"
     shm_size: 256m
     cpus: "1.0"
@@ -70,6 +75,7 @@ services:
       - proxier-adapters-net
 
   adapter-firecrawl:
+    init: true
     image: proxier-adapter-firecrawl:latest
     container_name: proxier-adapter-firecrawl
     build:
@@ -153,6 +159,7 @@ services:
       - proxier-firecrawl-internal
 
   firecrawl-playwright:
+    init: true
     image: proxier-firecrawl-playwright:${FIRECRAWL_VERSION:-v2.11.900}
     container_name: proxier-firecrawl-playwright
     build:
@@ -226,6 +233,7 @@ services:
   # Python Browser Adapters (12)
   # ---------------------------------------------------------------------------
   adapter-patchright:
+    init: true
     image: proxier-adapter-patchright:latest
     container_name: proxier-adapter-patchright
     build:
@@ -242,6 +250,7 @@ services:
       - proxier-adapters-net
 
   adapter-camoufox:
+    init: true
     image: proxier-adapter-camoufox:latest
     container_name: proxier-adapter-camoufox
     build:
@@ -258,6 +267,7 @@ services:
       - proxier-adapters-net
 
   adapter-scrapling:
+    init: true
     image: proxier-adapter-scrapling:latest
     container_name: proxier-adapter-scrapling
     build:
@@ -274,6 +284,7 @@ services:
       - proxier-adapters-net
 
   adapter-crawlee-python:
+    init: true
     image: proxier-adapter-crawlee-python:latest
     container_name: proxier-adapter-crawlee-python
     build:
@@ -281,6 +292,7 @@ services:
       dockerfile: crawlee-python/Dockerfile
     restart: unless-stopped
     environment:
+      CRAWLEE_MEMORY_MBYTES: "1800"
       ADAPTER_BIND_ADDR: ":8090"
     shm_size: 256m
     cpus: "1.0"
@@ -290,6 +302,7 @@ services:
       - proxier-adapters-net
 
   adapter-botasaurus:
+    init: true
     image: proxier-adapter-botasaurus:latest
     container_name: proxier-adapter-botasaurus
     build:
@@ -306,6 +319,7 @@ services:
       - proxier-adapters-net
 
   adapter-crawl4ai:
+    init: true
     image: proxier-adapter-crawl4ai:latest
     container_name: proxier-adapter-crawl4ai
     build:
@@ -322,6 +336,7 @@ services:
       - proxier-adapters-net
 
   adapter-shardbrowser:
+    init: true
     image: proxier-adapter-shardbrowser:latest
     pull_policy: build
     container_name: proxier-adapter-shardbrowser
@@ -339,6 +354,7 @@ services:
       - proxier-adapters-net
 
   adapter-clearcote:
+    init: true
     image: proxier-adapter-clearcote:latest
     container_name: proxier-adapter-clearcote
     build:
@@ -355,6 +371,7 @@ services:
       - proxier-adapters-net
 
   adapter-invisible-playwright:
+    init: true
     image: proxier-adapter-invisible-playwright:latest
     container_name: proxier-adapter-invisible-playwright
     build:
@@ -371,6 +388,7 @@ services:
       - proxier-adapters-net
 
   adapter-cloakbrowser:
+    init: true
     image: proxier-adapter-cloakbrowser:latest
     pull_policy: build
     container_name: proxier-adapter-cloakbrowser
@@ -388,6 +406,7 @@ services:
       - proxier-adapters-net
 
   adapter-seleniumbase:
+    init: true
     image: proxier-adapter-seleniumbase:latest
     container_name: proxier-adapter-seleniumbase
     build:
@@ -404,6 +423,7 @@ services:
       - proxier-adapters-net
 
   adapter-zendriver:
+    init: true
     image: proxier-adapter-zendriver:latest
     container_name: proxier-adapter-zendriver
     build:
@@ -423,6 +443,7 @@ services:
   # Native / CDP Browser Adapters (3)
   # ---------------------------------------------------------------------------
   adapter-chrome-cdp:
+    init: true
     image: proxier-adapter-chrome-cdp:latest
     container_name: proxier-adapter-chrome-cdp
     build:
@@ -439,6 +460,7 @@ services:
       - proxier-adapters-net
 
   adapter-lightpanda:
+    init: true
     image: proxier-adapter-lightpanda:latest
     container_name: proxier-adapter-lightpanda
     build:
@@ -454,6 +476,7 @@ services:
       - proxier-adapters-net
 
   adapter-obscura:
+    init: true
     image: proxier-adapter-obscura:latest
     container_name: proxier-adapter-obscura
     build:

@@ -2,75 +2,78 @@
 
 from __future__ import annotations
 
+import os
+import time
 from typing import Any
 
+# Freeze binary selection strictly to the build-time cloakbrowser 0.6.5 binary;
+# never allow environment overrides or background auto-upgrades at runtime.
+os.environ["CLOAKBROWSER_AUTO_UPDATE"] = "false"
+
 from cloakbrowser import launch
+from cloakbrowser.config import get_chromium_version
+
+_PINNED_CHROMIUM_VERSION = get_chromium_version()
+os.environ["CLOAKBROWSER_VERSION"] = _PINNED_CHROMIUM_VERSION
 
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
-    filter_headers_subset,
+    navigate_and_capture_playwright_sync,
     resolve_package_version,
     serve_adapter,
 )
 
 
+def _is_transient_geoip_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return "geoip" in msg or "egress ip" in msg or "502" in msg
+
+
 def scrape(req: ScrapeRequest) -> ScrapeResult:
     launch_kwargs: dict[str, Any] = {
         "headless": False,
+        "humanize": True,
         "args": ["--no-sandbox", "--disable-dev-shm-usage"],
     }
     if req.proxy_url:
         launch_kwargs["proxy"] = req.proxy_url
+        launch_kwargs["geoip"] = True
 
-    browser = launch(**launch_kwargs)
-    try:
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 720},
-            ignore_https_errors=True,
-        )
-        page = context.new_page()
-        response = page.goto(req.url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+    deadline = time.monotonic() + max(5.0, req.timeout_ms / 1000.0)
+    last_exc: BaseException | None = None
 
-        settle_ms = min(3000, max(500, req.timeout_ms // 4))
+    for attempt in range(2):
+        browser = None
         try:
-            page.wait_for_load_state("networkidle", timeout=settle_ms)
-        except Exception:
-            pass
+            browser = launch(**launch_kwargs)
+            # Call browser.new_page() directly to preserve CloakBrowser's native
+            # fingerprint viewport, locale, and timezone without overriding them.
+            page = browser.new_page()
+            rem_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+            attempt_req = ScrapeRequest(
+                url=req.url,
+                proxy_url=req.proxy_url,
+                timeout_ms=rem_ms,
+                capture_screenshot=req.capture_screenshot,
+            )
+            return navigate_and_capture_playwright_sync(page, attempt_req)
+        except Exception as exc:
+            last_exc = exc
+            remaining = deadline - time.monotonic()
+            if attempt == 0 and req.proxy_url and _is_transient_geoip_error(exc) and remaining > 10.0:
+                time.sleep(0.5)
+                continue
+            raise
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
-        html_text = page.content()
-        try:
-            title = page.title()
-        except Exception:
-            title = ""
-        headers_subset = filter_headers_subset(
-            response.headers if response is not None else {},
-            req.proxy_url,
-        )
-
-        screenshot_bytes: bytes | None = None
-        if req.capture_screenshot:
-            try:
-                screenshot_bytes = page.screenshot(
-                    type="png",
-                    full_page=False,
-                    timeout=min(5000, req.timeout_ms),
-                )
-            except Exception:
-                screenshot_bytes = None
-
-        return ScrapeResult(
-            http_status=response.status if response is not None else 0,
-            final_url=page.url or req.url,
-            title=title,
-            content_type=headers_subset.get("content-type", ""),
-            body_bytes=len(html_text.encode("utf-8", errors="replace")),
-            headers_subset=headers_subset,
-            html=html_text,
-            screenshot_bytes=screenshot_bytes,
-        )
-    finally:
-        browser.close()
+    assert last_exc is not None
+    raise last_exc
 
 
 if __name__ == "__main__":
