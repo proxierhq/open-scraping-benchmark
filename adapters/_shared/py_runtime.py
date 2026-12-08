@@ -1145,7 +1145,9 @@ def run_scrape_in_subprocess(
     detached setsid() browser children) is killed unconditionally within
     timeout_ms + grace_sec, preventing a stalled target from deadlocking the mutex.
     """
-    wall_timeout = max(0.05, req.timeout_ms / 1000.0) + max(0.5, float(grace_sec))
+    total_budget = max(0.05, req.timeout_ms / 1000.0) + max(0.2, float(grace_sec))
+    hard_stop = time.monotonic() + total_budget
+    term_reserve_sec = min(0.8, max(0.05, float(grace_sec) * 0.25))
     worker_tag = uuid.uuid4().hex
     child_env = dict(os.environ)
     child_env["PROXIER_WORKER_TAG"] = worker_tag
@@ -1186,11 +1188,18 @@ def run_scrape_in_subprocess(
             )
             exited = False
             try:
-                exited = _wait_child_without_reaping(proc.pid, wall_timeout)
+                wait_budget = max(0.0, (hard_stop - term_reserve_sec) - time.monotonic())
+                exited = _wait_child_without_reaping(proc.pid, wait_budget)
                 if not exited:
                     timed_out = True
             finally:
-                _terminate_process_group(proc, worker_tag=worker_tag, already_exited=exited)
+                term_wait = max(0.0, hard_stop - time.monotonic())
+                _terminate_process_group(
+                    proc,
+                    worker_tag=worker_tag,
+                    already_exited=exited,
+                    term_wait_sec=term_wait,
+                )
                 returncode = proc.returncode
 
         if timed_out:

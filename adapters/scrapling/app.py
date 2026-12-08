@@ -28,27 +28,44 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + timeout_sec
     tracker_holder: dict[str, Any] = {"tracker": None}
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
-    dcl_snapshot: dict[str, str] = {"html": "", "title": "", "url": ""}
+    dcl_snapshot: dict[str, Any] = {
+        "html": "",
+        "title": "",
+        "url": "",
+        "status": 0,
+        "headers": {},
+    }
 
     def page_setup(page: Any) -> None:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
 
         def _on_domcontentloaded(*_args: Any) -> None:
-            # Snapshot DOM on domcontentloaded so if a slow third-party asset blocks
-            # window.onload and causes Scrapling's fetch() to raise TimeoutError
-            # before page_action runs, we can still rescue the loaded HTTP 200 DOM.
+            # Snapshot DOM together with the current navigation's HTTP metadata so
+            # a slow asset blocking window.onload can rescue a coherent response
+            # without mixing HTML and status/headers from different navigations.
             try:
                 if time.monotonic() >= deadline:
                     return
-                dcl_snapshot["html"] = str(page.content() or "")
+                html = str(page.content() or "")
+                if not html:
+                    return
+                title = ""
                 try:
-                    dcl_snapshot["title"] = str(page.title() or "")
+                    title = str(page.title() or "")
                 except Exception:
-                    pass
+                    title = ""
+                cur_url = ""
                 try:
-                    dcl_snapshot["url"] = str(page.url or "")
+                    cur_url = str(page.url or "")
                 except Exception:
-                    pass
+                    cur_url = ""
+                tracker = tracker_holder.get("tracker") or {}
+                dcl_snapshot["html"] = html
+                dcl_snapshot["title"] = title
+                dcl_snapshot["url"] = cur_url or str(tracker.get("url") or "")
+                dcl_snapshot["status"] = int(tracker.get("status") or 0)
+                raw_headers = tracker.get("headers")
+                dcl_snapshot["headers"] = dict(raw_headers) if isinstance(raw_headers, dict) else {}
             except Exception:
                 pass
 
@@ -106,19 +123,18 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     except Exception as exc:
         if not is_timeout_error(exc):
             raise
-        tracker = tracker_holder.get("tracker") or {}
-        rescued_status = int(tracker.get("status") or 0)
-        rescued_html = dcl_snapshot["html"]
-        rescued_url = dcl_snapshot["url"] or str(tracker.get("url") or req.url)
-        if rescued_status > 0 or (len(rescued_html) >= 200 and rescued_url not in ("", "about:blank")):
-            headers_subset = filter_headers_subset(tracker.get("headers") or {}, req.proxy_url)
+        rescued_html = str(dcl_snapshot["html"] or "")
+        rescued_url = str(dcl_snapshot["url"] or req.url)
+        rescued_status = int(dcl_snapshot["status"] or 0)
+        if len(rescued_html) >= 200 and rescued_url not in ("", "about:blank"):
+            headers_subset = filter_headers_subset(dcl_snapshot["headers"], req.proxy_url)
             content_type = headers_subset.get("content-type", "")
-            if not content_type and rescued_html:
+            if not content_type:
                 content_type = "text/html; charset=utf-8"
             return ScrapeResult(
                 http_status=rescued_status,
                 final_url=rescued_url,
-                title=dcl_snapshot["title"],
+                title=str(dcl_snapshot["title"] or ""),
                 content_type=content_type,
                 body_bytes=len(rescued_html.encode("utf-8", errors="replace")),
                 headers_subset=headers_subset,

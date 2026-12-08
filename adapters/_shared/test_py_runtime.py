@@ -805,12 +805,13 @@ if __name__ == "__main__":
             with self.assertRaises(TimeoutError):
                 run_scrape_in_subprocess(
                     worker_script,
-                    ScrapeRequest(url="https://example.com/hang", timeout_ms=1000),
+                    ScrapeRequest(url="https://example.com/hang", timeout_ms=200),
                     adapter_slug="fake",
                     grace_sec=0.5,
                 )
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 4.5)
+            # Total wall time including SIGTERM wait + SIGKILL must stay within budget (+small OS jitter).
+            self.assertLess(elapsed, 1.05)
             # Grandchild PID written before hang MUST be dead after process-group SIGKILL.
             with open(pid_file, "r", encoding="utf-8") as pf:
                 gc_pid = int(pf.read().strip())
@@ -945,7 +946,7 @@ if __name__ == "__main__":
             def title(self) -> str:
                 return "DCL Rescued"
 
-        mode = {"emit_dom": True}
+        mode = {"case": "dcl_then_later_nav"}
 
         class FakeStealthySession:
             def __init__(self, **kwargs: object) -> None:
@@ -963,9 +964,15 @@ if __name__ == "__main__":
                 page_setup = self.kwargs.get("page_setup")
                 if callable(page_setup):
                     page_setup(page)
-                if mode["emit_dom"]:
+                if mode["case"] == "dcl_then_later_nav":
                     page.emit("response", FakeResponse(200, url, page.main_frame))
                     page.emit("domcontentloaded")
+                    # A subsequent navigation 403 must NOT overwrite the snapshot's 200 metadata.
+                    later = FakeResponse(403, "https://example.com/blocked", page.main_frame)
+                    later.headers = {"content-type": "text/html", "cf-mitigated": "challenge"}
+                    page.emit("response", later)
+                elif mode["case"] == "resp_without_dcl":
+                    page.emit("response", FakeResponse(200, url, page.main_frame))
                 raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
 
         fake_scrapling = types.ModuleType("scrapling")
@@ -988,10 +995,16 @@ if __name__ == "__main__":
 
             res = mod._scrape_in_worker(ScrapeRequest(url="https://example.com/slow-asset", timeout_ms=5000))
             self.assertEqual(res.http_status, 200)
+            self.assertNotIn("cf-mitigated", res.headers_subset)
             self.assertEqual(res.title, "DCL Rescued")
             self.assertIn("Catalog", res.html)
 
-            mode["emit_dom"] = False
+            # HTTP 200 without domcontentloaded snapshot must preserve TimeoutError.
+            mode["case"] = "resp_without_dcl"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/no-dcl", timeout_ms=5000))
+
+            mode["case"] = "dead"
             with self.assertRaises(TimeoutError):
                 mod._scrape_in_worker(ScrapeRequest(url="https://example.com/dead", timeout_ms=5000))
         finally:
