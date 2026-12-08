@@ -1098,6 +1098,7 @@ def _terminate_process_group(
         return
     try:
         if proc.returncode is None:
+            known_tagged: list[int] = []
             if not already_exited:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
@@ -1105,13 +1106,18 @@ def _terminate_process_group(
                     pass
                 except Exception:
                     pass
-                for pid in _find_tagged_pids(worker_tag):
+                scan_t0 = time.monotonic()
+                known_tagged = _find_tagged_pids(worker_tag)
+                scan_cost = max(0.05, time.monotonic() - scan_t0)
+                for pid in known_tagged:
                     try:
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
                         pass
+                # Reserve headroom before hard_stop for the final /proc scan and SIGKILL delivery.
+                kill_reserve = min(0.15, scan_cost * 2.0)
                 wait_sec = (
-                    max(0.0, hard_stop - time.monotonic())
+                    max(0.0, (hard_stop - kill_reserve) - time.monotonic())
                     if hard_stop is not None
                     else max(0.0, term_wait_sec)
                 )
@@ -1123,7 +1129,9 @@ def _terminate_process_group(
                 pass
             except Exception:
                 pass
-            for pid in _find_tagged_pids(worker_tag):
+            kill_targets = set(known_tagged)
+            kill_targets.update(_find_tagged_pids(worker_tag))
+            for pid in kill_targets:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
