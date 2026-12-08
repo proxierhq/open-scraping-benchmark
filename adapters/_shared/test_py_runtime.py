@@ -932,6 +932,7 @@ if __name__ == "__main__":
                 self.main_frame = FakeFrame()
                 self.url = url
                 self._listeners: dict[str, list[object]] = {}
+                self.emit_during_title = False
 
             def on(self, event: str, fn: object) -> None:
                 self._listeners.setdefault(event, []).append(fn)
@@ -944,6 +945,10 @@ if __name__ == "__main__":
                 return "<html><head><title>DCL Rescued</title></head><body><h1>Catalog</h1>" + ("item " * 60) + "</body></html>"
 
             def title(self) -> str:
+                if self.emit_during_title:
+                    later = FakeResponse(403, "https://example.com/blocked", self.main_frame)
+                    later.headers = {"content-type": "text/html", "cf-mitigated": "challenge"}
+                    self.emit("response", later)
                 return "DCL Rescued"
 
         mode = {"case": "dcl_then_later_nav"}
@@ -971,6 +976,14 @@ if __name__ == "__main__":
                     later = FakeResponse(403, "https://example.com/blocked", page.main_frame)
                     later.headers = {"content-type": "text/html", "cf-mitigated": "challenge"}
                     page.emit("response", later)
+                elif mode["case"] == "nav_during_title":
+                    page.emit_during_title = True
+                    page.emit("response", FakeResponse(200, url, page.main_frame))
+                    page.emit("domcontentloaded")
+                elif mode["case"] == "blank_url":
+                    page.url = "about:blank"
+                    page.emit("response", FakeResponse(200, "", page.main_frame))
+                    page.emit("domcontentloaded")
                 elif mode["case"] == "resp_without_dcl":
                     page.emit("response", FakeResponse(200, url, page.main_frame))
                 raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
@@ -998,6 +1011,17 @@ if __name__ == "__main__":
             self.assertNotIn("cf-mitigated", res.headers_subset)
             self.assertEqual(res.title, "DCL Rescued")
             self.assertIn("Catalog", res.html)
+
+            # A later 403 arriving mid-snapshot (during page.title()) must abort the snapshot
+            # rather than pairing earlier HTML with the later 403 status/headers.
+            mode["case"] = "nav_during_title"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/racy", timeout_ms=5000))
+
+            # Snapshot with blank/missing URL must NOT substitute req.url to pass validation.
+            mode["case"] = "blank_url"
+            with self.assertRaises(TimeoutError):
+                mod._scrape_in_worker(ScrapeRequest(url="https://example.com/blank", timeout_ms=5000))
 
             # HTTP 200 without domcontentloaded snapshot must preserve TimeoutError.
             mode["case"] = "resp_without_dcl"

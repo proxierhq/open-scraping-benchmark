@@ -1082,13 +1082,16 @@ def _terminate_process_group(
     worker_tag: str = "",
     already_exited: bool = False,
     term_wait_sec: float = 0.8,
+    hard_stop: float | None = None,
 ) -> None:
     """Terminate and SIGKILL a worker's process group AND any setsid() descendants.
 
     Keeping the leader unreaped (zombie) until after SIGKILL pins the PGID against
     reuse, while scanning /proc/<pid>/environ for PROXIER_WORKER_TAG catches
     browser grandchildren (such as Chromium launched with setsid()) that moved
-    into a new process group or session.
+    into a new process group or session. When hard_stop is provided, remaining
+    wait before SIGKILL is recomputed after scanning so SIGKILL fires at or
+    before hard_stop for both the process group and detached descendants.
     """
     pgid = proc.pid
     if pgid <= 0:
@@ -1107,20 +1110,31 @@ def _terminate_process_group(
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
                         pass
-                _wait_child_without_reaping(pgid, term_wait_sec)
+                wait_sec = (
+                    max(0.0, hard_stop - time.monotonic())
+                    if hard_stop is not None
+                    else max(0.0, term_wait_sec)
+                )
+                if wait_sec > 0:
+                    _wait_child_without_reaping(pgid, wait_sec)
             try:
                 os.killpg(pgid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             except Exception:
                 pass
+            for pid in _find_tagged_pids(worker_tag):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
     finally:
         try:
             proc.wait(timeout=1.5)
         except Exception:
             pass
     if worker_tag:
-        for _ in range(3):
+        for attempt in range(2):
             stragglers = _find_tagged_pids(worker_tag)
             if not stragglers:
                 break
@@ -1129,7 +1143,8 @@ def _terminate_process_group(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            time.sleep(0.05)
+            if attempt == 0:
+                time.sleep(0.02)
 
 
 def run_scrape_in_subprocess(
@@ -1193,12 +1208,11 @@ def run_scrape_in_subprocess(
                 if not exited:
                     timed_out = True
             finally:
-                term_wait = max(0.0, hard_stop - time.monotonic())
                 _terminate_process_group(
                     proc,
                     worker_tag=worker_tag,
                     already_exited=exited,
-                    term_wait_sec=term_wait,
+                    hard_stop=hard_stop,
                 )
                 returncode = proc.returncode
 

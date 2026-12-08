@@ -40,12 +40,19 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
 
         def _on_domcontentloaded(*_args: Any) -> None:
-            # Snapshot DOM together with the current navigation's HTTP metadata so
-            # a slow asset blocking window.onload can rescue a coherent response
-            # without mixing HTML and status/headers from different navigations.
+            # Snapshot response metadata BEFORE reading DOM/title and verify nav_seq
+            # did not advance mid-read so HTML and status/headers always match the
+            # exact same navigation.
             try:
                 if time.monotonic() >= deadline:
                     return
+                tracker = tracker_holder.get("tracker") or {}
+                nav_seq_before = int(tracker.get("nav_seq") or 0)
+                snap_status = int(tracker.get("status") or 0)
+                raw_headers = tracker.get("headers")
+                snap_headers = dict(raw_headers) if isinstance(raw_headers, dict) else {}
+                snap_tracker_url = str(tracker.get("url") or "")
+
                 html = str(page.content() or "")
                 if not html:
                     return
@@ -59,13 +66,16 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     cur_url = str(page.url or "")
                 except Exception:
                     cur_url = ""
-                tracker = tracker_holder.get("tracker") or {}
+                if int(tracker.get("nav_seq") or 0) != nav_seq_before:
+                    return
+                resolved_url = cur_url if cur_url and cur_url != "about:blank" else snap_tracker_url
+                if not resolved_url or resolved_url == "about:blank":
+                    return
                 dcl_snapshot["html"] = html
                 dcl_snapshot["title"] = title
-                dcl_snapshot["url"] = cur_url or str(tracker.get("url") or "")
-                dcl_snapshot["status"] = int(tracker.get("status") or 0)
-                raw_headers = tracker.get("headers")
-                dcl_snapshot["headers"] = dict(raw_headers) if isinstance(raw_headers, dict) else {}
+                dcl_snapshot["url"] = resolved_url
+                dcl_snapshot["status"] = snap_status
+                dcl_snapshot["headers"] = snap_headers
             except Exception:
                 pass
 
@@ -124,7 +134,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         if not is_timeout_error(exc):
             raise
         rescued_html = str(dcl_snapshot["html"] or "")
-        rescued_url = str(dcl_snapshot["url"] or req.url)
+        rescued_url = str(dcl_snapshot["url"] or "")
         rescued_status = int(dcl_snapshot["status"] or 0)
         if len(rescued_html) >= 200 and rescued_url not in ("", "about:blank"):
             headers_subset = filter_headers_subset(dcl_snapshot["headers"], req.proxy_url)
