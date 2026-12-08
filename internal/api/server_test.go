@@ -16,6 +16,8 @@ type stubStore struct {
 	err  error
 }
 
+func floatPtr(v float64) *float64 { return &v }
+
 func (s stubStore) LatestDailyLeaderboard(_ context.Context) (*LeaderboardSnapshot, error) {
 	return s.snap, s.err
 }
@@ -149,7 +151,7 @@ func TestLeaderboardEmptyAndPopulated(t *testing.T) {
 							ContenderRollup: metrics.ContenderRollup{
 								ContenderSlug: "slower-high-mem",
 								SuccessRate:   90.0,
-								LatencyP50MS:  1200,
+								LatencyP50MS:  floatPtr(1200),
 								MemoryP50MB:   &memHigh,
 							},
 						},
@@ -157,7 +159,7 @@ func TestLeaderboardEmptyAndPopulated(t *testing.T) {
 							ContenderRollup: metrics.ContenderRollup{
 								ContenderSlug: "fast-low-mem",
 								SuccessRate:   90.0,
-								LatencyP50MS:  1200,
+								LatencyP50MS:  floatPtr(1200),
 								MemoryP50MB:   &memLow,
 							},
 						},
@@ -165,7 +167,7 @@ func TestLeaderboardEmptyAndPopulated(t *testing.T) {
 							ContenderRollup: metrics.ContenderRollup{
 								ContenderSlug: "top-success",
 								SuccessRate:   95.0,
-								LatencyP50MS:  2500,
+								LatencyP50MS:  floatPtr(2500),
 								MemoryP50MB:   nil,
 							},
 						},

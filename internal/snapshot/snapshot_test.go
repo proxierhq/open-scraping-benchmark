@@ -35,6 +35,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 		}
 	}
 
+	lat1240 := 1240.0
 	mem50 := 215.5
 	mem95 := 310.0
 	status200 := 200
@@ -54,8 +55,8 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 					TotalAttempts: 1,
 					PassCount:     1,
 					SuccessRate:   100.0,
-					LatencyP50MS:  1240,
-					LatencyP95MS:  1240,
+					LatencyP50MS:  &lat1240,
+					LatencyP95MS:  &lat1240,
 					MemoryP50MB:   &mem50,
 					MemoryP95MB:   &mem95,
 				},
@@ -173,6 +174,7 @@ func TestGitPublisherEndToEndLocalBareRepo(t *testing.T) {
 		t.Fatalf("NewGitPublisher error: %v", err)
 	}
 
+	lat420 := 420.0
 	snapDate := time.Date(2026, 5, 31, 2, 30, 0, 0, time.UTC)
 	err = pub.PublishDailySnapshot(context.Background(), DailySnapshot{
 		RunID:          "22222222-2222-2222-2222-222222222222",
@@ -187,8 +189,8 @@ func TestGitPublisherEndToEndLocalBareRepo(t *testing.T) {
 					TotalAttempts: 1,
 					PassCount:     1,
 					SuccessRate:   100,
-					LatencyP50MS:  420,
-					LatencyP95MS:  420,
+					LatencyP50MS:  &lat420,
+					LatencyP95MS:  &lat420,
 				},
 			},
 		},

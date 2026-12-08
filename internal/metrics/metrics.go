@@ -30,8 +30,8 @@ type ContenderRollup struct {
 	BlockedCount     int      `json:"blocked_count"`
 	ErrorCount       int      `json:"error_count"`
 	SuccessRate      float64  `json:"success_rate"`
-	LatencyP50MS     float64  `json:"latency_p50_ms"`
-	LatencyP95MS     float64  `json:"latency_p95_ms"`
+	LatencyP50MS     *float64 `json:"latency_p50_ms"`
+	LatencyP95MS     *float64 `json:"latency_p95_ms"`
 	MemoryP50MB      *float64 `json:"memory_p50_mb"`
 	MemoryP95MB      *float64 `json:"memory_p95_mb"`
 }
@@ -91,14 +91,14 @@ func ComputeRollups(samples []AttemptSample) []ContenderRollup {
 		switch s.Verdict {
 		case "pass":
 			acc.passCount++
+			acc.latencies = append(acc.latencies, float64(s.TimingMS))
+			if s.PeakMemoryMB != nil {
+				acc.memories = append(acc.memories, *s.PeakMemoryMB)
+			}
 		case "blocked":
 			acc.blockedCount++
 		default:
 			acc.errorCount++
-		}
-		acc.latencies = append(acc.latencies, float64(s.TimingMS))
-		if s.PeakMemoryMB != nil {
-			acc.memories = append(acc.memories, *s.PeakMemoryMB)
 		}
 	}
 
@@ -108,8 +108,14 @@ func ComputeRollups(samples []AttemptSample) []ContenderRollup {
 		if acc.total > 0 {
 			successRate = (float64(acc.passCount) / float64(acc.total)) * 100.0
 		}
-		latP50, _ := Percentile(acc.latencies, 50)
-		latP95, _ := Percentile(acc.latencies, 95)
+
+		var latP50, latP95 *float64
+		if len(acc.latencies) > 0 {
+			v50, _ := Percentile(acc.latencies, 50)
+			v95, _ := Percentile(acc.latencies, 95)
+			latP50 = &v50
+			latP95 = &v95
+		}
 
 		var memP50, memP95 *float64
 		if len(acc.memories) > 0 {
@@ -139,7 +145,7 @@ func ComputeRollups(samples []AttemptSample) []ContenderRollup {
 
 // SortLeaderboard sorts rollups in-place strictly by:
 //  1. SuccessRate (%) descending
-//  2. LatencyP50MS ascending
+//  2. LatencyP50MS ascending (nil sorts after non-nil)
 //  3. MemoryP50MB ascending (nil sorts after non-nil)
 //  4. ContenderSlug ascending (deterministic tie-breaker)
 func SortLeaderboard(rollups []ContenderRollup) {
@@ -152,11 +158,11 @@ func CompareRollups(a, b ContenderRollup) int {
 	if c := cmp.Compare(b.SuccessRate, a.SuccessRate); c != 0 {
 		return c
 	}
-	// 2. p50 latency ascending
-	if c := cmp.Compare(a.LatencyP50MS, b.LatencyP50MS); c != 0 {
+	// 2. p50 latency ascending (computed over passed attempts); nil sorts after non-nil
+	if c := compareOptionalFloatAsc(a.LatencyP50MS, b.LatencyP50MS); c != 0 {
 		return c
 	}
-	// 3. p50 peak memory ascending; nil sorts after non-nil
+	// 3. p50 peak memory ascending (computed over passed attempts); nil sorts after non-nil
 	if c := compareOptionalFloatAsc(a.MemoryP50MB, b.MemoryP50MB); c != 0 {
 		return c
 	}
