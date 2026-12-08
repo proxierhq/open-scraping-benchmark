@@ -98,7 +98,7 @@ func TestComputeRollupsAndRankingOrder(t *testing.T) {
 	if a.TotalAttempts != 2 || a.PassCount != 2 || a.BlockedCount != 0 || a.ErrorCount != 0 {
 		t.Errorf("contender-a counts unexpected: %+v", a)
 	}
-	if !almostEqual(a.LatencyP50MS, 500.0, 1e-9) || !almostEqual(a.LatencyP95MS, 590.0, 1e-9) {
+	if a.LatencyP50MS == nil || a.LatencyP95MS == nil || !almostEqual(*a.LatencyP50MS, 500.0, 1e-9) || !almostEqual(*a.LatencyP95MS, 590.0, 1e-9) {
 		t.Errorf("contender-a latency p50/p95 = (%v, %v), want (500, 590)", a.LatencyP50MS, a.LatencyP95MS)
 	}
 	if a.MemoryP50MB == nil || a.MemoryP95MB == nil || !almostEqual(*a.MemoryP50MB, 200.0, 1e-9) || !almostEqual(*a.MemoryP95MB, 218.0, 1e-9) {
@@ -113,5 +113,59 @@ func TestComputeRollupsAndRankingOrder(t *testing.T) {
 	e := bySlug["contender-e"]
 	if !almostEqual(e.SuccessRate, 50.0, 1e-9) || e.BlockedCount != 1 {
 		t.Errorf("contender-e rollup unexpected: %+v", e)
+	}
+}
+
+func TestComputeRollupsPassOnlyPercentilesAndZeroPassOrdering(t *testing.T) {
+	samples := []AttemptSample{
+		// contender-crashy: 1 real pass (2500ms, 320MB) + 3 instant 1ms crashes (5MB) + 1 fast blocked (10ms, 12MB)
+		// Percentiles MUST reflect only the single passed attempt (2500ms / 320MB).
+		{ContenderSlug: "contender-crashy", Verdict: "pass", TimingMS: 2500, PeakMemoryMB: floatPtr(320)},
+		{ContenderSlug: "contender-crashy", Verdict: "error", TimingMS: 1, PeakMemoryMB: floatPtr(5)},
+		{ContenderSlug: "contender-crashy", Verdict: "error", TimingMS: 1, PeakMemoryMB: floatPtr(5)},
+		{ContenderSlug: "contender-crashy", Verdict: "error", TimingMS: 1, PeakMemoryMB: floatPtr(5)},
+		{ContenderSlug: "contender-crashy", Verdict: "blocked", TimingMS: 10, PeakMemoryMB: floatPtr(12)},
+
+		// contender-zero-a & contender-zero-b: 0 passes -> nil latency & memory, deterministic slug order
+		{ContenderSlug: "contender-zero-b", Verdict: "error", TimingMS: 1, PeakMemoryMB: floatPtr(1)},
+		{ContenderSlug: "contender-zero-a", Verdict: "blocked", TimingMS: 20, PeakMemoryMB: floatPtr(50)},
+	}
+
+	rollups := ComputeRollups(samples)
+	if len(rollups) != 3 {
+		t.Fatalf("got %d rollups, want 3", len(rollups))
+	}
+	wantOrder := []string{"contender-crashy", "contender-zero-a", "contender-zero-b"}
+	for i, slug := range wantOrder {
+		if rollups[i].ContenderSlug != slug {
+			t.Errorf("rank[%d] = %q, want %q", i, rollups[i].ContenderSlug, slug)
+		}
+	}
+
+	crashy := rollups[0]
+	if crashy.PassCount != 1 || crashy.BlockedCount != 1 || crashy.ErrorCount != 3 || crashy.TotalAttempts != 5 {
+		t.Fatalf("crashy counts unexpected: %+v", crashy)
+	}
+	if crashy.LatencyP50MS == nil || crashy.LatencyP95MS == nil || !almostEqual(*crashy.LatencyP50MS, 2500.0, 1e-9) || !almostEqual(*crashy.LatencyP95MS, 2500.0, 1e-9) {
+		t.Errorf("crashy latency should reflect pass-only 2500ms, got (%v, %v)", crashy.LatencyP50MS, crashy.LatencyP95MS)
+	}
+	if crashy.MemoryP50MB == nil || crashy.MemoryP95MB == nil || !almostEqual(*crashy.MemoryP50MB, 320.0, 1e-9) || !almostEqual(*crashy.MemoryP95MB, 320.0, 1e-9) {
+		t.Errorf("crashy memory should reflect pass-only 320MB, got (%v, %v)", crashy.MemoryP50MB, crashy.MemoryP95MB)
+	}
+
+	for _, zero := range rollups[1:] {
+		if zero.LatencyP50MS != nil || zero.LatencyP95MS != nil || zero.MemoryP50MB != nil || zero.MemoryP95MB != nil {
+			t.Errorf("zero-pass contender %q must have nil latency and memory, got %+v", zero.ContenderSlug, zero)
+		}
+	}
+
+	// Verify explicit CompareRollups ordering when tied on SuccessRate: non-nil latency sorts before nil latency.
+	nonNilLat := ContenderRollup{ContenderSlug: "z-with-lat", SuccessRate: 0, LatencyP50MS: floatPtr(1000)}
+	nilLat := ContenderRollup{ContenderSlug: "a-nil-lat", SuccessRate: 0, LatencyP50MS: nil}
+	if got := CompareRollups(nonNilLat, nilLat); got >= 0 {
+		t.Errorf("CompareRollups(nonNilLat, nilLat) = %d, want < 0 (nil latency must sort last)", got)
+	}
+	if got := CompareRollups(nilLat, nonNilLat); got <= 0 {
+		t.Errorf("CompareRollups(nilLat, nonNilLat) = %d, want > 0 (nil latency must sort last)", got)
 	}
 }

@@ -321,7 +321,7 @@ func (s *Store) loadDailyLeaderboardRows(ctx context.Context, runID, category, a
 			WHERE r.run_id = $1::uuid
 			ORDER BY
 				r.success_rate DESC,
-				r.latency_p50_ms ASC,
+				r.latency_p50_ms ASC NULLS LAST,
 				r.memory_p50_mb ASC NULLS LAST,
 				r.contender_slug ASC
 		`, runID)
