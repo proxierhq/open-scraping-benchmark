@@ -23,7 +23,7 @@ from _shared.py_runtime import (
 
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
-    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     deadline = time.monotonic() + timeout_sec
     tracker_holder: dict[str, Any] = {"tracker": None}
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
@@ -45,16 +45,16 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         return page
 
     # Avoid hard network_idle=True (which hangs indefinitely on sites with continuous
-    # beacons/analytics and leaks Chromium processes); reserve capture budget so
-    # page_action still has time inside deadline to read DOM + screenshot.
-    reserve_ms = min(4000, max(1500, int(req.timeout_ms * 0.15)))
-    fetch_timeout_ms = (
-        req.timeout_ms - reserve_ms if req.timeout_ms > reserve_ms + 1000 else max(1000, req.timeout_ms // 2)
-    )
+    # beacons/analytics and leaks Chromium processes). In Scrapling 0.5.x, page.goto
+    # and wait_until="load" must finish before page_action runs, so pass the full
+    # remaining caller timeout instead of trimming it prematurely.
+    rem_ms = int((deadline - time.monotonic()) * 1000)
+    if rem_ms <= 0:
+        raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
     fetch_kwargs: dict[str, Any] = {
         "headless": True,
         "network_idle": False,
-        "timeout": fetch_timeout_ms,
+        "timeout": rem_ms,
         "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
         "page_setup": page_setup,
         "page_action": page_action,

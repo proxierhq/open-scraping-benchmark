@@ -1098,12 +1098,18 @@ export async function safePageContent(page, retries = 3, deadlineMs = null) {
   const maxAttempts = Math.max(1, Number(retries) || 1);
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      const p = page.content();
       if (deadlineMs !== null) {
-        const rem = Math.max(250, deadlineMs - Date.now());
+        const rem = deadlineMs - Date.now();
+        if (rem <= 0) {
+          if (lastErr) throw lastErr;
+          const err = new Error("page.content exceeded scrape deadline");
+          err.name = "TimeoutError";
+          throw err;
+        }
+        const p = page.content();
         return String((await raceDeadline(p, rem, "page.content timed out")) || "");
       }
-      return String((await p) || "");
+      return String((await page.content()) || "");
     } catch (err) {
       lastErr = err;
       if (!isNavigationInFlightError(err) || attempt + 1 >= maxAttempts) {
@@ -1112,8 +1118,8 @@ export async function safePageContent(page, retries = 3, deadlineMs = null) {
       if (deadlineMs !== null && Date.now() >= deadlineMs) {
         throw err;
       }
-      const loadRem = deadlineMs === null ? 2000 : Math.max(100, Math.min(2000, deadlineMs - Date.now()));
-      if (typeof page.waitForLoadState === "function") {
+      const loadRem = deadlineMs === null ? 2000 : Math.min(2000, deadlineMs - Date.now());
+      if (loadRem > 0 && typeof page.waitForLoadState === "function") {
         await page.waitForLoadState("load", { timeout: loadRem }).catch(() => {});
       }
       if (deadlineMs !== null && Date.now() >= deadlineMs) {
@@ -1158,7 +1164,7 @@ function computeGotoTimeoutMs(deadlineMs, timeoutMs) {
   if (remMs > reserveMs + 500) {
     return remMs - reserveMs;
   }
-  return Math.max(250, Math.floor(remMs / 2));
+  return Math.max(1, Math.min(remMs, remMs >= 2 ? Math.floor(remMs / 2) : remMs));
 }
 
 export async function navigateAndCapturePlaywright(
@@ -1173,7 +1179,7 @@ export async function navigateAndCapturePlaywright(
     allowScreenshot = true,
   } = {},
 ) {
-  const timeoutMs = Math.max(500, Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Math.max(50, Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS);
   const deadline = deadlineMs !== null ? deadlineMs : Date.now() + timeoutMs;
   const state = tracker || attachMainFrameResponseTracker(page);
 
@@ -1222,14 +1228,21 @@ export async function navigateAndCapturePlaywright(
   }
 
   let html = await safePageContent(page, 3, deadline);
-  let title = await raceDeadline(page.title().catch(() => ""), Math.max(250, Math.min(2000, deadline - Date.now()))).catch(() => "");
+  let title = "";
+  const titleRemMs = deadline - Date.now();
+  if (titleRemMs > 0) {
+    title = await raceDeadline(page.title().catch(() => ""), Math.min(2000, titleRemMs)).catch(() => "");
+  }
   let { status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response);
 
   const reserveMs = Math.min(2000, Math.floor(timeoutMs * 0.15));
   const settleDeadline = Math.min(deadline - reserveMs, Date.now() + maxChallengeSettleMs);
   while (Date.now() < settleDeadline && looksLikeChallenge(httpStatus, rawHeaders, title, html)) {
     const prevSeq = state.navSeq;
-    const stepMs = Math.max(200, Math.min(1000, settleDeadline - Date.now()));
+    const stepMs = Math.min(1000, settleDeadline - Date.now());
+    if (stepMs <= 0) {
+      break;
+    }
     if (typeof page.waitForTimeout === "function") {
       await page.waitForTimeout(stepMs).catch(() => {});
     } else {
@@ -1250,7 +1263,10 @@ export async function navigateAndCapturePlaywright(
     } catch {
       continue;
     }
-    title = await raceDeadline(page.title().catch(() => ""), Math.max(250, Math.min(2000, deadline - Date.now()))).catch(() => "");
+    const loopTitleRemMs = deadline - Date.now();
+    if (loopTitleRemMs > 0) {
+      title = await raceDeadline(page.title().catch(() => ""), Math.min(2000, loopTitleRemMs)).catch(() => "");
+    }
     ({ status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response));
   }
 

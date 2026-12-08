@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
@@ -991,7 +992,7 @@ def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | Non
                 raise TimeoutError("page.content exceeded scrape deadline")
             if hasattr(page, "set_default_timeout"):
                 try:
-                    page.set_default_timeout(max(250, rem_ms))
+                    page.set_default_timeout(rem_ms)
                 except Exception:
                     pass
         try:
@@ -1002,11 +1003,12 @@ def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | Non
                 raise
             if deadline is not None and time.monotonic() >= deadline:
                 raise
-            rem_ms = 2000 if deadline is None else max(100, min(2000, int((deadline - time.monotonic()) * 1000)))
-            try:
-                page.wait_for_load_state("load", timeout=rem_ms)
-            except Exception:
-                pass
+            rem_ms = 2000 if deadline is None else min(2000, int((deadline - time.monotonic()) * 1000))
+            if rem_ms > 0:
+                try:
+                    page.wait_for_load_state("load", timeout=rem_ms)
+                except Exception:
+                    pass
             if deadline is not None and time.monotonic() >= deadline:
                 continue
             sleep_ms = 300 if deadline is None else max(0, min(300, int((deadline - time.monotonic()) * 1000)))
@@ -1028,7 +1030,34 @@ def _compute_goto_timeout_ms(hard_deadline: float, timeout_sec: float) -> int:
     reserve_ms = min(4000, max(1500, int(timeout_sec * 1000 * 0.15)))
     if rem_ms > reserve_ms + 500:
         return rem_ms - reserve_ms
-    return max(250, rem_ms // 2)
+    return max(1, min(rem_ms, rem_ms // 2 if rem_ms >= 2 else rem_ms))
+
+
+def _find_tagged_pids(worker_tag: str) -> list[int]:
+    """Return PIDs (excluding current process) carrying PROXIER_WORKER_TAG=<worker_tag>."""
+    if not worker_tag or not os.path.isdir("/proc"):
+        return []
+    needle = f"PROXIER_WORKER_TAG={worker_tag}".encode("ascii")
+    self_pid = os.getpid()
+    found: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == self_pid or pid <= 1:
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                raw = fh.read()
+            if needle in raw.split(b"\x00"):
+                found.append(pid)
+        except OSError:
+            continue
+    return found
 
 
 def _wait_child_without_reaping(pid: int, timeout_sec: float) -> bool:
@@ -1050,13 +1079,16 @@ def _wait_child_without_reaping(pid: int, timeout_sec: float) -> bool:
 def _terminate_process_group(
     proc: subprocess.Popen[Any],
     *,
+    worker_tag: str = "",
     already_exited: bool = False,
     term_wait_sec: float = 0.8,
 ) -> None:
-    """Terminate and SIGKILL a subprocess's entire process group before reaping the leader.
+    """Terminate and SIGKILL a worker's process group AND any setsid() descendants.
 
     Keeping the leader unreaped (zombie) until after SIGKILL pins the PGID against
-    reuse while ensuring detached browser/driver grandchildren cannot survive.
+    reuse, while scanning /proc/<pid>/environ for PROXIER_WORKER_TAG catches
+    browser grandchildren (such as Chromium launched with setsid()) that moved
+    into a new process group or session.
     """
     pgid = proc.pid
     if pgid <= 0:
@@ -1070,6 +1102,11 @@ def _terminate_process_group(
                     pass
                 except Exception:
                     pass
+                for pid in _find_tagged_pids(worker_tag):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
                 _wait_child_without_reaping(pgid, term_wait_sec)
             try:
                 os.killpg(pgid, signal.SIGKILL)
@@ -1082,6 +1119,17 @@ def _terminate_process_group(
             proc.wait(timeout=1.5)
         except Exception:
             pass
+    if worker_tag:
+        for _ in range(3):
+            stragglers = _find_tagged_pids(worker_tag)
+            if not stragglers:
+                break
+            for pid in stragglers:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            time.sleep(0.05)
 
 
 def run_scrape_in_subprocess(
@@ -1093,11 +1141,14 @@ def run_scrape_in_subprocess(
 ) -> ScrapeResult:
     """Execute an adapter's --worker entrypoint in an isolated session process group.
 
-    Guarantees that any hung browser launch, navigation, or teardown is killed
-    unconditionally via SIGKILL on its process group within timeout_ms + grace_sec,
-    preventing a single stalled target from deadlocking the container's mutex.
+    Guarantees that any hung browser launch, navigation, or teardown (including
+    detached setsid() browser children) is killed unconditionally within
+    timeout_ms + grace_sec, preventing a stalled target from deadlocking the mutex.
     """
-    wall_timeout = max(1.0, req.timeout_ms / 1000.0) + max(0.5, float(grace_sec))
+    wall_timeout = max(0.05, req.timeout_ms / 1000.0) + max(0.5, float(grace_sec))
+    worker_tag = uuid.uuid4().hex
+    child_env = dict(os.environ)
+    child_env["PROXIER_WORKER_TAG"] = worker_tag
     with tempfile.TemporaryDirectory(prefix=f"{adapter_slug}-worker-") as tmpdir:
         in_path = os.path.join(tmpdir, "req.json")
         out_path = os.path.join(tmpdir, "res.json")
@@ -1129,6 +1180,7 @@ def run_scrape_in_subprocess(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=err_fh,
+                env=child_env,
                 start_new_session=True,
                 close_fds=True,
             )
@@ -1138,7 +1190,7 @@ def run_scrape_in_subprocess(
                 if not exited:
                     timed_out = True
             finally:
-                _terminate_process_group(proc, already_exited=exited)
+                _terminate_process_group(proc, worker_tag=worker_tag, already_exited=exited)
                 returncode = proc.returncode
 
         if timed_out:
@@ -1194,15 +1246,9 @@ def run_scrape_in_subprocess(
                     error_message=err_msg,
                 )
 
-        stderr_snippet = ""
-        try:
-            with open(err_path, "rb") as fh:
-                stderr_snippet = fh.read(4096).decode("utf-8", errors="replace").strip()
-        except Exception:
-            stderr_snippet = ""
-        clean_err = scrub_proxy_credentials(stderr_snippet, req.proxy_url)
-        detail = clean_err.splitlines()[-1] if clean_err else f"exit code {returncode}"
-        raise RuntimeError(f"{adapter_slug} worker exited unexpectedly: {detail}")
+        # Keep raw worker stderr out of scrape responses so truncated tracebacks
+        # can never leak partial proxy credentials.
+        raise RuntimeError(f"{adapter_slug} worker exited unexpectedly (exit_code={returncode})")
 
 
 def run_worker_cli(worker_fn: Callable[[ScrapeRequest], ScrapeResult], argv: Sequence[str] | None = None) -> int:
@@ -1295,11 +1341,12 @@ async def safe_page_content_async(page: Any, *, retries: int = 3, deadline: floa
                 raise
             if deadline is not None and time.monotonic() >= deadline:
                 raise
-            rem_ms = 2000 if deadline is None else max(100, min(2000, int((deadline - time.monotonic()) * 1000)))
-            try:
-                await page.wait_for_load_state("load", timeout=rem_ms)
-            except Exception:
-                pass
+            rem_ms = 2000 if deadline is None else min(2000, int((deadline - time.monotonic()) * 1000))
+            if rem_ms > 0:
+                try:
+                    await page.wait_for_load_state("load", timeout=rem_ms)
+                except Exception:
+                    pass
             if deadline is not None and time.monotonic() >= deadline:
                 continue
             sleep_ms = 300 if deadline is None else max(0, min(300, int((deadline - time.monotonic()) * 1000)))
@@ -1342,7 +1389,7 @@ def navigate_and_capture_playwright_sync(
 ) -> ScrapeResult:
     """Navigate (unless skip_goto=True), track final main-frame response, wait for
     load + networkidle + bounded challenge settle, and safely capture HTML & screenshot."""
-    timeout_sec = max(0.5, req.timeout_ms / 1000.0)
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     hard_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
 
@@ -1384,10 +1431,11 @@ def navigate_and_capture_playwright_sync(
 
     html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
     title = ""
-    if time.monotonic() < hard_deadline:
+    title_rem_ms = int((hard_deadline - time.monotonic()) * 1000)
+    if title_rem_ms > 0:
         if hasattr(page, "set_default_timeout"):
             try:
-                page.set_default_timeout(max(250, min(2000, int((hard_deadline - time.monotonic()) * 1000))))
+                page.set_default_timeout(min(2000, title_rem_ms))
             except Exception:
                 pass
         try:
@@ -1401,7 +1449,9 @@ def navigate_and_capture_playwright_sync(
     settle_deadline = min(hard_deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
     while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
         prev_seq = int(state.get("nav_seq") or 0)
-        step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
+        step_ms = min(1000, int((settle_deadline - time.monotonic()) * 1000))
+        if step_ms <= 0:
+            break
         try:
             page.wait_for_timeout(step_ms)
         except Exception:
@@ -1423,10 +1473,11 @@ def navigate_and_capture_playwright_sync(
             html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
         except Exception:
             continue
-        if time.monotonic() < hard_deadline:
+        title_rem_ms = int((hard_deadline - time.monotonic()) * 1000)
+        if title_rem_ms > 0:
             if hasattr(page, "set_default_timeout"):
                 try:
-                    page.set_default_timeout(max(250, min(2000, int((hard_deadline - time.monotonic()) * 1000))))
+                    page.set_default_timeout(min(2000, title_rem_ms))
                 except Exception:
                     pass
             try:
@@ -1496,7 +1547,7 @@ async def navigate_and_capture_playwright_async(
     """Async counterpart to navigate_and_capture_playwright_sync."""
     import asyncio
 
-    timeout_sec = max(0.5, req.timeout_ms / 1000.0)
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     hard_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
 
@@ -1549,7 +1600,9 @@ async def navigate_and_capture_playwright_async(
     settle_deadline = min(hard_deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
     while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
         prev_seq = int(state.get("nav_seq") or 0)
-        step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
+        step_ms = min(1000, int((settle_deadline - time.monotonic()) * 1000))
+        if step_ms <= 0:
+            break
         try:
             await page.wait_for_timeout(step_ms)
         except Exception:

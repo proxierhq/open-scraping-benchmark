@@ -77,7 +77,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     if sb_proxy:
         sb_kwargs["proxy"] = sb_proxy
 
-    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     deadline = time.monotonic() + timeout_sec
 
     with SB(**sb_kwargs) as sb:
@@ -164,10 +164,12 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         nav_timed_out = False
         nav_reserve_sec = min(4.0, max(1.5, timeout_sec * 0.15))
         rem_before_nav = deadline - time.monotonic()
+        if rem_before_nav <= 0.05:
+            raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
         if rem_before_nav > nav_reserve_sec + 0.5:
             nav_deadline = deadline - nav_reserve_sec
         else:
-            nav_deadline = min(deadline, time.monotonic() + max(0.25, rem_before_nav / 2.0))
+            nav_deadline = min(deadline, time.monotonic() + max(0.05, rem_before_nav / 2.0))
         try:
             _cdp_run_bounded(sb, sb.cdp.page.get(req.url), nav_deadline)
         except TimeoutError:

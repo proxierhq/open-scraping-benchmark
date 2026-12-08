@@ -671,6 +671,28 @@ test("navigateAndCapturePlaywright reserves capture budget from goto and rescues
   assert.equal(res.title, "Rescued");
   assert.equal(networkIdleCalled, false);
   assert.ok(seenGotoTimeout <= 26500 && seenGotoTimeout >= 24000, `unexpected gotoTimeout=${seenGotoTimeout}`);
+
+  // With only 40ms remaining, title read and navigation never overrun the deadline.
+  const t0 = Date.now();
+  const tightPage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/tight",
+    on: () => {},
+    async content() {
+      return "<html><body>ok</body></html>";
+    },
+    async title() {
+      await new Promise((r) => setTimeout(r, 400));
+      return "Late Title";
+    },
+  };
+  const tightRes = await navigateAndCapturePlaywright(
+    tightPage,
+    { url: "https://example.com/tight", proxy_url: "", timeout_ms: 1000, capture_screenshot: false },
+    { skipGoto: true, deadlineMs: Date.now() + 45 },
+  );
+  assert.equal(tightRes.title, "");
+  assert.ok(Date.now() - t0 < 160, `title read overran tight deadline: ${Date.now() - t0}ms`);
 });
 
 test("firecrawl captured-error branch still fails closed when proxy gateway saw zero forwarded requests", async () => {

@@ -758,12 +758,18 @@ def worker(req: ScrapeRequest) -> ScrapeResult:
     if req.url.endswith("/hang"):
         # Spawn a grandchild ignoring SIGTERM to verify SIGKILL process-group cleanup.
         gc = subprocess.Popen(
-            [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+            [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+            start_new_session=True,
         )
         with open({pid_file!r}, "w", encoding="utf-8") as pf:
             pf.write(str(gc.pid))
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         time.sleep(60)
+    if req.url.endswith("/crash"):
+        # Emit >4096 bytes of stderr with proxy credentials crossing the 4096-byte boundary.
+        sys.stderr.write("X" * 4088 + req.proxy_url + "\\n")
+        sys.stderr.flush()
+        os._exit(2)
     raise RuntimeError("unexpected")
 
 if __name__ == "__main__":
@@ -818,6 +824,32 @@ if __name__ == "__main__":
                     alive = False
                     break
             self.assertFalse(alive, f"grandchild pid {gc_pid} survived SIGKILL process-group cleanup")
+
+            # Raw crash stderr (including credential split across 4096B boundary) must NOT leak.
+            with self.assertRaises(RuntimeError) as crash_ctx:
+                run_scrape_in_subprocess(
+                    worker_script,
+                    ScrapeRequest(
+                        url="https://example.com/crash",
+                        proxy_url="http://bounduser:boundsecretpass@proxy.invalid:8080",
+                        timeout_ms=5000,
+                    ),
+                    adapter_slug="fake",
+                    grace_sec=2.0,
+                )
+            crash_msg = str(crash_ctx.exception)
+            self.assertIn("exit_code=2", crash_msg)
+            self.assertNotIn("bounduser", crash_msg)
+            self.assertNotIn("boundsec", crash_msg)
+            self.assertNotIn("XXXX", crash_msg)
+
+    def test_short_remaining_budget_never_overruns_deadline(self) -> None:
+        from _shared.py_runtime import _compute_goto_timeout_ms
+
+        tight_deadline = time.monotonic() + 0.05
+        goto_ms = _compute_goto_timeout_ms(tight_deadline, 30.0)
+        self.assertGreaterEqual(goto_ms, 1)
+        self.assertLessEqual(goto_ms, 50)
 
 
 if __name__ == "__main__":
