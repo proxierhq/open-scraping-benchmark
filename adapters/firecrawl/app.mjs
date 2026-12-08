@@ -233,6 +233,7 @@ export function createFirecrawlScrapeFn({
         timeout: sidecarTimeoutMs,
       };
 
+      const startedAt = Date.now();
       let res = await callFirecrawl(
         endpoint,
         baseBody,
@@ -241,23 +242,34 @@ export function createFirecrawlScrapeFn({
         fetchImpl,
       );
 
-      // Only retry without screenshot when Firecrawl appears to have rejected the
-      // screenshot format itself (not on target HTTP 403/429/503 blocks or timeouts).
+      // Retry without screenshot when self-hosted Firecrawl rejects the screenshot
+      // format (either explicitly via 400/422/"screenshot", or because no configured
+      // self-hosted engine supports screenshots: "Engines tried: []" with zero
+      // upstream requests). Never retry on target HTTP blocks or timeouts.
       const initialErrText = String(res.json?.error || "").toLowerCase();
       const initialMetaStatus = Number(res.json?.data?.metadata?.statusCode || 0);
       const isTimeoutErr = initialErrText.includes("timed out") || initialErrText.includes("timeout");
+      const noEnginesTried =
+        initialErrText.includes("engines tried: []") &&
+        (!gatewaySession || gatewaySession.getForwardedRequests() === 0);
       if (
         req.capture_screenshot &&
         (!res.ok || !res.json?.success) &&
         !isTimeoutErr &&
         initialMetaStatus === 0 &&
-        (initialErrText.includes("screenshot") || res.status === 400 || res.status === 422)
+        (initialErrText.includes("screenshot") ||
+          noEnginesTried ||
+          res.status === 400 ||
+          res.status === 422)
       ) {
+        const elapsedMs = Date.now() - startedAt;
+        const retrySidecarTimeoutMs = Math.max(1000, sidecarTimeoutMs - elapsedMs);
+        const retryClientAbortMs = Math.max(1500, clientAbortMs - elapsedMs);
         res = await callFirecrawl(
           endpoint,
-          { url: req.url, formats: ["html"], timeout: sidecarTimeoutMs },
+          { url: req.url, formats: ["html"], timeout: retrySidecarTimeoutMs },
           requestHeaders,
-          clientAbortMs,
+          retryClientAbortMs,
           fetchImpl,
         );
       }

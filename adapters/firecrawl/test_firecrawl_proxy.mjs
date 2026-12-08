@@ -1101,3 +1101,114 @@ test("createFirecrawlVersionResolver queries running API sidecar dynamically and
     await closeServer(fakeApi);
   }
 });
+
+test("firecrawl retries with html-only when self-hosted engine selection returns Engines tried: [] for screenshot format", async () => {
+  const upstreamProxy = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok");
+  });
+  const upAddr = await listenServer(upstreamProxy);
+
+  const gw = createFirecrawlProxyGateway({ bindHost: "127.0.0.1", port: 0 });
+  const gwAddr = await gw.start();
+
+  const seenBodies = [];
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    seenBodies.push(body);
+    if (Array.isArray(body.formats) && body.formats.includes("screenshot")) {
+      return {
+        ok: false,
+        status: 500,
+        text: async () =>
+          JSON.stringify({
+            success: false,
+            code: "SCRAPE_ALL_ENGINES_FAILED",
+            error: "All scraping engines failed to retrieve content from this URL. Engines tried: [].",
+          }),
+      };
+    }
+    await sendProxyHttpGet({
+      proxyHost: gwAddr.host,
+      proxyPort: gwAddr.port,
+      targetUrl: body.url,
+    });
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          success: true,
+          data: {
+            html: "<html><title>Wiki</title><body>hello</body></html>",
+            metadata: { statusCode: 200, sourceURL: body.url, title: "Wiki" },
+          },
+        }),
+    };
+  };
+
+  try {
+    const scrape = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      proxyGateway: gw,
+      fetchImpl: fakeFetch,
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+    });
+
+    const out = await scrape({
+      url: "http://example.com/wiki",
+      proxy_url: `http://u1:p1@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 10000,
+      capture_screenshot: true,
+    });
+
+    assert.equal(out.http_status, 200);
+    assert.equal(out.title, "Wiki");
+    assert.equal(out.error_kind, undefined);
+    assert.equal(seenBodies.length, 2);
+    assert.deepEqual(seenBodies[0].formats, ["html", "screenshot"]);
+    assert.deepEqual(seenBodies[1].formats, ["html"]);
+
+    // When an engine was actually tried and failed, do NOT retry.
+    const seenFailed = [];
+    const scrapeNoRetry = createFirecrawlScrapeFn({
+      apiUrl: "http://firecrawl-api:3002",
+      proxyGateway: gw,
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        seenFailed.push(body);
+        await sendProxyHttpGet({
+          proxyHost: gwAddr.host,
+          proxyPort: gwAddr.port,
+          targetUrl: body.url,
+        });
+        return {
+          ok: false,
+          status: 500,
+          text: async () =>
+            JSON.stringify({
+              success: false,
+              code: "SCRAPE_ALL_ENGINES_FAILED",
+              error:
+                "All scraping engines failed to retrieve content from this URL. Engines tried: [playwright].",
+            }),
+        };
+      },
+      postCompleteQuietMs: 0,
+      abortDrainQuietMs: 0,
+    });
+
+    const outFail = await scrapeNoRetry({
+      url: "http://example.com/blocked",
+      proxy_url: `http://u2:p2@127.0.0.1:${upAddr.port}`,
+      timeout_ms: 10000,
+      capture_screenshot: true,
+    });
+    assert.equal(outFail.error_kind, "scrape_error");
+    assert.equal(seenFailed.length, 1);
+  } finally {
+    await gw.close();
+    await closeServer(upstreamProxy);
+  }
+});
