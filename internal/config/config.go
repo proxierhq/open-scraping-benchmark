@@ -13,7 +13,7 @@ import (
 
 const (
 	DefaultAPIBindAddr            = "127.0.0.1:8080"
-	DefaultRunnerLocation         = "EU (Helsinki)"
+	DefaultRunnerLocation         = "UK (London)"
 	DefaultRunnerMode             = "mock"
 	DefaultVerdictJudge           = "none"
 	DefaultJevModel               = "jev-1.14.0"
