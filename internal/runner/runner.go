@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -758,7 +759,14 @@ func (r *Runner) executeAttempt(
 
 	if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok && adapterProxyURL != "" {
 		if infraErr := checker.SessionInfraError(adapterProxyURL); infraErr != nil {
-			return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
+			// Only abort the run when the primary attempt actually failed or returned a
+			// synthetic 502/503 proxy/gateway status; a background third-party subresource
+			// DNS timeout on an otherwise loaded page must not abort an entire daily sweep.
+			attemptAffected := scrapeErr != nil || resp == nil || resp.ErrorKind != "" ||
+				resp.HTTPStatus == 0 || resp.HTTPStatus == http.StatusServiceUnavailable || resp.HTTPStatus == http.StatusBadGateway
+			if attemptAffected {
+				return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
+			}
 		}
 	}
 

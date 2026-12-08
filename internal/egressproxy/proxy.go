@@ -342,6 +342,23 @@ func parseBasicProxyToken(headerVal string) (string, bool) {
 	return pass, true
 }
 
+// isDNSInfraError reports whether err represents a genuine DNS resolver outage
+// rather than a client-canceled request (e.g. a browser closing an in-flight
+// subresource socket) or an authoritative NXDOMAIN on a missing hostname.
+func isDNSInfraError(ctx context.Context, err error) bool {
+	if !errors.Is(err, ssrf.ErrDNSResolutionFailed) {
+		return false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionToken, upstreamProxyURL string) {
 	authority := strings.TrimSpace(r.Host)
 	if authority == "" {
@@ -362,7 +379,9 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, sessionTo
 	addrs, err := s.validator.ValidateHost(r.Context(), normalizedHost)
 	if err != nil || len(addrs) == 0 {
 		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
-			s.recordSessionInfraError(sessionToken, err)
+			if isDNSInfraError(r.Context(), err) {
+				s.recordSessionInfraError(sessionToken, err)
+			}
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
 		}
@@ -441,7 +460,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 	target, addrs, err := s.validator.ValidateURL(r.Context(), r.URL.String())
 	if err != nil || len(addrs) == 0 {
 		if errors.Is(err, ssrf.ErrDNSResolutionFailed) {
-			s.recordSessionInfraError(sessionToken, err)
+			if isDNSInfraError(r.Context(), err) {
+				s.recordSessionInfraError(sessionToken, err)
+			}
 			http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 			return
 		}
@@ -535,7 +556,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, sessionToken
 				validated, _, redirErr := s.validator.ResolveAndValidateRedirect(r.Context(), target.URL, loc, 1)
 				if redirErr != nil {
 					if errors.Is(redirErr, ssrf.ErrDNSResolutionFailed) {
-						s.recordSessionInfraError(sessionToken, redirErr)
+						if isDNSInfraError(r.Context(), redirErr) {
+							s.recordSessionInfraError(sessionToken, redirErr)
+						}
 						http.Error(w, "temporary DNS resolution failure", http.StatusServiceUnavailable)
 						return
 					}
