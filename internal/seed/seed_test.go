@@ -1,6 +1,7 @@
 package seed
 
 import (
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,6 +97,36 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	}
 	if len(targets) != 121 {
 		t.Fatalf("targets count = %d, want 121", len(targets))
+	}
+
+	bannedRootPaths := map[string]bool{
+		"":                         true,
+		"/en":                      true,
+		"/us":                      true,
+		"/en/us":                   true,
+		"/us/en":                   true,
+		"/en-us":                   true,
+		"/en_us":                   true,
+		"/en-gb":                   true,
+		"/en-ca":                   true,
+		"/us/english":              true,
+		"/home":                    true,
+		"/homepage.do":             true,
+		"/us/en/home":              true,
+		"/en-us/home":              true,
+		"/index.html":              true,
+		"/about":                   true,
+		"/wiki/wiktionary:main_page": true,
+	}
+	for _, tgt := range targets {
+		u, err := url.Parse(tgt.URL)
+		if err != nil {
+			t.Fatalf("target %q invalid url %q: %v", tgt.Domain, tgt.URL, err)
+		}
+		normPath := strings.ToLower(strings.TrimRight(u.Path, "/"))
+		if bannedRootPaths[normPath] {
+			t.Errorf("target %q uses bare homepage/locale-root URL %q; expected real-world inner page URL", tgt.Domain, tgt.URL)
+		}
 	}
 }
 
