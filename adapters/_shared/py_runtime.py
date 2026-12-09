@@ -864,8 +864,6 @@ _CHALLENGE_TITLE_TOKENS = (
     "robot or human",
     "access to this page has been denied",
     "bot verification",
-    "client challenge",
-    "verifying the device",
 )
 _CHALLENGE_INTERSTITIAL_TEXT_TOKENS = (
     "click the button below to continue shopping",
@@ -1013,29 +1011,29 @@ def looks_like_challenge(
         for k in norm_headers
     )
 
-    _, html_visible = extract_html_metadata(html_text[:65536] if html_text else "", max_text_chars=2000)
-    if rendered_text is not None:
+    is_challenge_status = http_status in _CHALLENGE_STATUSES
+    rendered_text_available = rendered_text is not None
+    if rendered_text_available:
         visible = _WHITESPACE_RE.sub(" ", rendered_text).strip()[:2000]
     else:
-        visible = html_visible
+        _, visible = extract_html_metadata(html_text[:65536] if html_text else "", max_text_chars=2000)
     lower_visible = visible.lower()
-    lower_html_visible = html_visible.lower()
 
-    if any(
-        tok in lower_visible or tok in lower_html_visible
-        for tok in _CHALLENGE_INTERSTITIAL_TEXT_TOKENS
-    ):
-        if http_status in _CHALLENGE_STATUSES or len(html_text or "") < 120000 or len(lower_visible) < 1500:
+    # Evaluate challenge phrase tokens strictly against rendered visible text when
+    # available (never hidden DOM elements) and gate them to challenge-sized pages
+    # so genuine HTTP 200 pages/articles never stall in the settle loop.
+    if any(tok in lower_visible for tok in _CHALLENGE_INTERSTITIAL_TEXT_TOKENS):
+        if len(lower_visible) < 600 or (is_challenge_status and len(lower_visible) < 1200):
             return True
 
     if any(
-        tok in lower_visible or tok in lower_html_visible
+        tok in lower_visible or (lower_title and tok in lower_title)
         for tok in _CHALLENGE_SPINNER_TEXT_TOKENS
     ):
-        if http_status in _CHALLENGE_STATUSES or len(html_text or "") < 60000 or len(lower_visible) < 600:
+        if len(lower_visible) < 600 or (is_challenge_status and len(lower_visible) < 1200):
             return True
 
-    if http_status in _CHALLENGE_STATUSES:
+    if is_challenge_status:
         if has_waf_header or len(visible) < 250 or len(html_text or "") < 20000:
             return True
 
@@ -1584,26 +1582,23 @@ def read_rendered_snapshot_sync(
     limit = max(1, int(max_text_chars))
     max_attempts = max(1, int(retries))
 
+    # Sync Playwright page.evaluate() ignores set_default_timeout, so strictly check
+    # remaining budget against a safe floor before initiating each read or retry.
+    min_sync_budget_ms = 50
+
     if hasattr(page, "evaluate") and callable(getattr(page, "evaluate", None)):
         for attempt in range(max_attempts):
-            if deadline is not None and time.monotonic() >= deadline:
-                break
+            if deadline is not None:
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= min_sync_budget_ms:
+                    break
             try:
-                if deadline is not None:
-                    rem_ms = int((deadline - time.monotonic()) * 1000)
-                    if rem_ms <= 0:
-                        break
-                    if hasattr(page, "set_default_timeout"):
-                        try:
-                            page.set_default_timeout(min(5000, rem_ms))
-                        except Exception:
-                            pass
                 raw = page.evaluate(RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
                 parsed = parse_rendered_snapshot_payload(raw, max_text_chars=limit)
                 if parsed is not None:
                     html_val = parsed["html"]
                     if not html_val and allow_content_fallback and hasattr(page, "content"):
-                        if deadline is None or time.monotonic() < deadline:
+                        if deadline is None or int((deadline - time.monotonic()) * 1000) > min_sync_budget_ms:
                             try:
                                 html_val = safe_page_content_sync(page, retries=1, deadline=deadline)
                             except Exception:
@@ -1624,16 +1619,16 @@ def read_rendered_snapshot_sync(
                 if (
                     is_navigation_in_flight_error(exc)
                     and attempt + 1 < max_attempts
-                    and (deadline is None or time.monotonic() < deadline)
+                    and (deadline is None or int((deadline - time.monotonic()) * 1000) > min_sync_budget_ms)
                 ):
                     load_ms = 2000 if deadline is None else min(2000, int((deadline - time.monotonic()) * 1000))
-                    if load_ms > 0 and hasattr(page, "wait_for_load_state"):
+                    if load_ms > min_sync_budget_ms and hasattr(page, "wait_for_load_state"):
                         try:
                             page.wait_for_load_state("load", timeout=load_ms)
                         except Exception:
                             pass
                     sleep_ms = 250 if deadline is None else max(0, min(250, int((deadline - time.monotonic()) * 1000)))
-                    if sleep_ms > 0:
+                    if sleep_ms > min_sync_budget_ms:
                         try:
                             page.wait_for_timeout(sleep_ms)
                         except Exception:
@@ -1644,20 +1639,26 @@ def read_rendered_snapshot_sync(
     if fallback_html and not allow_content_fallback:
         html_text = fallback_html
     elif hasattr(page, "content"):
-        try:
-            html_text = safe_page_content_sync(page, retries=retries, deadline=deadline)
-        except Exception:
+        if deadline is not None and int((deadline - time.monotonic()) * 1000) <= min_sync_budget_ms:
             if fallback_html:
                 html_text = fallback_html
             else:
-                raise
+                raise TimeoutError("read_rendered_snapshot_sync exceeded scrape deadline")
+        else:
+            try:
+                html_text = safe_page_content_sync(page, retries=retries, deadline=deadline)
+            except Exception:
+                if fallback_html:
+                    html_text = fallback_html
+                else:
+                    raise
     else:
         html_text = fallback_html
 
     title = ""
     if hasattr(page, "title"):
         title_rem_ms = 2000 if deadline is None else int((deadline - time.monotonic()) * 1000)
-        if title_rem_ms > 0:
+        if title_rem_ms > min_sync_budget_ms:
             title_budget = min(2000, title_rem_ms)
             if hasattr(page, "set_default_timeout"):
                 try:
@@ -1850,6 +1851,7 @@ def navigate_and_capture_playwright_sync(
         )
         seq_after = int(state.get("nav_seq") or 0)
         http_status, raw_headers, tracker_url = status_before, headers_before, url_before
+        nav_drifted = False
         if seq_after != seq_before:
             if (hard_deadline - time.monotonic()) > 0.15:
                 retry_seq = int(state.get("nav_seq") or 0)
@@ -1868,14 +1870,18 @@ def navigate_and_capture_playwright_sync(
                     else:
                         http_status, raw_headers = _resolve_response_meta(state, response)
                         tracker_url = str(state.get("url") or "")
+                        nav_drifted = True
                 except Exception:
                     seq_after = seq_before
+                    nav_drifted = True
             else:
                 seq_after = seq_before
+                nav_drifted = True
         snap["http_status"] = http_status
         snap["raw_headers"] = raw_headers
         snap["tracker_url"] = tracker_url
         snap["nav_seq"] = seq_after
+        snap["nav_drifted"] = nav_drifted
         return snap
 
     snapshot = _capture_frame_snapshot(
@@ -1920,8 +1926,11 @@ def navigate_and_capture_playwright_sync(
         except Exception:
             continue
 
+    pre_shot_nav_seq = int(snapshot.get("nav_seq") or 0)
+    pre_shot_url = str(snapshot.get("url") or "")
     screenshot_bytes: bytes | None = None
     screenshot_attempted = False
+    screenshot_retried = False
     if req.capture_screenshot and hasattr(page, "screenshot"):
         for _ in range(2):
             rem_shot = int((hard_deadline - time.monotonic()) * 1000)
@@ -1940,6 +1949,7 @@ def navigate_and_capture_playwright_sync(
                 if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
                     load_budget = int((hard_deadline - time.monotonic()) * 1000)
                     if load_budget > 250:
+                        screenshot_retried = True
                         try:
                             page.wait_for_load_state("load", timeout=min(1500, load_budget))
                         except Exception:
@@ -1950,17 +1960,50 @@ def navigate_and_capture_playwright_sync(
 
     # Synchronize final DOM, rendered innerText, title, URL, status, and headers right
     # after screenshot capture (or if navigation/URL shifted) so verdict and screenshot
-    # describe the exact same rendered frame.
-    cur_url_now = _read_page_url_safe(page)
-    url_shifted = bool(cur_url_now and cur_url_now != "about:blank" and cur_url_now != snapshot["url"])
-    nav_shifted = int(state.get("nav_seq") or 0) != snapshot["nav_seq"]
+    # describe the exact same rendered frame. If navigation occurred before/during
+    # screenshot capture and post-screenshot refresh fails, is skipped due to budget,
+    # or crosses yet another navigation, drop the screenshot so stale page metadata
+    # is never paired with a different page's screenshot.
+    seq_after_shot = int(state.get("nav_seq") or 0)
+    url_after_shot = _read_page_url_safe(page)
+    url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
     if (screenshot_attempted or nav_shifted or url_shifted) and (hard_deadline - time.monotonic()) > 0.05:
+        refresh_seq_before = int(state.get("nav_seq") or 0)
         try:
             post_snapshot = _capture_frame_snapshot(retries=2, allow_content_fallback=True)
-            if post_snapshot["html"] or post_snapshot["from_eval"]:
+            refresh_seq_after = int(state.get("nav_seq") or 0)
+            has_content = bool(post_snapshot["html"] or post_snapshot["from_eval"])
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snapshot.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snapshot.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
                 snapshot = post_snapshot
+                post_url = str(post_snapshot.get("url") or "")
+                url_changed_during_refresh = bool(
+                    url_after_shot
+                    and url_after_shot != "about:blank"
+                    and post_url
+                    and post_url != "about:blank"
+                    and post_url != url_after_shot
+                )
+                post_sync_ok = refresh_seq_after == seq_after_shot and not url_changed_during_refresh
+            elif has_content and not bool(post_snapshot.get("nav_drifted")):
+                snapshot = post_snapshot
+                post_sync_ok = False
         except Exception:
-            pass
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snapshot.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
 
     headers_subset = filter_headers_subset(snapshot["raw_headers"], req.proxy_url)
     final_url = snapshot["url"]
@@ -2053,6 +2096,7 @@ async def navigate_and_capture_playwright_async(
         )
         seq_after = int(state.get("nav_seq") or 0)
         http_status, raw_headers, tracker_url = status_before, headers_before, url_before
+        nav_drifted = False
         if seq_after != seq_before:
             if (hard_deadline - time.monotonic()) > 0.15:
                 retry_seq = int(state.get("nav_seq") or 0)
@@ -2071,14 +2115,18 @@ async def navigate_and_capture_playwright_async(
                     else:
                         http_status, raw_headers = _resolve_response_meta(state, response)
                         tracker_url = str(state.get("url") or "")
+                        nav_drifted = True
                 except Exception:
                     seq_after = seq_before
+                    nav_drifted = True
             else:
                 seq_after = seq_before
+                nav_drifted = True
         snap["http_status"] = http_status
         snap["raw_headers"] = raw_headers
         snap["tracker_url"] = tracker_url
         snap["nav_seq"] = seq_after
+        snap["nav_drifted"] = nav_drifted
         return snap
 
     snapshot = await _capture_frame_snapshot(
@@ -2122,8 +2170,11 @@ async def navigate_and_capture_playwright_async(
         except Exception:
             continue
 
+    pre_shot_nav_seq = int(snapshot.get("nav_seq") or 0)
+    pre_shot_url = str(snapshot.get("url") or "")
     screenshot_bytes: bytes | None = None
     screenshot_attempted = False
+    screenshot_retried = False
     if req.capture_screenshot and hasattr(page, "screenshot"):
         for _ in range(2):
             rem_shot = int((hard_deadline - time.monotonic()) * 1000)
@@ -2142,6 +2193,7 @@ async def navigate_and_capture_playwright_async(
                 if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
                     load_budget = int((hard_deadline - time.monotonic()) * 1000)
                     if load_budget > 250:
+                        screenshot_retried = True
                         try:
                             await page.wait_for_load_state("load", timeout=min(1500, load_budget))
                         except Exception:
@@ -2150,16 +2202,46 @@ async def navigate_and_capture_playwright_async(
                 screenshot_bytes = None
                 break
 
-    cur_url_now = _read_page_url_safe(page)
-    url_shifted = bool(cur_url_now and cur_url_now != "about:blank" and cur_url_now != snapshot["url"])
-    nav_shifted = int(state.get("nav_seq") or 0) != snapshot["nav_seq"]
+    seq_after_shot = int(state.get("nav_seq") or 0)
+    url_after_shot = _read_page_url_safe(page)
+    url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
     if (screenshot_attempted or nav_shifted or url_shifted) and (hard_deadline - time.monotonic()) > 0.05:
+        refresh_seq_before = int(state.get("nav_seq") or 0)
         try:
             post_snapshot = await _capture_frame_snapshot(retries=2, allow_content_fallback=True)
-            if post_snapshot["html"] or post_snapshot["from_eval"]:
+            refresh_seq_after = int(state.get("nav_seq") or 0)
+            has_content = bool(post_snapshot["html"] or post_snapshot["from_eval"])
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snapshot.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snapshot.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
                 snapshot = post_snapshot
+                post_url = str(post_snapshot.get("url") or "")
+                url_changed_during_refresh = bool(
+                    url_after_shot
+                    and url_after_shot != "about:blank"
+                    and post_url
+                    and post_url != "about:blank"
+                    and post_url != url_after_shot
+                )
+                post_sync_ok = refresh_seq_after == seq_after_shot and not url_changed_during_refresh
+            elif has_content and not bool(post_snapshot.get("nav_drifted")):
+                snapshot = post_snapshot
+                post_sync_ok = False
         except Exception:
-            pass
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snapshot.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
 
     headers_subset = filter_headers_subset(snapshot["raw_headers"], req.proxy_url)
     final_url = snapshot["url"]

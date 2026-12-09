@@ -831,6 +831,67 @@ test("looksLikeChallenge detects Amazon continue-shopping, client challenge, and
     looksLikeChallenge(200, { "content-type": "text/html" }, "Catalog", largeRealHtml),
     false,
   );
+
+  // HTTP 200 storefront with normal visible text + hidden DOM elements containing each
+  // new phrase must NOT trigger challenge settle when rendered text is available.
+  const storefrontRendered = "Welcome to Acme Store. Browse running shoes, jackets, and outdoor gear in stock today.";
+  for (const hiddenPhrase of [
+    "Click the button below to continue shopping",
+    "Client Challenge",
+    "Verifying the device",
+  ]) {
+    const storefrontHtml = `<html><head><title>Acme Store</title></head><body><div style="display:none">${hiddenPhrase}</div><main>${storefrontRendered}</main></body></html>`;
+    assert.equal(
+      looksLikeChallenge(200, { "content-type": "text/html" }, "Acme Store", storefrontHtml, storefrontRendered),
+      false,
+      `hidden phrase ${JSON.stringify(hiddenPhrase)} must not stall genuine storefront`,
+    );
+  }
+
+  // HTTP 200 guide titled "Verifying the Device — Setup Guide" with rich visible body
+  // must NOT trigger challenge settle (with or without renderedText).
+  const guideText = `Verifying the Device — Setup Guide. ${"Follow these step-by-step instructions to pair your hardware token, confirm certificate trust, and validate connectivity across your local network. ".repeat(6)}`.trim();
+  const guideHtml = `<html><head><title>Verifying the Device — Setup Guide</title></head><body><article><h1>Verifying the Device — Setup Guide</h1><p>${guideText}</p></article></body></html>`;
+  assert.equal(
+    looksLikeChallenge(200, { "content-type": "text/html" }, "Verifying the Device — Setup Guide", guideHtml, guideText),
+    false,
+  );
+  assert.equal(
+    looksLikeChallenge(200, { "content-type": "text/html" }, "Verifying the Device — Setup Guide", guideHtml),
+    false,
+  );
+
+  // Actual thin interstitials with rendered text MUST still trigger challenge settle.
+  assert.equal(
+    looksLikeChallenge(
+      200,
+      { "content-type": "text/html" },
+      "Amazon.com",
+      "<html><head><title>Amazon.com</title></head><body><h4>Click the button below to continue shopping</h4><button>Continue shopping</button></body></html>",
+      "Click the button below to continue shopping Continue shopping",
+    ),
+    true,
+  );
+  assert.equal(
+    looksLikeChallenge(
+      200,
+      { "content-type": "text/html" },
+      "Client Challenge",
+      "<html><head><title>Client Challenge</title></head><body>Please wait...</body></html>",
+      "Please wait...",
+    ),
+    true,
+  );
+  assert.equal(
+    looksLikeChallenge(
+      200,
+      { "content-type": "text/html" },
+      "Security Check",
+      "<html><body><div>Verifying the device...</div></body></html>",
+      "Verifying the device...",
+    ),
+    true,
+  );
 });
 
 test("rendered innerText is preferred over hidden-DOM raw HTML boilerplate across HTTP /scrape", async () => {
@@ -1068,4 +1129,180 @@ test("readRenderedSnapshot and post-screenshot sync strictly respect remaining d
   assert.equal(res.title, "Hydrated");
   assert.match(res.visible_text_sample, /^Visible item/);
   assert.deepEqual(res.screenshot_bytes, Buffer.from("SHOT"));
+});
+
+test("drifted or retried screenshot is dropped when post-screenshot refresh fails, expires, or crosses another navigation", async () => {
+  const { navigateAndCapturePlaywright } = await import("./node_runtime.mjs");
+  const mainFrame = { id: "main" };
+
+  const makeResp = (status, headers, url) => ({
+    status: () => status,
+    headers: () => headers,
+    url: () => url,
+    frame: () => mainFrame,
+    request: () => ({ isNavigationRequest: () => true }),
+  });
+
+  // 1. Exact reproduction: Page A returns 403, navigation retry captures Page B's screenshot,
+  //    post-screenshot DOM read fails -> screenshot MUST be null (never Page B shot + Page A 403).
+  {
+    const listeners = [];
+    let stage = "pageA";
+    let shotAttempts = 0;
+    const page = {
+      mainFrame: () => mainFrame,
+      url: () => (stage === "pageA" ? "https://example.com/a" : "https://example.com/b"),
+      on: (ev, fn) => {
+        if (ev === "response") listeners.push(fn);
+      },
+      async goto(url) {
+        const r = makeResp(403, { "cf-mitigated": "challenge", "content-type": "text/html" }, url);
+        for (const fn of listeners) fn(r);
+        return r;
+      },
+      async waitForLoadState() {},
+      async evaluate() {
+        if (stage === "pageA") {
+          return {
+            html: "<html><head><title>Blocked A</title></head><body>Access Denied</body></html>",
+            innerText: "Access Denied",
+            title: "Blocked A",
+            url: "https://example.com/a",
+          };
+        }
+        throw new Error("Target crashed during post-screenshot DOM read");
+      },
+      async content() {
+        throw new Error("Target crashed during post-screenshot content()");
+      },
+      async screenshot() {
+        shotAttempts += 1;
+        if (shotAttempts === 1) {
+          stage = "pageB";
+          const rB = makeResp(200, { "content-type": "text/html" }, "https://example.com/b");
+          for (const fn of listeners) fn(rB);
+          throw new Error("Page.screenshot: execution context was destroyed because the page is navigating");
+        }
+        return Buffer.from("PAGE_B_PNG");
+      },
+    };
+    const res = await navigateAndCapturePlaywright(
+      page,
+      { url: "https://example.com/a", proxy_url: "", timeout_ms: 8000, capture_screenshot: true },
+      { maxChallengeSettleMs: 0 },
+    );
+    assert.equal(shotAttempts, 2);
+    assert.equal(res.http_status, 403);
+    assert.equal(res.final_url, "https://example.com/a");
+    assert.equal(res.screenshot_bytes, null);
+  }
+
+  // 2. Post-screenshot refresh skipped due to exhausted budget after drift -> screenshot MUST be null.
+  {
+    const listeners = [];
+    let stage = "pageA";
+    let shotAttempts = 0;
+    const page = {
+      mainFrame: () => mainFrame,
+      url: () => (stage === "pageA" ? "https://example.com/a" : "https://example.com/b"),
+      on: (ev, fn) => {
+        if (ev === "response") listeners.push(fn);
+      },
+      async goto(url) {
+        const r = makeResp(403, { "content-type": "text/html" }, url);
+        for (const fn of listeners) fn(r);
+        return r;
+      },
+      async waitForLoadState() {},
+      async evaluate() {
+        return {
+          html: "<html><head><title>Page A</title></head><body>Page A</body></html>",
+          innerText: "Page A",
+          title: "Page A",
+          url: "https://example.com/a",
+        };
+      },
+      async screenshot() {
+        shotAttempts += 1;
+        if (shotAttempts === 1) {
+          stage = "pageB";
+          const rB = makeResp(200, { "content-type": "text/html" }, "https://example.com/b");
+          for (const fn of listeners) fn(rB);
+          throw new Error("Page.screenshot: page is navigating");
+        }
+        // Burn remaining budget so post-screenshot refresh is skipped.
+        await new Promise((r) => setTimeout(r, 340));
+        return Buffer.from("PAGE_B_PNG");
+      },
+    };
+    const res = await navigateAndCapturePlaywright(
+      page,
+      { url: "https://example.com/a", proxy_url: "", timeout_ms: 2000, capture_screenshot: true },
+      { deadlineMs: Date.now() + 360, maxChallengeSettleMs: 0 },
+    );
+    assert.equal(shotAttempts, 2);
+    assert.equal(res.http_status, 403);
+    assert.equal(res.screenshot_bytes, null);
+  }
+
+  // 3. Post-screenshot refresh crosses yet another navigation (Page B -> Page C) -> screenshot MUST be null.
+  {
+    const listeners = [];
+    let stage = "pageA";
+    let shotAttempts = 0;
+    let postEvalCalls = 0;
+    const page = {
+      mainFrame: () => mainFrame,
+      url: () => `https://example.com/${stage}`,
+      on: (ev, fn) => {
+        if (ev === "response") listeners.push(fn);
+      },
+      async goto(url) {
+        const r = makeResp(403, { "content-type": "text/html" }, url);
+        for (const fn of listeners) fn(r);
+        return r;
+      },
+      async waitForLoadState() {},
+      async evaluate() {
+        if (stage === "pageA") {
+          return {
+            html: "<html><head><title>Page A</title></head><body>A</body></html>",
+            innerText: "A",
+            title: "Page A",
+            url: "https://example.com/pageA",
+          };
+        }
+        postEvalCalls += 1;
+        if (postEvalCalls === 1) {
+          // Page C navigates mid-refresh!
+          stage = "pageC";
+          const rC = makeResp(200, { "content-type": "text/html" }, "https://example.com/pageC");
+          for (const fn of listeners) fn(rC);
+        }
+        return {
+          html: "<html><head><title>Page C</title></head><body>C</body></html>",
+          innerText: "C",
+          title: "Page C",
+          url: "https://example.com/pageC",
+        };
+      },
+      async screenshot() {
+        shotAttempts += 1;
+        if (shotAttempts === 1) {
+          stage = "pageB";
+          const rB = makeResp(200, { "content-type": "text/html" }, "https://example.com/pageB");
+          for (const fn of listeners) fn(rB);
+          throw new Error("Page.screenshot: execution context was destroyed because the page is navigating");
+        }
+        return Buffer.from("PAGE_B_PNG");
+      },
+    };
+    const res = await navigateAndCapturePlaywright(
+      page,
+      { url: "https://example.com/pageA", proxy_url: "", timeout_ms: 8000, capture_screenshot: true },
+      { maxChallengeSettleMs: 0 },
+    );
+    assert.equal(shotAttempts, 2);
+    assert.equal(res.screenshot_bytes, null);
+  }
 });

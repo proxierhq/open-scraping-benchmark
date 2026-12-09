@@ -971,8 +971,6 @@ const CHALLENGE_TITLE_TOKENS = [
   "robot or human",
   "access to this page has been denied",
   "bot verification",
-  "client challenge",
-  "verifying the device",
 ];
 const CHALLENGE_INTERSTITIAL_TEXT_TOKENS = [
   "click the button below to continue shopping",
@@ -1038,42 +1036,35 @@ export function looksLikeChallenge(httpStatus, headers, title, htmlText, rendere
     return CHALLENGE_HEADERS.has(lk) || lk.startsWith("x-kpsdk-");
   });
 
-  const htmlExtracted = extractHtmlMetadata(html.slice(0, 65536), 2000).visibleTextSample;
-  const visibleTextSample = typeof renderedText === "string"
+  const isChallengeStatus = CHALLENGE_STATUSES.has(Number(httpStatus));
+  const renderedTextAvailable = typeof renderedText === "string";
+  const visibleTextSample = renderedTextAvailable
     ? renderedText.replace(/\s+/g, " ").trim().slice(0, 2000)
-    : htmlExtracted;
+    : extractHtmlMetadata(html.slice(0, 65536), 2000).visibleTextSample;
   const lowerVisible = visibleTextSample.toLowerCase();
-  const lowerHtmlVisible = htmlExtracted.toLowerCase();
 
+  // Evaluate challenge phrase tokens strictly against rendered visible text when
+  // available (never hidden DOM elements) and gate them to challenge-sized pages
+  // so genuine HTTP 200 pages/articles never stall in the settle loop.
   if (
-    CHALLENGE_INTERSTITIAL_TEXT_TOKENS.some(
-      (tok) => lowerVisible.includes(tok) || lowerHtmlVisible.includes(tok),
-    )
+    CHALLENGE_INTERSTITIAL_TEXT_TOKENS.some((tok) => lowerVisible.includes(tok))
   ) {
-    if (
-      CHALLENGE_STATUSES.has(Number(httpStatus)) ||
-      html.length < 120_000 ||
-      lowerVisible.length < 1500
-    ) {
+    if (lowerVisible.length < 600 || (isChallengeStatus && lowerVisible.length < 1200)) {
       return true;
     }
   }
 
   if (
     CHALLENGE_SPINNER_TEXT_TOKENS.some(
-      (tok) => lowerVisible.includes(tok) || lowerHtmlVisible.includes(tok),
+      (tok) => lowerVisible.includes(tok) || (lowerTitle && lowerTitle.includes(tok)),
     )
   ) {
-    if (
-      CHALLENGE_STATUSES.has(Number(httpStatus)) ||
-      html.length < 60_000 ||
-      lowerVisible.length < 600
-    ) {
+    if (lowerVisible.length < 600 || (isChallengeStatus && lowerVisible.length < 1200)) {
       return true;
     }
   }
 
-  if (CHALLENGE_STATUSES.has(Number(httpStatus))) {
+  if (isChallengeStatus) {
     if (hasWafHeader || visibleTextSample.length < 250 || html.length < 20_000) {
       return true;
     }
@@ -1435,6 +1426,7 @@ export async function navigateAndCapturePlaywright(
     let seqAfter = Number(state.navSeq || 0);
     let meta = metaBefore;
     let trackerUrl = urlBefore;
+    let navDrifted = false;
     if (seqAfter !== seqBefore) {
       if (deadline - Date.now() > 150) {
         const retrySeqBefore = Number(state.navSeq || 0);
@@ -1446,19 +1438,23 @@ export async function navigateAndCapturePlaywright(
             allowContentFallback: true,
           });
           seqAfter = Number(state.navSeq || 0);
-          meta = seqAfter === retrySeqBefore
-            ? retryMetaBefore
-            : resolveResponseMeta(state, response);
-          trackerUrl = seqAfter === retrySeqBefore
-            ? retryUrlBefore
-            : String(state.url || "");
+          if (seqAfter === retrySeqBefore) {
+            meta = retryMetaBefore;
+            trackerUrl = retryUrlBefore;
+          } else {
+            meta = resolveResponseMeta(state, response);
+            trackerUrl = String(state.url || "");
+            navDrifted = true;
+          }
         } catch {
           // Keep pre-drift snapshot paired with its matching pre-drift metadata.
           seqAfter = seqBefore;
+          navDrifted = true;
         }
       } else {
         // No budget to re-read DOM after mid-read navigation; keep metadata aligned with snap.
         seqAfter = seqBefore;
+        navDrifted = true;
       }
     }
     return {
@@ -1467,6 +1463,7 @@ export async function navigateAndCapturePlaywright(
       rawHeaders: meta.headers,
       trackerUrl,
       navSeq: seqAfter,
+      navDrifted,
     };
   };
 
@@ -1515,8 +1512,11 @@ export async function navigateAndCapturePlaywright(
     }
   }
 
+  const preShotNavSeq = Number(snapshot.navSeq || 0);
+  const preShotUrl = String(snapshot.url || "");
   let screenshotBytes = null;
   let screenshotAttempted = false;
+  let screenshotRetried = false;
   if (allowScreenshot && req.capture_screenshot && typeof page.screenshot === "function") {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const remShot = deadline - Date.now();
@@ -1536,6 +1536,7 @@ export async function navigateAndCapturePlaywright(
         if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
           const loadBudget = deadline - Date.now();
           if (loadBudget > 250) {
+            screenshotRetried = true;
             await page.waitForLoadState("load", { timeout: Math.min(1500, loadBudget) }).catch(() => {});
             continue;
           }
@@ -1548,21 +1549,55 @@ export async function navigateAndCapturePlaywright(
 
   // Synchronize final DOM, rendered text, title, URL, status, and headers right after
   // screenshot capture (or whenever navigation/URL shifted) so verdict and screenshot
-  // always describe the exact same rendered frame.
-  const currentUrlNow = readPageUrlSafe(page);
-  const urlShifted = Boolean(currentUrlNow && currentUrlNow !== "about:blank" && currentUrlNow !== snapshot.url);
-  const navShifted = Number(state.navSeq || 0) !== snapshot.navSeq;
+  // always describe the exact same rendered frame. If navigation occurred before/during
+  // screenshot capture and the post-screenshot refresh fails, is skipped due to budget,
+  // or crosses yet another navigation, drop the screenshot so stale page metadata is
+  // never paired with a different page's screenshot.
+  const seqAfterShot = Number(state.navSeq || 0);
+  const urlAfterShot = readPageUrlSafe(page);
+  const urlShifted = Boolean(urlAfterShot && urlAfterShot !== "about:blank" && urlAfterShot !== preShotUrl);
+  const navShifted = seqAfterShot !== preShotNavSeq;
+  const shotDrifted = navShifted || urlShifted || screenshotRetried;
+  let postSyncOk = false;
+
   if ((screenshotAttempted || navShifted || urlShifted) && deadline - Date.now() > 50) {
+    const refreshSeqBefore = Number(state.navSeq || 0);
     try {
       const postSnapshot = await captureFrameSnapshot({
         retries: 2,
         allowContentFallback: true,
       });
-      if (postSnapshot.html || postSnapshot.fromEval) {
+      const refreshSeqAfter = Number(state.navSeq || 0);
+      const hasContent = Boolean(postSnapshot.html || postSnapshot.fromEval);
+      const crossedNavDuringRefresh = (
+        refreshSeqAfter !== refreshSeqBefore ||
+        Number(postSnapshot.navSeq || 0) !== refreshSeqAfter ||
+        Boolean(postSnapshot.navDrifted)
+      );
+      if (hasContent && !crossedNavDuringRefresh) {
         snapshot = postSnapshot;
+        const postUrl = String(postSnapshot.url || "");
+        const urlChangedDuringRefresh = Boolean(
+          urlAfterShot && urlAfterShot !== "about:blank" &&
+          postUrl && postUrl !== "about:blank" &&
+          postUrl !== urlAfterShot
+        );
+        postSyncOk = refreshSeqAfter === seqAfterShot && !urlChangedDuringRefresh;
+      } else if (hasContent && !postSnapshot.navDrifted) {
+        snapshot = postSnapshot;
+        postSyncOk = false;
       }
     } catch {
       // Keep the last consistent pre-screenshot snapshot + metadata pair.
+      postSyncOk = false;
+    }
+  }
+
+  if (screenshotBytes !== null) {
+    if (shotDrifted && !postSyncOk) {
+      screenshotBytes = null;
+    } else if (Number(snapshot.navSeq || 0) !== seqAfterShot) {
+      screenshotBytes = null;
     }
   }
 

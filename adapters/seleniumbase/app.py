@@ -91,7 +91,9 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
             parsed = parse_rendered_snapshot_payload(raw)
         except Exception as exc:
             if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
-                sb.cdp.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+                sleep_s = min(0.25, deadline - time.monotonic())
+                if sleep_s > 0:
+                    sb.cdp.sleep(sleep_s)
                 continue
             parsed = None
 
@@ -143,6 +145,7 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
             "headers": headers_before,
             "cap_url": cap_url_before,
             "nav_seq": nav_seq_before,
+            "nav_drifted": nav_seq_after != nav_seq_before,
         }
 
     return {
@@ -155,6 +158,7 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
         "headers": dict(captured.get("headers") or {}),
         "cap_url": str(captured.get("url") or ""),
         "nav_seq": int(captured.get("nav_seq") or 0),
+        "nav_drifted": False,
     }
 
 
@@ -167,8 +171,11 @@ def _capture_sb_screenshot_and_sync(
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Capture optional screenshot and re-read an atomic post-screenshot snapshot
     so screenshot, DOM, innerText, title, URL, status, and headers stay aligned."""
+    pre_shot_nav_seq = int(snap.get("nav_seq") or 0)
+    pre_shot_url = str(snap.get("cap_url") or snap.get("url") or "")
     screenshot_bytes: bytes | None = None
     screenshot_attempted = False
+    screenshot_retried = False
     if req.capture_screenshot:
         for attempt in range(2):
             rem_shot = deadline - time.monotonic()
@@ -191,19 +198,46 @@ def _capture_sb_screenshot_and_sync(
                     and is_navigation_in_flight_error(exc)
                     and (deadline - time.monotonic()) > 0.5
                 ):
-                    sb.cdp.sleep(min(0.4, max(0.05, deadline - time.monotonic() - 0.2)))
+                    screenshot_retried = True
+                    sleep_s = min(0.4, deadline - time.monotonic() - 0.2)
+                    if sleep_s > 0:
+                        sb.cdp.sleep(sleep_s)
                     continue
                 screenshot_bytes = None
                 break
 
-    nav_shifted = int(captured.get("nav_seq") or 0) != int(snap.get("nav_seq") or 0)
-    if (screenshot_attempted or nav_shifted) and (deadline - time.monotonic()) > 0.15:
+    seq_after_shot = int(captured.get("nav_seq") or 0)
+    url_after_shot = str(captured.get("url") or "")
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
+    if (screenshot_attempted or nav_shifted or url_shifted) and (deadline - time.monotonic()) > 0.15:
+        refresh_seq_before = int(captured.get("nav_seq") or 0)
         try:
             post_snap = _read_sb_snapshot(sb, captured, deadline)
-            if post_snap.get("html") or post_snap.get("has_inner_text"):
+            refresh_seq_after = int(captured.get("nav_seq") or 0)
+            has_content = bool(post_snap.get("html") or post_snap.get("has_inner_text"))
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snap.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snap.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
                 snap = post_snap
+                post_sync_ok = refresh_seq_after == seq_after_shot
+            elif has_content and not bool(post_snap.get("nav_drifted")):
+                snap = post_snap
+                post_sync_ok = False
         except Exception:
-            pass
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snap.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
     return screenshot_bytes, snap
 
 
@@ -339,7 +373,9 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             snap["html"],
             snap["inner_text"] if snap["has_inner_text"] else None,
         ):
-            step = min(1.0, max(0.2, settle_deadline - time.monotonic()))
+            step = min(1.0, settle_deadline - time.monotonic())
+            if step <= 0:
+                break
             sb.cdp.sleep(step)
             snap = _read_sb_snapshot(sb, captured, deadline)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import tempfile
 import time
@@ -25,6 +26,69 @@ from _shared.py_runtime import (
 )
 
 
+def _eval_botasaurus_snapshot_js(driver: Any, rem_sec: float) -> Any:
+    """Evaluate RENDERED_SNAPSHOT_CDP_JS bounded by remaining deadline budget.
+
+    Prefers native CDP Runtime.evaluate(timeout=...) when available (since
+    botasaurus_driver.Driver.run_js uses a long internal socket wait), and falls
+    back to driver.run_js(..., timeout=...) when accepted or plain driver.run_js.
+    """
+    budget_sec = min(4.0, rem_sec)
+    if budget_sec <= 0.05:
+        raise TimeoutError("botasaurus snapshot exceeded scrape deadline")
+
+    if hasattr(driver, "run_cdp_command") and callable(getattr(driver, "run_cdp_command", None)):
+        try:
+            from botasaurus_driver import cdp as b_cdp  # type: ignore
+
+            rt = getattr(b_cdp, "runtime", None)
+            eval_fn = getattr(rt, "evaluate", None)
+            if callable(eval_fn):
+                timeout_arg: Any = budget_sec * 1000.0
+                time_delta_cls = getattr(rt, "TimeDelta", None)
+                if callable(time_delta_cls):
+                    timeout_arg = time_delta_cls(timeout_arg)
+                cdp_res = driver.run_cdp_command(
+                    eval_fn(
+                        expression=RENDERED_SNAPSHOT_CDP_JS,
+                        return_by_value=True,
+                        timeout=timeout_arg,
+                    )
+                )
+                if isinstance(cdp_res, tuple) and cdp_res:
+                    remote_obj = cdp_res[0]
+                    exc_details = cdp_res[1] if len(cdp_res) > 1 else None
+                    if exc_details is not None:
+                        raise RuntimeError(f"botasaurus CDP Runtime.evaluate exception: {exc_details}")
+                    return getattr(remote_obj, "value", None)
+                if isinstance(cdp_res, dict):
+                    return (cdp_res.get("result") or {}).get("value")
+                return getattr(cdp_res, "value", cdp_res)
+        except Exception as exc:
+            if is_navigation_in_flight_error(exc) or is_timeout_error(exc):
+                raise
+
+    run_js = getattr(driver, "run_js", None)
+    if not callable(run_js):
+        return None
+    script = f"return {RENDERED_SNAPSHOT_CDP_JS};"
+    accepts_timeout = False
+    try:
+        sig = inspect.signature(run_js)
+        params = sig.parameters
+        accepts_timeout = "timeout" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        try:
+            return run_js(script, timeout=budget_sec)
+        except TypeError:
+            pass
+    return run_js(script)
+
+
 def _read_botasaurus_snapshot(
     driver: Any,
     captured: dict[str, Any],
@@ -32,7 +96,8 @@ def _read_botasaurus_snapshot(
 ) -> dict[str, Any]:
     """Read an atomic single-eval JS snapshot paired with main-frame status/headers."""
     for attempt in range(2):
-        if time.monotonic() >= deadline:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
             break
         nav_seq_before = int(captured.get("nav_seq") or 0)
         status_before = int(captured.get("status") or 0)
@@ -40,36 +105,47 @@ def _read_botasaurus_snapshot(
         cap_url_before = str(captured.get("url") or "")
 
         parsed: dict[str, Any] | None = None
-        if hasattr(driver, "run_js") and callable(getattr(driver, "run_js", None)):
+        if (
+            (hasattr(driver, "run_cdp_command") and callable(getattr(driver, "run_cdp_command", None)))
+            or (hasattr(driver, "run_js") and callable(getattr(driver, "run_js", None)))
+        ):
             try:
-                raw = driver.run_js(f"return {RENDERED_SNAPSHOT_CDP_JS};")
+                raw = _eval_botasaurus_snapshot_js(driver, rem)
                 parsed = parse_rendered_snapshot_payload(raw)
             except Exception as exc:
                 if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
-                    time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+                    sleep_s = min(0.25, deadline - time.monotonic())
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                     continue
                 parsed = None
 
         if parsed is None:
             html_val = ""
             for _ in range(2):
-                if time.monotonic() >= deadline:
+                if (deadline - time.monotonic()) <= 0.05:
                     break
                 try:
                     html_val = str(driver.page_html or "")
                     break
                 except Exception:
-                    sleep_s = min(0.25, max(0.0, deadline - time.monotonic()))
-                    if sleep_s > 0:
+                    sleep_s = min(0.25, deadline - time.monotonic())
+                    if sleep_s > 0.05:
                         time.sleep(sleep_s)
-            try:
-                url_val = str(getattr(driver, "current_url", "") or "")
-            except Exception:
-                url_val = ""
-            try:
-                title_val = str(getattr(driver, "title", "") or "")
-            except Exception:
-                title_val = ""
+                    else:
+                        break
+            url_val = ""
+            if (deadline - time.monotonic()) > 0.05:
+                try:
+                    url_val = str(getattr(driver, "current_url", "") or "")
+                except Exception:
+                    url_val = ""
+            title_val = ""
+            if (deadline - time.monotonic()) > 0.05:
+                try:
+                    title_val = str(getattr(driver, "title", "") or "")
+                except Exception:
+                    title_val = ""
             parsed = {
                 "html": html_val,
                 "inner_text": "",
@@ -87,6 +163,7 @@ def _read_botasaurus_snapshot(
             "headers": headers_before,
             "cap_url": cap_url_before,
             "nav_seq": nav_seq_before,
+            "nav_drifted": nav_seq_after != nav_seq_before,
         }
 
     return {
@@ -99,6 +176,7 @@ def _read_botasaurus_snapshot(
         "headers": dict(captured.get("headers") or {}),
         "cap_url": str(captured.get("url") or ""),
         "nav_seq": int(captured.get("nav_seq") or 0),
+        "nav_drifted": False,
     }
 
 
@@ -111,8 +189,12 @@ def _capture_botasaurus_screenshot_and_sync(
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Capture optional screenshot and re-read an atomic post-screenshot snapshot
     so screenshot, DOM, innerText, title, URL, status, and headers stay aligned."""
+    pre_shot_nav_seq = int(snap.get("nav_seq") or 0)
+    pre_shot_url = str(snap.get("url") or "")
+    pre_shot_cap_url = str(snap.get("cap_url") or "")
     screenshot_bytes: bytes | None = None
     screenshot_attempted = False
+    screenshot_retried = False
     if req.capture_screenshot:
         for attempt in range(2):
             if (deadline - time.monotonic()) <= 0.3:
@@ -133,7 +215,10 @@ def _capture_botasaurus_screenshot_and_sync(
                     and is_navigation_in_flight_error(exc)
                     and (deadline - time.monotonic()) > 0.5
                 ):
-                    time.sleep(min(0.4, max(0.05, deadline - time.monotonic() - 0.2)))
+                    screenshot_retried = True
+                    sleep_s = min(0.4, deadline - time.monotonic() - 0.2)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                     continue
                 screenshot_bytes = None
                 break
@@ -144,19 +229,61 @@ def _capture_botasaurus_screenshot_and_sync(
                     except OSError:
                         pass
 
-    try:
-        cur_url = str(getattr(driver, "current_url", "") or "")
-    except Exception:
-        cur_url = ""
-    url_shifted = bool(cur_url and cur_url != "about:blank" and cur_url != snap.get("url"))
-    nav_shifted = int(captured.get("nav_seq") or 0) != int(snap.get("nav_seq") or 0)
+    seq_after_shot = int(captured.get("nav_seq") or 0)
+    cap_url_after_shot = str(captured.get("url") or "")
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    cap_url_shifted = bool(
+        cap_url_after_shot
+        and cap_url_after_shot != "about:blank"
+        and cap_url_after_shot != (pre_shot_cap_url or pre_shot_url)
+    )
+
+    # Check remaining budget BEFORE accessing driver.current_url (which runs a live CDP eval).
+    url_after_shot = ""
+    if (deadline - time.monotonic()) > 0.15:
+        try:
+            url_after_shot = str(getattr(driver, "current_url", "") or "")
+        except Exception:
+            url_after_shot = ""
+    url_shifted = cap_url_shifted or bool(
+        url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url
+    )
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
     if (screenshot_attempted or nav_shifted or url_shifted) and (deadline - time.monotonic()) > 0.15:
+        refresh_seq_before = int(captured.get("nav_seq") or 0)
         try:
             post_snap = _read_botasaurus_snapshot(driver, captured, deadline)
-            if post_snap.get("html") or post_snap.get("has_inner_text"):
+            refresh_seq_after = int(captured.get("nav_seq") or 0)
+            has_content = bool(post_snap.get("html") or post_snap.get("has_inner_text"))
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snap.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snap.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
                 snap = post_snap
+                post_url = str(post_snap.get("url") or "")
+                url_changed_during_refresh = bool(
+                    url_after_shot
+                    and url_after_shot != "about:blank"
+                    and post_url
+                    and post_url != "about:blank"
+                    and post_url != url_after_shot
+                )
+                post_sync_ok = refresh_seq_after == seq_after_shot and not url_changed_during_refresh
+            elif has_content and not bool(post_snap.get("nav_drifted")):
+                snap = post_snap
+                post_sync_ok = False
         except Exception:
-            pass
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snap.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
     return screenshot_bytes, snap
 
 
@@ -246,7 +373,10 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             snap["html"],
             snap["inner_text"] if snap["has_inner_text"] else None,
         ):
-            time.sleep(min(1.0, max(0.25, settle_deadline - time.monotonic())))
+            sleep_s = min(1.0, settle_deadline - time.monotonic())
+            if sleep_s <= 0:
+                break
+            time.sleep(sleep_s)
             snap = _read_botasaurus_snapshot(driver, captured, deadline)
 
         screenshot_bytes, snap = _capture_botasaurus_screenshot_and_sync(

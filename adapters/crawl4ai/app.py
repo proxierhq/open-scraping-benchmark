@@ -55,6 +55,8 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         "tracker": None,
         "after_goto_snap": None,
         "return_snap": None,
+        "return_hook_nav_seq": None,
+        "return_hook_url": "",
     }
 
     async def _snapshot_page_and_tracker(
@@ -87,6 +89,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 "headers": headers_before,
                 "tracker_url": tracker_url_before,
                 "nav_seq": seq_before,
+                "nav_drifted": seq_after != seq_before,
             }
         return None
 
@@ -118,7 +121,9 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             snap["inner_text"] if snap["has_inner_text"] else None,
         ):
             prev_seq = int(state.get("nav_seq") or 0)
-            step_ms = max(200, min(1000, int((settle_deadline - time.monotonic()) * 1000)))
+            step_ms = min(1000, int((settle_deadline - time.monotonic()) * 1000))
+            if step_ms <= 0:
+                break
             try:
                 await page.wait_for_timeout(step_ms)
             except Exception:
@@ -141,9 +146,13 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         state = tracker_holder.get("tracker")
         if state is None:
             return page
+        tracker_holder["return_hook_nav_seq"] = int(state.get("nav_seq") or 0)
+        tracker_holder["return_hook_url"] = str(state.get("url") or "")
         snap = await _snapshot_page_and_tracker(page, state, retries=2)
         if snap is not None:
             tracker_holder["return_snap"] = snap
+            tracker_holder["return_hook_nav_seq"] = int(snap.get("nav_seq") or 0)
+            tracker_holder["return_hook_url"] = str(snap.get("url") or snap.get("tracker_url") or "")
         return page
 
     crawler = AsyncWebCrawler(config=browser_config)
@@ -171,20 +180,72 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     tracker = tracker_holder.get("tracker") or {}
     return_snap = tracker_holder.get("return_snap")
     after_goto_snap = tracker_holder.get("after_goto_snap")
+    return_hook_nav_seq = tracker_holder.get("return_hook_nav_seq")
+    return_hook_url = str(tracker_holder.get("return_hook_url") or "")
     tracker_nav_seq = int(tracker.get("nav_seq") or 0)
+    tracker_url = str(tracker.get("url") or "")
 
     result_html = str(getattr(result, "html", "") or "")
     metadata = getattr(result, "metadata", None) or {}
+    result_final_url = str(getattr(result, "redirected_url", "") or getattr(result, "url", "") or "")
 
-    # Prefer the post-delay before_return_html snapshot when it was captured right
-    # alongside result.html/screenshot; otherwise use after_goto_snap only if no
-    # newer navigation occurred afterwards.
+    # Crawl4AI invokes before_return_html BEFORE page.content() and take_screenshot().
+    # Verify that neither tracker nav_seq nor the landed URL advanced after
+    # before_return_html; if a navigation occurred during take_screenshot(), drop the
+    # mismatched screenshot so pre-navigation DOM/metadata is never paired with a
+    # post-navigation screenshot.
     active_snap: dict[str, Any] | None = None
     snap_is_return = False
+    drop_screenshot = False
+
     if isinstance(return_snap, dict):
-        active_snap = return_snap
-        snap_is_return = True
-    elif isinstance(after_goto_snap, dict) and int(after_goto_snap.get("nav_seq") or 0) == tracker_nav_seq:
+        snap_seq = int(return_snap.get("nav_seq") or 0)
+        snap_url = str(return_snap.get("url") or "")
+        snap_tracker_url = str(return_snap.get("tracker_url") or "")
+        seq_advanced = tracker_nav_seq != snap_seq or bool(return_snap.get("nav_drifted"))
+        tracker_url_advanced = bool(
+            tracker_url
+            and tracker_url != "about:blank"
+            and snap_tracker_url
+            and snap_tracker_url != "about:blank"
+            and tracker_url != snap_tracker_url
+        )
+        result_url_advanced = bool(
+            result_final_url
+            and result_final_url != "about:blank"
+            and snap_url
+            and snap_url != "about:blank"
+            and result_final_url != snap_url
+        )
+        if seq_advanced or tracker_url_advanced or result_url_advanced:
+            drop_screenshot = True
+        if not bool(return_snap.get("nav_drifted")):
+            active_snap = return_snap
+            snap_is_return = True
+    elif return_hook_nav_seq is not None:
+        if tracker_nav_seq != int(return_hook_nav_seq):
+            drop_screenshot = True
+        elif (
+            return_hook_url
+            and tracker_url
+            and tracker_url != "about:blank"
+            and tracker_url != return_hook_url
+        ):
+            drop_screenshot = True
+        elif (
+            return_hook_url
+            and result_final_url
+            and result_final_url != "about:blank"
+            and result_final_url != return_hook_url
+        ):
+            drop_screenshot = True
+
+    if (
+        active_snap is None
+        and isinstance(after_goto_snap, dict)
+        and not bool(after_goto_snap.get("nav_drifted"))
+        and int(after_goto_snap.get("nav_seq") or 0) == tracker_nav_seq
+    ):
         active_snap = after_goto_snap
 
     if active_snap is not None and snap_is_return:
@@ -232,7 +293,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
 
     screenshot_bytes: bytes | None = None
-    if req.capture_screenshot and getattr(result, "screenshot", None):
+    if req.capture_screenshot and not drop_screenshot and getattr(result, "screenshot", None):
         try:
             screenshot_bytes = base64.b64decode(result.screenshot)
         except Exception:

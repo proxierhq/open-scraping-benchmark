@@ -48,7 +48,9 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             # nav_seq did not advance mid-read so HTML, visible text, and status/headers
             # always match the exact same navigation.
             try:
-                if time.monotonic() >= deadline:
+                # Sync Playwright page.evaluate() ignores set_default_timeout; skip
+                # initiating a DCL snapshot if remaining budget is below a safe floor.
+                if (deadline - time.monotonic()) <= 0.15:
                     return
                 tracker = tracker_holder.get("tracker") or {}
                 nav_seq_before = int(tracker.get("nav_seq") or 0)
@@ -100,6 +102,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     pass
 
     def page_action(page: Any) -> Any:
+        if (deadline - time.monotonic()) <= 0.05:
+            return page
         try:
             captured_result["result"] = navigate_and_capture_playwright_sync(
                 page,

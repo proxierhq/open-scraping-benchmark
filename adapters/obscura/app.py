@@ -464,6 +464,39 @@ def _read_obscura_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
     raise TimeoutError("obscura snapshot exceeded scrape deadline")
 
 
+def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> ScrapeResult:
+    """Build ScrapeResult from an Obscura snapshot while preserving authoritative
+    empty rendered innerText whenever JS evaluation succeeded."""
+    html_text = str(snap.get("html") or "")
+    headers_subset = filter_headers_subset(snap.get("headers"), req.proxy_url)
+    content_type = headers_subset.get("content-type", "")
+    if not content_type and html_text:
+        content_type = "text/html; charset=utf-8"
+
+    cur_url = str(snap.get("url") or "")
+    final_url = cur_url if cur_url and cur_url != "about:blank" else (str(snap.get("cdp_url") or "") or req.url)
+
+    rendered_text_available = bool(snap.get("has_inner_text"))
+    if rendered_text_available:
+        visible_text_sample = str(snap.get("inner_text") or "")
+        visible_text_is_rendered = True
+    else:
+        visible_text_sample = extract_html_metadata(html_text)[1]
+        visible_text_is_rendered = False
+
+    return ScrapeResult(
+        http_status=int(snap.get("status") or 0),
+        final_url=final_url,
+        title=str(snap.get("title") or ""),
+        content_type=content_type,
+        body_bytes=len(html_text.encode("utf-8", errors="replace")),
+        visible_text_sample=visible_text_sample,
+        visible_text_is_rendered=visible_text_is_rendered,
+        headers_subset=headers_subset,
+        html=html_text,
+    )
+
+
 def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
     """Terminate the entire process group unconditionally so surviving children
     never outlive a group leader that already exited."""
@@ -593,7 +626,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             snap["headers"],
             snap["title"],
             snap["html"],
-            snap["inner_text"] if snap["inner_text"] else None,
+            snap["inner_text"] if snap.get("has_inner_text") else None,
         ):
             step_end = min(settle_deadline, time.monotonic() + 1.0)
             cdp.drain_until(step_end)
@@ -611,35 +644,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 error_message=f"obscura exceeded timeout_ms={req.timeout_ms}",
             )
 
-        headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
-        content_type = headers_subset.get("content-type", "")
-        if not content_type and html_text:
-            content_type = "text/html; charset=utf-8"
-
-        cur_url = str(snap["url"] or "")
-        final_url = cur_url if cur_url and cur_url != "about:blank" else (str(snap["cdp_url"] or "") or req.url)
-
-        # Prefer rendered innerText when non-empty; fall back cleanly to HTML extraction
-        # since Obscura is a non-layout headless engine (supports_screenshots = false).
-        rendered_text = str(snap["inner_text"] or "")
-        if rendered_text:
-            visible_text_sample = rendered_text
-            visible_text_is_rendered = True
-        else:
-            visible_text_sample = extract_html_metadata(html_text)[1]
-            visible_text_is_rendered = False
-
-        return ScrapeResult(
-            http_status=int(snap["status"]),
-            final_url=final_url,
-            title=str(snap["title"] or ""),
-            content_type=content_type,
-            body_bytes=len(html_text.encode("utf-8", errors="replace")),
-            visible_text_sample=visible_text_sample,
-            visible_text_is_rendered=visible_text_is_rendered,
-            headers_subset=headers_subset,
-            html=html_text,
-        )
+        return _build_obscura_scrape_result(snap, req)
     except TimeoutError:
         return ScrapeResult(
             http_status=0,

@@ -187,10 +187,14 @@ class _CDPSession:
                 )
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout_sec: float = 10.0) -> dict[str, Any]:
+        if timeout_sec <= 0:
+            raise TimeoutError(f"CDP {method} exceeded deadline")
         msg_id = self.send(method, params)
-        deadline = time.monotonic() + max(0.5, timeout_sec)
-        while time.monotonic() < deadline:
-            remaining = max(0.1, deadline - time.monotonic())
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             self._ws.settimeout(min(1.0, remaining))
             try:
                 raw = self._ws.recv()
@@ -206,10 +210,12 @@ class _CDPSession:
         raise TimeoutError(f"CDP {method} timed out")
 
     def drain_events(self, deadline: float, stop_predicate: Any = None) -> None:
-        while time.monotonic() < deadline:
+        while True:
             if stop_predicate is not None and stop_predicate():
                 return
-            remaining = max(0.05, deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
             self._ws.settimeout(min(0.25, remaining))
             try:
                 raw = self._ws.recv()
@@ -228,43 +234,68 @@ def _read_cdp_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
     main-frame status/headers at the same nav_seq."""
     for attempt in range(2):
         rem = deadline - time.monotonic()
-        if rem <= 0.05:
+        if rem <= 0:
             raise TimeoutError("chrome-cdp snapshot exceeded scrape deadline")
-        eval_timeout = min(5.0, max(0.25, rem))
+        eval_timeout = min(5.0, rem)
         nav_seq_before = int(getattr(cdp, "nav_seq", 0) or 0)
         status_before = int(getattr(cdp, "main_status", 0) or 0)
         headers_before = dict(getattr(cdp, "main_headers", None) or {})
         cdp_url_before = str(getattr(cdp, "final_url", "") or "")
 
-        res = cdp.call(
-            "Runtime.evaluate",
-            {"expression": RENDERED_SNAPSHOT_CDP_JS, "returnByValue": True},
-            timeout_sec=eval_timeout,
-        )
-        raw_val = (res.get("result") or {}).get("value")
-        parsed = parse_rendered_snapshot_payload(raw_val)
+        parsed: dict[str, Any] | None = None
+        try:
+            res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": RENDERED_SNAPSHOT_CDP_JS, "returnByValue": True},
+                timeout_sec=eval_timeout,
+            )
+            raw_val = (res.get("result") or {}).get("value")
+            parsed = parse_rendered_snapshot_payload(raw_val)
+        except Exception as exc:
+            if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.2:
+                cdp.drain_events(min(deadline, time.monotonic() + 0.25))
+                continue
+            parsed = None
+
         if parsed is None:
+            rem_html = deadline - time.monotonic()
+            if rem_html <= 0:
+                raise TimeoutError("chrome-cdp snapshot exceeded scrape deadline")
             html_res = cdp.call(
                 "Runtime.evaluate",
                 {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
-                timeout_sec=min(5.0, max(0.25, deadline - time.monotonic())),
+                timeout_sec=min(5.0, rem_html),
             )
-            url_res = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "window.location.href", "returnByValue": True},
-                timeout_sec=min(5.0, max(0.25, deadline - time.monotonic())),
-            )
-            title_res = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "document.title", "returnByValue": True},
-                timeout_sec=min(5.0, max(0.25, deadline - time.monotonic())),
-            )
+            url_val = ""
+            rem_url = deadline - time.monotonic()
+            if rem_url > 0:
+                try:
+                    url_res = cdp.call(
+                        "Runtime.evaluate",
+                        {"expression": "window.location.href", "returnByValue": True},
+                        timeout_sec=min(5.0, rem_url),
+                    )
+                    url_val = str((url_res.get("result") or {}).get("value") or "")
+                except Exception:
+                    url_val = ""
+            title_val = ""
+            rem_title = deadline - time.monotonic()
+            if rem_title > 0:
+                try:
+                    title_res = cdp.call(
+                        "Runtime.evaluate",
+                        {"expression": "document.title", "returnByValue": True},
+                        timeout_sec=min(5.0, rem_title),
+                    )
+                    title_val = str((title_res.get("result") or {}).get("value") or "")
+                except Exception:
+                    title_val = ""
             parsed = {
                 "html": str((html_res.get("result") or {}).get("value") or ""),
                 "inner_text": "",
                 "has_inner_text": False,
-                "title": str((title_res.get("result") or {}).get("value") or ""),
-                "url": str((url_res.get("result") or {}).get("value") or ""),
+                "title": title_val,
+                "url": url_val,
             }
 
         nav_seq_after = int(getattr(cdp, "nav_seq", 0) or 0)
@@ -276,6 +307,7 @@ def _read_cdp_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
             "headers": headers_before,
             "cdp_url": cdp_url_before,
             "nav_seq": nav_seq_before,
+            "nav_drifted": nav_seq_after != nav_seq_before,
         }
     raise TimeoutError("chrome-cdp snapshot failed to stabilize within scrape deadline")
 
@@ -288,8 +320,11 @@ def _capture_cdp_screenshot_and_sync(
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Capture optional screenshot and re-read an atomic post-screenshot snapshot
     so screenshot, DOM, innerText, title, URL, status, and headers describe the same frame."""
+    pre_shot_nav_seq = int(snap.get("nav_seq") or 0)
+    pre_shot_url = str(snap.get("cdp_url") or snap.get("url") or "")
     screenshot_bytes: bytes | None = None
     screenshot_attempted = False
+    screenshot_retried = False
     if req.capture_screenshot:
         for attempt in range(2):
             rem_shot = deadline - time.monotonic()
@@ -312,19 +347,44 @@ def _capture_cdp_screenshot_and_sync(
                     and is_navigation_in_flight_error(exc)
                     and (deadline - time.monotonic()) > 0.4
                 ):
+                    screenshot_retried = True
                     cdp.drain_events(min(deadline - 0.2, time.monotonic() + 1.0))
                     continue
                 screenshot_bytes = None
                 break
 
-    nav_shifted = int(getattr(cdp, "nav_seq", 0) or 0) != int(snap.get("nav_seq") or 0)
-    if (screenshot_attempted or nav_shifted) and (deadline - time.monotonic()) > 0.15:
+    seq_after_shot = int(getattr(cdp, "nav_seq", 0) or 0)
+    url_after_shot = str(getattr(cdp, "final_url", "") or "")
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
+    if (screenshot_attempted or nav_shifted or url_shifted) and (deadline - time.monotonic()) > 0.15:
+        refresh_seq_before = int(getattr(cdp, "nav_seq", 0) or 0)
         try:
             post_snap = _read_cdp_snapshot(cdp, deadline)
-            if post_snap.get("html") or post_snap.get("has_inner_text"):
+            refresh_seq_after = int(getattr(cdp, "nav_seq", 0) or 0)
+            has_content = bool(post_snap.get("html") or post_snap.get("has_inner_text"))
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snap.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snap.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
                 snap = post_snap
+                post_sync_ok = refresh_seq_after == seq_after_shot
+            elif has_content and not bool(post_snap.get("nav_drifted")):
+                snap = post_snap
+                post_sync_ok = False
         except Exception:
-            pass
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snap.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
     return screenshot_bytes, snap
 
 

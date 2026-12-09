@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
+import { createAdapterServer } from "../_shared/node_runtime.mjs";
 import { createLightpandaScrapeFn, resolveTimeoutMs } from "./app.mjs";
 
 function makeFakeChild() {
@@ -149,4 +150,87 @@ test("lightpanda captures rendered innerText with HTML fallback and settles expa
   assert.equal(res.visible_text_sample, "Rendered Catalog Item with complete product details and availability.");
   assert.equal(res.visible_text_is_rendered, true);
   assert.equal(evalCount, 2, `expected exactly one challenge settle re-read, got evalCount=${evalCount}`);
+});
+
+test("lightpanda preserves authoritative empty innerText over hidden DOM boilerplate", async () => {
+  const child = makeFakeChild();
+  const hiddenHtml = '<html><head><title>Blank Shell</title></head><body><div style="display:none">Hidden boilerplate</div></body></html>';
+
+  const scrape = createLightpandaScrapeFn({
+    spawnImpl: () => child,
+    pickFreePortImpl: async () => 19996,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => ({
+          goto: async () => ({ status: () => 200, headers: () => ({ "content-type": "text/html; charset=utf-8" }) }),
+          evaluate: async () => ({
+            html: hiddenHtml,
+            innerText: "",
+            title: "Blank Shell",
+            url: "https://example.com/empty",
+          }),
+          content: async () => hiddenHtml,
+          title: async () => "Blank Shell",
+          url: () => "https://example.com/empty",
+        }),
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const res = await scrape({ url: "https://example.com/empty", timeout_ms: 500 });
+  assert.equal(res.http_status, 200);
+  assert.equal(res.visible_text_sample, "");
+  assert.equal(res.visible_text_is_rendered, true);
+  assert.equal(res.body_bytes, Buffer.byteLength(hiddenHtml, "utf8"));
+
+  // Also verify HTTP /scrape round-trip through createAdapterServer preserves empty visible_text_sample.
+  const child2 = makeFakeChild();
+  const scrape2 = createLightpandaScrapeFn({
+    spawnImpl: () => child2,
+    pickFreePortImpl: async () => 19995,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => ({
+          goto: async () => ({ status: () => 200, headers: () => ({ "content-type": "text/html; charset=utf-8" }) }),
+          evaluate: async () => ({
+            html: hiddenHtml,
+            innerText: "",
+            title: "Blank Shell",
+            url: "https://example.com/empty",
+          }),
+          content: async () => hiddenHtml,
+          title: async () => "Blank Shell",
+          url: () => "https://example.com/empty",
+        }),
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const server = createAdapterServer({
+    adapterSlug: "lightpanda",
+    scrapeFn: scrape2,
+    supportsScreenshots: false,
+    cgroupPaths: ["/nonexistent"],
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = server.address();
+    const httpRes = await fetch(`http://127.0.0.1:${addr.port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/empty", timeout_ms: 500 }),
+    });
+    assert.equal(httpRes.status, 200);
+    const body = await httpRes.json();
+    assert.equal(body.visible_text_sample, "");
+    assert.equal(body.body_bytes, Buffer.byteLength(hiddenHtml, "utf8"));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

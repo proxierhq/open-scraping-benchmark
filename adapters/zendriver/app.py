@@ -98,7 +98,7 @@ async def _read_zendriver_snapshot(
     """Read an atomic single-eval JS snapshot paired with main-frame status/headers."""
     for attempt in range(2):
         rem = deadline - time.monotonic()
-        if rem <= 0.05:
+        if rem <= 0:
             break
         nav_seq_before = int(captured.get("nav_seq") or 0)
         status_before = int(captured.get("status") or 0)
@@ -109,12 +109,14 @@ async def _read_zendriver_snapshot(
         try:
             raw: Any = await asyncio.wait_for(
                 page.evaluate(RENDERED_SNAPSHOT_CDP_JS),
-                timeout=min(4.0, max(0.25, rem)),
+                timeout=min(4.0, rem),
             )
             parsed = parse_rendered_snapshot_payload(raw)
         except Exception as exc:
             if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
-                await asyncio.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+                sleep_s = min(0.25, deadline - time.monotonic())
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
                 continue
             parsed = None
 
@@ -122,7 +124,7 @@ async def _read_zendriver_snapshot(
             html_val = ""
             for _ in range(2):
                 r_html = deadline - time.monotonic()
-                if r_html <= 0.05:
+                if r_html <= 0:
                     break
                 try:
                     html_val = str(
@@ -131,12 +133,12 @@ async def _read_zendriver_snapshot(
                     )
                     break
                 except Exception:
-                    sleep_s = min(0.25, max(0.0, deadline - time.monotonic()))
+                    sleep_s = min(0.25, deadline - time.monotonic())
                     if sleep_s > 0:
                         await asyncio.sleep(sleep_s)
             title_val = ""
             r_title = deadline - time.monotonic()
-            if r_title > 0.05:
+            if r_title > 0:
                 try:
                     raw_t: Any = await asyncio.wait_for(page.evaluate("document.title"), timeout=min(2.0, r_title))
                     if isinstance(raw_t, str):
@@ -145,7 +147,7 @@ async def _read_zendriver_snapshot(
                     title_val = ""
             url_val = ""
             r_url = deadline - time.monotonic()
-            if r_url > 0.05:
+            if r_url > 0:
                 try:
                     raw_u: Any = await asyncio.wait_for(page.evaluate("window.location.href"), timeout=min(2.0, r_url))
                     if isinstance(raw_u, str):
@@ -169,6 +171,7 @@ async def _read_zendriver_snapshot(
             "headers": headers_before,
             "cap_url": cap_url_before,
             "nav_seq": nav_seq_before,
+            "nav_drifted": nav_seq_after != nav_seq_before,
         }
 
     return {
@@ -181,6 +184,7 @@ async def _read_zendriver_snapshot(
         "headers": dict(captured.get("headers") or {}),
         "cap_url": str(captured.get("url") or ""),
         "nav_seq": int(captured.get("nav_seq") or 0),
+        "nav_drifted": False,
     }
 
 
@@ -193,8 +197,11 @@ async def _capture_zendriver_screenshot_and_sync(
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Capture optional screenshot and re-read an atomic post-screenshot snapshot
     so screenshot, DOM, innerText, title, URL, status, and headers stay aligned."""
+    pre_shot_nav_seq = int(snap.get("nav_seq") or 0)
+    pre_shot_url = str(snap.get("url") or "")
     screenshot_bytes: bytes | None = None
     screenshot_attempted = False
+    screenshot_retried = False
     if req.capture_screenshot:
         for attempt in range(2):
             rem_shot = deadline - time.monotonic()
@@ -215,21 +222,54 @@ async def _capture_zendriver_screenshot_and_sync(
                     and is_navigation_in_flight_error(exc)
                     and (deadline - time.monotonic()) > 0.4
                 ):
-                    await asyncio.sleep(min(0.4, max(0.05, deadline - time.monotonic() - 0.2)))
+                    screenshot_retried = True
+                    sleep_s = min(0.4, deadline - time.monotonic() - 0.2)
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
                     continue
                 screenshot_bytes = None
                 break
 
-    cur_url = str(getattr(page, "url", "") or "")
-    url_shifted = bool(cur_url and cur_url != "about:blank" and cur_url != snap.get("url"))
-    nav_shifted = int(captured.get("nav_seq") or 0) != int(snap.get("nav_seq") or 0)
+    seq_after_shot = int(captured.get("nav_seq") or 0)
+    url_after_shot = str(getattr(page, "url", "") or "")
+    url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
     if (screenshot_attempted or nav_shifted or url_shifted) and (deadline - time.monotonic()) > 0.15:
+        refresh_seq_before = int(captured.get("nav_seq") or 0)
         try:
             post_snap = await _read_zendriver_snapshot(page, captured, deadline)
-            if post_snap.get("html") or post_snap.get("has_inner_text"):
+            refresh_seq_after = int(captured.get("nav_seq") or 0)
+            has_content = bool(post_snap.get("html") or post_snap.get("has_inner_text"))
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snap.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snap.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
                 snap = post_snap
+                post_url = str(post_snap.get("url") or "")
+                url_changed_during_refresh = bool(
+                    url_after_shot
+                    and url_after_shot != "about:blank"
+                    and post_url
+                    and post_url != "about:blank"
+                    and post_url != url_after_shot
+                )
+                post_sync_ok = refresh_seq_after == seq_after_shot and not url_changed_during_refresh
+            elif has_content and not bool(post_snap.get("nav_drifted")):
+                snap = post_snap
+                post_sync_ok = False
         except Exception:
-            pass
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snap.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
     return screenshot_bytes, snap
 
 
@@ -342,19 +382,23 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             if int(captured["status"]) <= 0:
                 raise
 
-        try:
-            await asyncio.wait_for(page.wait_for("body"), timeout=min(4.0, max(0.5, deadline - time.monotonic())))
-        except Exception:
-            pass
+        rem_body = deadline - time.monotonic()
+        if rem_body > 0:
+            try:
+                await asyncio.wait_for(page.wait_for("body"), timeout=min(4.0, rem_body))
+            except Exception:
+                pass
 
         # Wait briefly for document.readyState === "complete" within remaining budget
         # so SPA hydration settles before reading the initial snapshot.
         reserve_sec = min(2.0, timeout_sec * 0.15)
-        await _wait_for_document_ready(
-            page,
-            deadline=max(time.monotonic(), deadline - reserve_sec),
-            max_wait_sec=2.0,
-        )
+        ready_deadline = deadline - reserve_sec
+        if ready_deadline > time.monotonic():
+            await _wait_for_document_ready(
+                page,
+                deadline=ready_deadline,
+                max_wait_sec=2.0,
+            )
 
         snap = await _read_zendriver_snapshot(page, captured, deadline)
 
@@ -367,7 +411,10 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             snap["html"],
             snap["inner_text"] if snap["has_inner_text"] else None,
         ):
-            await asyncio.sleep(min(1.0, max(0.25, settle_deadline - time.monotonic())))
+            sleep_s = min(1.0, settle_deadline - time.monotonic())
+            if sleep_s <= 0:
+                break
+            await asyncio.sleep(sleep_s)
             snap = await _read_zendriver_snapshot(page, captured, deadline)
 
         screenshot_bytes, snap = await _capture_zendriver_screenshot_and_sync(
