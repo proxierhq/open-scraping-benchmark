@@ -826,36 +826,43 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
 
             let tag_name = &html_text[name_start..name_end];
             let tag_end = find_tag_end(bytes, name_end, is_expired)?;
-            let self_closing = !is_end
+            // In HTML5, normal HTML elements (script/style/title/textarea/template/etc.)
+            // are never self-closing; only foreign elements such as <svg/> can self-close,
+            // and only when the trailing '/' is not part of an unquoted attribute value.
+            let foreign_self_closing = !is_end
+                && tag_name.eq_ignore_ascii_case("svg")
                 && tag_end >= 2
                 && bytes[tag_end - 1] == b'>'
-                && bytes[tag_end - 2] == b'/';
+                && bytes[tag_end - 2] == b'/'
+                && (tag_end - 2 == name_end
+                    || bytes[tag_end - 3].is_ascii_whitespace()
+                    || bytes[tag_end - 3] == b'"'
+                    || bytes[tag_end - 3] == b'\'');
 
             if !is_end {
-                if !self_closing && matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
+                if matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
                     let (_, after_close) =
                         find_closing_raw_tag_span(bytes, tag_end, tag_name, is_expired)?;
                     i = after_close;
                     continue;
                 }
-                if !self_closing && matches_any_tag(tag_name, IGNORED_NESTED_HTML_TAGS) {
+                if !foreign_self_closing && matches_any_tag(tag_name, IGNORED_NESTED_HTML_TAGS) {
                     ignored_depth += 1;
-                } else if ignored_depth == 0
-                    && !self_closing
-                    && tag_name.eq_ignore_ascii_case("title")
-                {
-                    // Per HTML5 RCDATA rules, <title> contents are literal text + character
-                    // references until </title> (nested tags like <script> are literal text).
+                } else if tag_name.eq_ignore_ascii_case("title") {
+                    // Per HTML5 RCDATA rules, <title> contents are always literal text +
+                    // character references until </title> (even inside <template>/<svg>,
+                    // where output is suppressed so literal tags like <textarea> cannot leak).
                     let (content_end, after_close) =
                         find_closing_raw_tag_span(bytes, tag_end, "title", is_expired)?;
-                    title.push_html_text(&html_text[tag_end..content_end], is_expired)?;
-                    saw_title = true;
+                    if ignored_depth == 0 {
+                        title.push_html_text(&html_text[tag_end..content_end], is_expired)?;
+                        saw_title = true;
+                    }
                     i = after_close;
                     continue;
-                } else if !self_closing && tag_name.eq_ignore_ascii_case("textarea") {
-                    // Per HTML5 RCDATA rules, <textarea> contents are literal text + character
-                    // references until </textarea> (e.g. a literal <title> inside <textarea>
-                    // must never hijack title parsing or consume following body content).
+                } else if tag_name.eq_ignore_ascii_case("textarea") {
+                    // Per HTML5 RCDATA rules, <textarea> contents are always literal text +
+                    // character references until </textarea>.
                     let (content_end, after_close) =
                         find_closing_raw_tag_span(bytes, tag_end, "textarea", is_expired)?;
                     if ignored_depth == 0 {
@@ -1702,6 +1709,18 @@ mod tests {
         let (title, text) = extract_html_metadata(html, 4000);
         assert_eq!(title, "Real Page");
         assert_eq!(text, "<title>Draft & <script> Visible content");
+
+        // Unquoted attribute ending in '/' must NOT treat <textarea> as self-closing.
+        let html_slash = "<!doctype html><html><head><title>Real Page</title></head><body><textarea data-path=/draft/><title>Draft</textarea><article>Visible content</article></body></html>";
+        let (title_slash, text_slash) = extract_html_metadata(html_slash, 4000);
+        assert_eq!(title_slash, "Real Page");
+        assert_eq!(text_slash, "<title>Draft Visible content");
+
+        // Literal <textarea> inside <template><title>...</title></template> must not swallow body.
+        let html_tpl = "<!doctype html><html><head><title>Top Title</title></head><body><template><title><textarea></title></template><main>Preserved body</main></body></html>";
+        let (title_tpl, text_tpl) = extract_html_metadata(html_tpl, 4000);
+        assert_eq!(title_tpl, "Top Title");
+        assert_eq!(text_tpl, "Preserved body");
     }
 
     #[test]
