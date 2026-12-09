@@ -1642,7 +1642,37 @@ func TestMigration0010PurgeCrawleePython(t *testing.T) {
 		t.Errorf("roster_slugs = %v, want [playwright]", roster)
 	}
 
-	// Only the unshared crawlee-python screenshot should be queued for deletion.
+	// Assert directly against bench.pending_screenshot_deletions (not only via
+	// ListPendingDeletions, which filters live attempts) that ONLY the unshared
+	// crawlee-python screenshot was staged and the shared screenshot was NOT queued.
+	rawPendingRows, err := pool.Query(ctx, `SELECT screenshot_id FROM bench.pending_screenshot_deletions ORDER BY screenshot_id`)
+	if err != nil {
+		t.Fatalf("query bench.pending_screenshot_deletions: %v", err)
+	}
+	var rawPending []string
+	for rawPendingRows.Next() {
+		var sid string
+		if err := rawPendingRows.Scan(&sid); err != nil {
+			t.Fatalf("scan pending_screenshot_deletions: %v", err)
+		}
+		rawPending = append(rawPending, sid)
+	}
+	rawPendingRows.Close()
+	if err := rawPendingRows.Err(); err != nil {
+		t.Fatalf("iterate pending_screenshot_deletions: %v", err)
+	}
+	if !slices.Equal(rawPending, []string{cpScreenshot}) {
+		t.Errorf("raw bench.pending_screenshot_deletions = %v, want [%s]", rawPending, cpScreenshot)
+	}
+
+	var sharedRefCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.attempts WHERE contender_slug = 'playwright' AND screenshot_id = $1`, sharedScreenshot).Scan(&sharedRefCount); err != nil {
+		t.Fatalf("query playwright shared screenshot reference: %v", err)
+	}
+	if sharedRefCount != 1 {
+		t.Errorf("playwright shared screenshot count = %d, want 1", sharedRefCount)
+	}
+
 	store := db.NewStore(pool)
 	pending, err := store.ListPendingDeletions(ctx, 10)
 	if err != nil {
