@@ -693,10 +693,13 @@ async function buildScrapeResponse({
       ? r.visibleTextSample
       : "";
 
-  if (html && (!title || !visibleText)) {
+  const visibleTextIsRendered = Boolean(
+    r.visible_text_is_rendered ?? r.visibleTextIsRendered,
+  );
+  if (html && (!title || (!visibleText && !visibleTextIsRendered))) {
     const extracted = extractHtmlMetadata(html);
     if (!title) title = extracted.title;
-    if (!visibleText) visibleText = extracted.visibleTextSample;
+    if (!visibleText && !visibleTextIsRendered) visibleText = extracted.visibleTextSample;
   }
 
   title = title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_CHARS);
@@ -969,6 +972,14 @@ const CHALLENGE_TITLE_TOKENS = [
   "access to this page has been denied",
   "bot verification",
 ];
+const CHALLENGE_INTERSTITIAL_TEXT_TOKENS = [
+  "click the button below to continue shopping",
+  "enter the characters you see below",
+];
+const CHALLENGE_SPINNER_TEXT_TOKENS = [
+  "client challenge",
+  "verifying the device",
+];
 const CHALLENGE_HTML_TOKENS = [
   "/cdn-cgi/challenge-platform",
   "window._cf_chl_opt",
@@ -1005,7 +1016,7 @@ export function isTimeoutError(err) {
   return name.includes("timeout") || msg.includes("timeout") || msg.includes("timed out");
 }
 
-export function looksLikeChallenge(httpStatus, headers, title, htmlText) {
+export function looksLikeChallenge(httpStatus, headers, title, htmlText, renderedText = null) {
   const lowerTitle = String(title || "").trim().toLowerCase();
   if (lowerTitle && CHALLENGE_TITLE_TOKENS.some((tok) => lowerTitle.includes(tok))) {
     return true;
@@ -1025,8 +1036,35 @@ export function looksLikeChallenge(httpStatus, headers, title, htmlText) {
     return CHALLENGE_HEADERS.has(lk) || lk.startsWith("x-kpsdk-");
   });
 
-  const { visibleTextSample } = extractHtmlMetadata(html.slice(0, 65536), 400);
-  if (CHALLENGE_STATUSES.has(Number(httpStatus))) {
+  const isChallengeStatus = CHALLENGE_STATUSES.has(Number(httpStatus));
+  const renderedTextAvailable = typeof renderedText === "string";
+  const visibleTextSample = renderedTextAvailable
+    ? renderedText.replace(/\s+/g, " ").trim().slice(0, 2000)
+    : extractHtmlMetadata(html.slice(0, 65536), 2000).visibleTextSample;
+  const lowerVisible = visibleTextSample.toLowerCase();
+
+  // Evaluate challenge phrase tokens strictly against rendered visible text when
+  // available (never hidden DOM elements) and gate them to challenge-sized pages
+  // so genuine HTTP 200 pages/articles never stall in the settle loop.
+  if (
+    CHALLENGE_INTERSTITIAL_TEXT_TOKENS.some((tok) => lowerVisible.includes(tok))
+  ) {
+    if (lowerVisible.length < 600 || (isChallengeStatus && lowerVisible.length < 1200)) {
+      return true;
+    }
+  }
+
+  if (
+    CHALLENGE_SPINNER_TEXT_TOKENS.some(
+      (tok) => lowerVisible.includes(tok) || (lowerTitle && lowerTitle.includes(tok)),
+    )
+  ) {
+    if (lowerVisible.length < 600 || (isChallengeStatus && lowerVisible.length < 1200)) {
+      return true;
+    }
+  }
+
+  if (isChallengeStatus) {
     if (hasWafHeader || visibleTextSample.length < 250 || html.length < 20_000) {
       return true;
     }
@@ -1174,6 +1212,157 @@ function computeGotoTimeoutMs(deadlineMs, timeoutMs) {
   return Math.max(1, Math.min(remMs, remMs >= 2 ? Math.floor(remMs / 2) : remMs));
 }
 
+function readPageUrlSafe(page) {
+  try {
+    return String((typeof page?.url === "function" ? page.url() : page?.url) || "");
+  } catch {
+    return "";
+  }
+}
+
+export async function readRenderedSnapshot(
+  page,
+  deadlineMs = null,
+  {
+    retries = 3,
+    fallbackHtml = "",
+    allowContentFallback = true,
+    maxTextChars = DEFAULT_VISIBLE_TEXT_CHARS,
+  } = {},
+) {
+  const limit = Math.max(1, Number(maxTextChars) || DEFAULT_VISIBLE_TEXT_CHARS);
+  const maxAttempts = Math.max(1, Number(retries) || 1);
+
+  if (page && typeof page.evaluate === "function") {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        break;
+      }
+      try {
+        const evalPromise = page.evaluate((textLimit) => {
+          const docEl = document.documentElement;
+          const body = document.body;
+          const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
+          const rawText = hasBodyInnerText ? body.innerText : null;
+          const locHref = window.location && typeof window.location.href === "string"
+            ? window.location.href
+            : "";
+          return {
+            html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
+            innerText: rawText === null
+              ? null
+              : rawText.replace(/\s+/g, " ").trim().slice(0, textLimit),
+            title: typeof document.title === "string" ? document.title : "",
+            url: locHref,
+          };
+        }, limit);
+
+        let raw;
+        if (deadlineMs !== null) {
+          const rem = deadlineMs - Date.now();
+          if (rem <= 0) {
+            evalPromise.catch?.(() => {});
+            break;
+          }
+          raw = await raceDeadline(
+            evalPromise,
+            Math.min(5000, rem),
+            "readRenderedSnapshot timed out",
+          );
+        } else {
+          raw = await evalPromise;
+        }
+
+        if (raw && typeof raw === "object") {
+          let html = typeof raw.html === "string" ? raw.html : "";
+          const hasInnerText = typeof raw.innerText === "string";
+          const innerText = hasInnerText
+            ? raw.innerText.replace(/\s+/g, " ").trim().slice(0, limit)
+            : "";
+          const title = typeof raw.title === "string"
+            ? raw.title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_CHARS)
+            : "";
+          const pageUrl = readPageUrlSafe(page);
+          const url = (typeof raw.url === "string" && raw.url.trim()) ? raw.url.trim() : pageUrl;
+
+          if (!html && allowContentFallback && typeof page.content === "function") {
+            if (deadlineMs === null || Date.now() < deadlineMs) {
+              html = await safePageContent(page, 1, deadlineMs).catch(() => fallbackHtml);
+            }
+          }
+          if (!html && fallbackHtml) {
+            html = fallbackHtml;
+          }
+          return {
+            html,
+            innerText,
+            hasInnerText,
+            title,
+            url,
+            fromEval: true,
+          };
+        }
+        break;
+      } catch (err) {
+        if (
+          isNavigationInFlightError(err) &&
+          attempt + 1 < maxAttempts &&
+          (deadlineMs === null || Date.now() < deadlineMs)
+        ) {
+          const loadRem = deadlineMs === null ? 2000 : Math.min(2000, deadlineMs - Date.now());
+          if (loadRem > 0 && typeof page.waitForLoadState === "function") {
+            await page.waitForLoadState("load", { timeout: loadRem }).catch(() => {});
+          }
+          const sleepMs = deadlineMs === null ? 250 : Math.max(0, Math.min(250, deadlineMs - Date.now()));
+          if (sleepMs > 0) {
+            await new Promise((r) => setTimeout(r, sleepMs));
+          }
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  let html = "";
+  if (fallbackHtml && !allowContentFallback) {
+    html = fallbackHtml;
+  } else if (page && typeof page.content === "function") {
+    try {
+      html = await safePageContent(page, retries, deadlineMs);
+    } catch (err) {
+      if (fallbackHtml) {
+        html = fallbackHtml;
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    html = fallbackHtml;
+  }
+
+  let title = "";
+  if (page && typeof page.title === "function") {
+    const titleRemMs = deadlineMs === null ? 2000 : deadlineMs - Date.now();
+    if (titleRemMs > 0) {
+      title = await raceDeadline(
+        page.title().catch(() => ""),
+        Math.min(2000, titleRemMs),
+        "page.title timed out",
+      ).catch(() => "");
+    }
+  }
+
+  return {
+    html,
+    innerText: "",
+    hasInnerText: false,
+    title: String(title || "").replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_CHARS),
+    url: readPageUrlSafe(page),
+    fromEval: false,
+  };
+}
+
 export async function navigateAndCapturePlaywright(
   page,
   req,
@@ -1208,12 +1397,7 @@ export async function navigateAndCapturePlaywright(
         throw err;
       }
       navTimedOut = true;
-      let curUrl = "";
-      try {
-        curUrl = String((typeof page.url === "function" ? page.url() : page.url) || "");
-      } catch {
-        curUrl = "";
-      }
+      const curUrl = readPageUrlSafe(page);
       try {
         partialHtml = await safePageContent(page, 2, deadline);
       } catch {
@@ -1234,18 +1418,74 @@ export async function navigateAndCapturePlaywright(
     await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
   }
 
-  let html = navTimedOut && partialHtml ? partialHtml : await safePageContent(page, 3, deadline);
-  let title = "";
-  const titleRemMs = deadline - Date.now();
-  if (titleRemMs > 0) {
-    title = await raceDeadline(page.title().catch(() => ""), Math.min(2000, titleRemMs)).catch(() => "");
-  }
-  let { status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response);
+  const captureFrameSnapshot = async (opts = {}) => {
+    const seqBefore = Number(state.navSeq || 0);
+    const metaBefore = resolveResponseMeta(state, response);
+    const urlBefore = String(state.url || "");
+    let snap = await readRenderedSnapshot(page, deadline, opts);
+    let seqAfter = Number(state.navSeq || 0);
+    let meta = metaBefore;
+    let trackerUrl = urlBefore;
+    let navDrifted = false;
+    if (seqAfter !== seqBefore) {
+      if (deadline - Date.now() > 150) {
+        const retrySeqBefore = Number(state.navSeq || 0);
+        const retryMetaBefore = resolveResponseMeta(state, response);
+        const retryUrlBefore = String(state.url || "");
+        try {
+          snap = await readRenderedSnapshot(page, deadline, {
+            retries: 1,
+            allowContentFallback: true,
+          });
+          seqAfter = Number(state.navSeq || 0);
+          if (seqAfter === retrySeqBefore) {
+            meta = retryMetaBefore;
+            trackerUrl = retryUrlBefore;
+          } else {
+            meta = resolveResponseMeta(state, response);
+            trackerUrl = String(state.url || "");
+            navDrifted = true;
+          }
+        } catch {
+          // Keep pre-drift snapshot paired with its matching pre-drift metadata.
+          seqAfter = seqBefore;
+          navDrifted = true;
+        }
+      } else {
+        // No budget to re-read DOM after mid-read navigation; keep metadata aligned with snap.
+        seqAfter = seqBefore;
+        navDrifted = true;
+      }
+    }
+    return {
+      ...snap,
+      httpStatus: meta.status,
+      rawHeaders: meta.headers,
+      trackerUrl,
+      navSeq: seqAfter,
+      navDrifted,
+    };
+  };
+
+  let snapshot = await captureFrameSnapshot({
+    retries: 3,
+    fallbackHtml: partialHtml,
+    allowContentFallback: !(navTimedOut && partialHtml),
+  });
 
   const reserveMs = Math.min(2000, Math.floor(timeoutMs * 0.15));
   const settleDeadline = Math.min(deadline - reserveMs, Date.now() + maxChallengeSettleMs);
-  while (Date.now() < settleDeadline && looksLikeChallenge(httpStatus, rawHeaders, title, html)) {
-    const prevSeq = state.navSeq;
+  while (
+    Date.now() < settleDeadline &&
+    looksLikeChallenge(
+      snapshot.httpStatus,
+      snapshot.rawHeaders,
+      snapshot.title,
+      snapshot.html,
+      snapshot.hasInnerText ? snapshot.innerText : null,
+    )
+  ) {
+    const prevSeq = Number(state.navSeq || 0);
     const stepMs = Math.min(1000, settleDeadline - Date.now());
     if (stepMs <= 0) {
       break;
@@ -1255,7 +1495,7 @@ export async function navigateAndCapturePlaywright(
     } else {
       await new Promise((r) => setTimeout(r, stepMs));
     }
-    if (state.navSeq > prevSeq && typeof page.waitForLoadState === "function") {
+    if (Number(state.navSeq || 0) > prevSeq && typeof page.waitForLoadState === "function") {
       const loadRem = settleDeadline - Date.now();
       if (loadRem > 300) {
         await page.waitForLoadState("load", { timeout: Math.min(3000, loadRem) }).catch(() => {});
@@ -1266,38 +1506,51 @@ export async function navigateAndCapturePlaywright(
       }
     }
     try {
-      html = await safePageContent(page, 3, deadline);
+      snapshot = await captureFrameSnapshot({ retries: 3 });
     } catch {
       continue;
     }
-    const loopTitleRemMs = deadline - Date.now();
-    if (loopTitleRemMs > 0) {
-      title = await raceDeadline(page.title().catch(() => ""), Math.min(2000, loopTitleRemMs)).catch(() => "");
-    }
-    ({ status: httpStatus, headers: rawHeaders } = resolveResponseMeta(state, response));
   }
 
-  const headersSubset = filterHeadersSubset(rawHeaders, req.proxy_url);
-
+  const preShotNavSeq = Number(snapshot.navSeq || 0);
+  const preShotUrl = String(snapshot.url || "");
   let screenshotBytes = null;
+  let screenshotAttempted = false;
+  let screenshotRetried = false;
   if (allowScreenshot && req.capture_screenshot && typeof page.screenshot === "function") {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const remShot = deadline - Date.now();
       if (remShot <= 250) {
         break;
       }
+      screenshotAttempted = true;
       const shotMs = Math.min(5000, remShot);
+      const shotCallSeqBefore = Number(state.navSeq || 0);
+      const shotCallUrlBefore = readPageUrlSafe(page);
       try {
         screenshotBytes = await page.screenshot({
           type: "png",
           fullPage: false,
           timeout: shotMs,
         });
+        const shotCallSeqAfter = Number(state.navSeq || 0);
+        const shotCallUrlAfter = readPageUrlSafe(page);
+        const shotCallUrlChanged = Boolean(
+          shotCallUrlBefore && shotCallUrlBefore !== "about:blank" &&
+          shotCallUrlAfter && shotCallUrlAfter !== "about:blank" &&
+          shotCallUrlAfter !== shotCallUrlBefore
+        );
+        if (shotCallSeqAfter !== shotCallSeqBefore || shotCallUrlChanged) {
+          // A navigation committed while page.screenshot() was in flight, so the
+          // captured pixels may belong to the prior document rather than the new one.
+          screenshotBytes = null;
+        }
         break;
       } catch (err) {
         if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
           const loadBudget = deadline - Date.now();
           if (loadBudget > 250) {
+            screenshotRetried = true;
             await page.waitForLoadState("load", { timeout: Math.min(1500, loadBudget) }).catch(() => {});
             continue;
           }
@@ -1308,24 +1561,81 @@ export async function navigateAndCapturePlaywright(
     }
   }
 
-  let finalUrl = "";
-  try {
-    finalUrl = String((typeof page.url === "function" ? page.url() : page.url) || "");
-  } catch {
-    finalUrl = "";
-  }
-  if (!finalUrl || finalUrl === "about:blank") {
-    finalUrl = state.url || req.url;
+  // Synchronize final DOM, rendered text, title, URL, status, and headers right after
+  // screenshot capture (or whenever navigation/URL shifted) so verdict and screenshot
+  // always describe the exact same rendered frame. If navigation occurred before/during
+  // screenshot capture and the post-screenshot refresh fails, is skipped due to budget,
+  // or crosses yet another navigation or route change, drop the screenshot so stale
+  // page metadata is never paired with a different page's screenshot.
+  const seqAfterShot = Number(state.navSeq || 0);
+  const urlAfterShot = readPageUrlSafe(page);
+  const urlShifted = Boolean(urlAfterShot && urlAfterShot !== "about:blank" && urlAfterShot !== preShotUrl);
+  const navShifted = seqAfterShot !== preShotNavSeq;
+  const shotDrifted = navShifted || urlShifted || screenshotRetried;
+  let postSyncOk = false;
+  let urlChangedDuringRefresh = false;
+
+  if ((screenshotAttempted || navShifted || urlShifted) && deadline - Date.now() > 50) {
+    const refreshSeqBefore = Number(state.navSeq || 0);
+    try {
+      const postSnapshot = await captureFrameSnapshot({
+        retries: 2,
+        allowContentFallback: true,
+      });
+      const refreshSeqAfter = Number(state.navSeq || 0);
+      const hasContent = Boolean(postSnapshot.html || postSnapshot.fromEval);
+      const crossedNavDuringRefresh = (
+        refreshSeqAfter !== refreshSeqBefore ||
+        Number(postSnapshot.navSeq || 0) !== refreshSeqAfter ||
+        Boolean(postSnapshot.navDrifted)
+      );
+      if (hasContent && !crossedNavDuringRefresh) {
+        snapshot = postSnapshot;
+        const postUrl = String(postSnapshot.url || "");
+        urlChangedDuringRefresh = Boolean(
+          urlAfterShot && urlAfterShot !== "about:blank" &&
+          postUrl && postUrl !== "about:blank" &&
+          postUrl !== urlAfterShot
+        );
+        postSyncOk = refreshSeqAfter === seqAfterShot && !urlChangedDuringRefresh;
+      } else if (hasContent && !postSnapshot.navDrifted) {
+        snapshot = postSnapshot;
+        postSyncOk = false;
+      }
+    } catch {
+      // Keep the last consistent pre-screenshot snapshot + metadata pair.
+      postSyncOk = false;
+    }
   }
 
+  if (screenshotBytes !== null) {
+    if (urlChangedDuringRefresh || (shotDrifted && !postSyncOk)) {
+      screenshotBytes = null;
+    } else if (Number(snapshot.navSeq || 0) !== seqAfterShot) {
+      screenshotBytes = null;
+    }
+  }
+
+  const headersSubset = filterHeadersSubset(snapshot.rawHeaders, req.proxy_url);
+  let finalUrl = snapshot.url;
+  if (!finalUrl || finalUrl === "about:blank") {
+    finalUrl = snapshot.trackerUrl || req.url;
+  }
+
+  const visibleTextSample = snapshot.hasInnerText
+    ? snapshot.innerText
+    : extractHtmlMetadata(snapshot.html, DEFAULT_VISIBLE_TEXT_CHARS).visibleTextSample;
+
   return {
-    http_status: httpStatus,
+    http_status: snapshot.httpStatus,
     final_url: finalUrl,
-    title: String(title || ""),
+    title: String(snapshot.title || ""),
     content_type: headersSubset["content-type"] || "",
-    body_bytes: Buffer.byteLength(html, "utf8"),
+    body_bytes: Buffer.byteLength(snapshot.html, "utf8"),
+    visible_text_sample: visibleTextSample,
+    visible_text_is_rendered: Boolean(snapshot.hasInnerText),
     headers_subset: headersSubset,
-    html,
+    html: snapshot.html,
     screenshot_bytes: screenshotBytes,
   };
 }

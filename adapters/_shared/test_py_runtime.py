@@ -1041,6 +1041,1678 @@ if __name__ == "__main__":
             else:
                 sys.modules["scrapling.fetchers"] = prev_fetchers
 
+    def test_expanded_looks_like_challenge_patterns(self) -> None:
+        from _shared.py_runtime import looks_like_challenge
+
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Amazon.com",
+                "<html><head><title>Amazon.com</title></head><body><h4>Click the button below to continue shopping</h4></body></html>",
+            )
+        )
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Amazon.com",
+                "<html><body><p>Enter the characters you see below</p></body></html>",
+            )
+        )
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Client Challenge",
+                "<html><head><title>Client Challenge</title></head><body>Loading...</body></html>",
+            )
+        )
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Security Check",
+                "<html><body><div>Verifying the device, please wait...</div></body></html>",
+            )
+        )
+        large_real = (
+            "<html><head><title>Catalog</title></head><body><h1>Catalog</h1>"
+            + ("Genuine storefront item description and reviews. " * 1400)
+            + "</body></html>"
+        )
+        self.assertFalse(looks_like_challenge(200, {"content-type": "text/html"}, "Catalog", large_real))
+
+        # HTTP 200 storefront with normal visible text + hidden DOM elements containing each
+        # new phrase must NOT trigger challenge settle when rendered text is available.
+        storefront_rendered = "Welcome to Acme Store. Browse running shoes, jackets, and outdoor gear in stock today."
+        for hidden_phrase in (
+            "Click the button below to continue shopping",
+            "Client Challenge",
+            "Verifying the device",
+        ):
+            storefront_html = (
+                f'<html><head><title>Acme Store</title></head><body>'
+                f'<div style="display:none">{hidden_phrase}</div>'
+                f"<main>{storefront_rendered}</main></body></html>"
+            )
+            self.assertFalse(
+                looks_like_challenge(
+                    200,
+                    {"content-type": "text/html"},
+                    "Acme Store",
+                    storefront_html,
+                    storefront_rendered,
+                ),
+                msg=f"hidden phrase {hidden_phrase!r} must not stall genuine storefront",
+            )
+
+        # HTTP 200 guide titled "Verifying the Device — Setup Guide" with rich visible body
+        # must NOT trigger challenge settle (with or without rendered_text).
+        guide_text = (
+            "Verifying the Device — Setup Guide. "
+            + (
+                "Follow these step-by-step instructions to pair your hardware token, confirm "
+                "certificate trust, and validate connectivity across your local network. "
+                * 6
+            )
+        ).strip()
+        guide_html = (
+            "<html><head><title>Verifying the Device — Setup Guide</title></head><body>"
+            f"<article><h1>Verifying the Device — Setup Guide</h1><p>{guide_text}</p></article></body></html>"
+        )
+        self.assertFalse(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Verifying the Device — Setup Guide",
+                guide_html,
+                guide_text,
+            )
+        )
+        self.assertFalse(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Verifying the Device — Setup Guide",
+                guide_html,
+            )
+        )
+
+        # Actual thin interstitials with rendered text MUST still trigger challenge settle.
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Amazon.com",
+                "<html><head><title>Amazon.com</title></head><body><h4>Click the button below to continue shopping</h4><button>Continue shopping</button></body></html>",
+                "Click the button below to continue shopping Continue shopping",
+            )
+        )
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Client Challenge",
+                "<html><head><title>Client Challenge</title></head><body>Please wait...</body></html>",
+                "Please wait...",
+            )
+        )
+        self.assertTrue(
+            looks_like_challenge(
+                200,
+                {"content-type": "text/html"},
+                "Security Check",
+                "<html><body><div>Verifying the device...</div></body></html>",
+                "Verifying the device...",
+            )
+        )
+
+    def test_rendered_inner_text_preferred_over_hidden_dom_and_preserved_across_server_and_worker(self) -> None:
+        import asyncio
+        from _shared.py_runtime import (
+            navigate_and_capture_playwright_async,
+            navigate_and_capture_playwright_sync,
+            run_scrape_in_subprocess,
+        )
+
+        hidden_html = (
+            "<html><head><title>Blank Shell</title></head><body>"
+            '<div style="display:none">'
+            + ("Long hidden boilerplate navigation text that must not pass as visible text. " * 20)
+            + "</div></body></html>"
+        )
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, url: str, frame: object) -> None:
+                self.status = status
+                self.headers = {"content-type": "text/html; charset=utf-8"}
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class BlankSyncPage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self.url = "https://example.com/blank-shell"
+                self._listeners: list[object] = []
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 5000) -> object:
+                resp = FakeResponse(200, url, self.main_frame)
+                for fn in self._listeners:
+                    fn(resp)  # type: ignore[operator]
+                return resp
+
+            def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                return
+
+            def evaluate(self, _expr: str) -> dict[str, object]:
+                return {
+                    "html": hidden_html,
+                    "innerText": "",
+                    "title": "Blank Shell",
+                    "url": "https://example.com/blank-shell",
+                }
+
+        # 1. Sync capture + HTTP AdapterServer round-trip MUST preserve empty visible_text_sample.
+        srv, base_url = _start_test_server(
+            lambda req: navigate_and_capture_playwright_sync(
+                BlankSyncPage(), req, max_challenge_settle_sec=0.0
+            ),
+            supports_screenshots=True,
+            cgroup_paths=("/nonexistent",),
+        )
+        try:
+            status, body = _post_scrape(
+                base_url,
+                {"url": "https://example.com/blank-shell", "timeout_ms": 5000, "capture_screenshot": False},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body["http_status"], 200)
+            self.assertEqual(body["title"], "Blank Shell")
+            self.assertEqual(body["visible_text_sample"], "")
+            self.assertEqual(body["body_bytes"], len(hidden_html.encode("utf-8")))
+            self.assertNotIn("visible_text_is_rendered", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Subprocess worker boundary MUST preserve visible_text_is_rendered=True so parent
+        # _build_scrape_response does not re-extract hidden DOM text.
+        shared_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_script = os.path.join(tmpdir, "blank_worker.py")
+            with open(worker_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""import sys
+sys.path.insert(0, {shared_dir!r})
+from _shared.py_runtime import ScrapeRequest, ScrapeResult, run_worker_cli
+
+def worker(req: ScrapeRequest) -> ScrapeResult:
+    return ScrapeResult(
+        http_status=200,
+        final_url=req.url,
+        title="Blank Worker",
+        content_type="text/html",
+        body_bytes={len(hidden_html.encode("utf-8"))},
+        visible_text_sample="",
+        visible_text_is_rendered=True,
+        headers_subset={{"content-type": "text/html"}},
+        html={hidden_html!r},
+    )
+
+if __name__ == "__main__":
+    raise SystemExit(run_worker_cli(worker))
+"""
+                )
+            worker_res = run_scrape_in_subprocess(
+                worker_script,
+                ScrapeRequest(url="https://example.com/blank-worker", timeout_ms=5000),
+                adapter_slug="blank-worker",
+                grace_sec=2.0,
+            )
+            self.assertTrue(worker_res.visible_text_is_rendered)
+            self.assertEqual(worker_res.visible_text_sample, "")
+
+        # 3. Async path with JS eval failure falls back cleanly to HTML extraction.
+        class EvalFailAsyncPage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self.url = "https://example.com/eval-fail"
+
+            def on(self, event: str, fn: object) -> None:
+                return
+
+            async def evaluate(self, _expr: str) -> object:
+                raise RuntimeError("evaluate blocked by CSP")
+
+            async def content(self) -> str:
+                return "<html><head><title>Fallback</title></head><body><h1>Fallback Text</h1></body></html>"
+
+            async def title(self) -> str:
+                return "Fallback"
+
+        async_res = asyncio.run(
+            navigate_and_capture_playwright_async(
+                EvalFailAsyncPage(),
+                ScrapeRequest(url="https://example.com/eval-fail", timeout_ms=5000),
+                skip_goto=True,
+                max_challenge_settle_sec=0.0,
+            )
+        )
+        self.assertFalse(async_res.visible_text_is_rendered)
+        self.assertEqual(async_res.visible_text_sample, "Fallback Text")
+
+    def test_screenshot_navigation_retry_resynchronizes_sync_and_async(self) -> None:
+        import asyncio
+        from _shared.py_runtime import (
+            navigate_and_capture_playwright_async,
+            navigate_and_capture_playwright_sync,
+            read_rendered_snapshot_async,
+        )
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], url: str, frame: object) -> None:
+                self.status = status
+                self.headers = headers
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        class RetrySyncPage:
+            def __init__(self) -> None:
+                self.main_frame = FakeFrame()
+                self.url = "https://example.com/challenge"
+                self._listeners: list[object] = []
+                self.stage = "pre"
+                self.shot_attempts = 0
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def _emit(self, resp: FakeResponse) -> None:
+                for fn in self._listeners:
+                    fn(resp)  # type: ignore[operator]
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 5000) -> object:
+                resp = FakeResponse(403, {"cf-mitigated": "challenge", "content-type": "text/html"}, url, self.main_frame)
+                self._emit(resp)
+                return resp
+
+            def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                return
+
+            def evaluate(self, _expr: str) -> dict[str, object]:
+                if self.stage == "pre":
+                    return {
+                        "html": "<html><head><title>Old Challenge</title></head><body>Checking</body></html>",
+                        "innerText": "Checking",
+                        "title": "Old Challenge",
+                        "url": "https://example.com/challenge",
+                    }
+                return {
+                    "html": "<html><head><title>Final Product</title></head><body><h1>Shoes $120</h1></body></html>",
+                    "innerText": "Shoes $120",
+                    "title": "Final Product",
+                    "url": "https://example.com/product/99",
+                }
+
+            def screenshot(self, **_kwargs: object) -> bytes:
+                self.shot_attempts += 1
+                if self.shot_attempts == 1:
+                    self.stage = "post"
+                    self.url = "https://example.com/product/99"
+                    self._emit(
+                        FakeResponse(
+                            200,
+                            {"content-type": "text/html; charset=utf-8", "server": "origin"},
+                            self.url,
+                            self.main_frame,
+                        )
+                    )
+                    raise RuntimeError("Page.screenshot: execution context was destroyed because the page is navigating")
+                return b"POST_RETRY_SYNC_PNG"
+
+        sync_page = RetrySyncPage()
+        sync_res = navigate_and_capture_playwright_sync(
+            sync_page,
+            ScrapeRequest(url="https://example.com/challenge", timeout_ms=8000, capture_screenshot=True),
+            max_challenge_settle_sec=0.0,
+        )
+        self.assertEqual(sync_page.shot_attempts, 2)
+        self.assertEqual(sync_res.screenshot_bytes, b"POST_RETRY_SYNC_PNG")
+        self.assertEqual(sync_res.http_status, 200)
+        self.assertEqual(sync_res.final_url, "https://example.com/product/99")
+        self.assertEqual(sync_res.title, "Final Product")
+        self.assertEqual(sync_res.visible_text_sample, "Shoes $120")
+        self.assertTrue(sync_res.visible_text_is_rendered)
+        self.assertNotIn("cf-mitigated", sync_res.headers_subset)
+        self.assertEqual(sync_res.headers_subset.get("server"), "origin")
+
+        class RetryAsyncPage(RetrySyncPage):
+            async def goto(self, url: str, wait_until: str = "load", timeout: int = 5000) -> object:  # type: ignore[override]
+                return super().goto(url, wait_until=wait_until, timeout=timeout)
+
+            async def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:  # type: ignore[override]
+                return
+
+            async def evaluate(self, expr: str) -> dict[str, object]:  # type: ignore[override]
+                return super().evaluate(expr)
+
+            async def screenshot(self, **kwargs: object) -> bytes:  # type: ignore[override]
+                return super().screenshot(**kwargs)
+
+        async_page = RetryAsyncPage()
+        async_res = asyncio.run(
+            navigate_and_capture_playwright_async(
+                async_page,
+                ScrapeRequest(url="https://example.com/challenge", timeout_ms=8000, capture_screenshot=True),
+                max_challenge_settle_sec=0.0,
+            )
+        )
+        self.assertEqual(async_page.shot_attempts, 2)
+        self.assertEqual(async_res.http_status, 200)
+        self.assertEqual(async_res.final_url, "https://example.com/product/99")
+        self.assertEqual(async_res.title, "Final Product")
+        self.assertEqual(async_res.visible_text_sample, "Shoes $120")
+        self.assertEqual(async_res.screenshot_bytes, b"POST_RETRY_SYNC_PNG")
+
+        # Async read_rendered_snapshot_async must strictly respect tight deadline without overrun.
+        class SlowAsyncEvalPage:
+            url = "https://example.com/slow"
+
+            async def evaluate(self, _expr: str) -> dict[str, object]:
+                await asyncio.sleep(0.5)
+                return {"html": "<html>late</html>", "innerText": "late", "title": "Late", "url": self.url}
+
+        t0 = time.monotonic()
+        snap = asyncio.run(
+            read_rendered_snapshot_async(
+                SlowAsyncEvalPage(),
+                deadline=time.monotonic() + 0.05,
+                retries=1,
+                fallback_html="<html><body>cached</body></html>",
+                allow_content_fallback=False,
+            )
+        )
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(snap["html"], "<html><body>cached</body></html>")
+        self.assertFalse(snap["has_inner_text"])
+
+    def test_custom_browser_adapters_atomic_snapshot_and_post_screenshot_sync(self) -> None:
+        import asyncio
+
+        # 1. chrome-cdp: post-screenshot navigation retry re-syncs DOM, innerText, status, and headers.
+        cdp_mod = _load_chrome_cdp_module()
+
+        class FakeCDP:
+            def __init__(self) -> None:
+                self.main_status = 403
+                self.main_headers = {"cf-mitigated": "challenge", "content-type": "text/html"}
+                self.final_url = "https://example.com/old"
+                self.nav_seq = 1
+                self.stage = "pre"
+                self.shot_calls = 0
+
+            def drain_events(self, _deadline: float, stop_predicate: object = None) -> None:
+                return
+
+            def call(self, method: str, params: dict | None = None, timeout_sec: float = 5.0) -> dict:
+                if method == "Page.captureScreenshot":
+                    self.shot_calls += 1
+                    if self.shot_calls == 1:
+                        self.stage = "post"
+                        self.main_status = 200
+                        self.main_headers = {"content-type": "text/html", "server": "app-v2"}
+                        self.final_url = "https://example.com/hydrated"
+                        self.nav_seq = 2
+                        raise RuntimeError("execution context was destroyed while page is navigating")
+                    return {"data": base64.b64encode(b"CDP_POST_PNG").decode("ascii")}
+                if method == "Runtime.evaluate":
+                    if self.stage == "pre":
+                        payload = {
+                            "html": "<html><body><div style='display:none'>hidden</div></body></html>",
+                            "innerText": "",
+                            "title": "Old",
+                            "url": "https://example.com/old",
+                        }
+                    else:
+                        payload = {
+                            "html": "<html><body><h1>Hydrated App</h1></body></html>",
+                            "innerText": "Hydrated App",
+                            "title": "Hydrated",
+                            "url": "https://example.com/hydrated",
+                        }
+                    return {"result": {"value": json.dumps(payload)}}
+                return {}
+
+        fake_cdp = FakeCDP()
+        deadline = time.monotonic() + 5.0
+        pre_snap = cdp_mod._read_cdp_snapshot(fake_cdp, deadline)
+        self.assertEqual(pre_snap["status"], 403)
+        self.assertTrue(pre_snap["has_inner_text"])
+        self.assertEqual(pre_snap["inner_text"], "")
+
+        shot_bytes, post_snap = cdp_mod._capture_cdp_screenshot_and_sync(
+            fake_cdp,
+            ScrapeRequest(url="https://example.com/old", timeout_ms=5000, capture_screenshot=True),
+            pre_snap,
+            deadline,
+        )
+        self.assertEqual(fake_cdp.shot_calls, 2)
+        self.assertEqual(shot_bytes, b"CDP_POST_PNG")
+        self.assertEqual(post_snap["status"], 200)
+        self.assertEqual(post_snap["title"], "Hydrated")
+        self.assertEqual(post_snap["inner_text"], "Hydrated App")
+        self.assertEqual(post_snap["url"], "https://example.com/hydrated")
+        self.assertEqual(post_snap["headers"].get("server"), "app-v2")
+
+        # 2. zendriver: _wait_for_document_ready waits for document.readyState == "complete"
+        # and _capture_zendriver_screenshot_and_sync re-reads post-screenshot snapshot.
+        zd_stub = types.ModuleType("zendriver")
+        zd_stub.cdp = types.SimpleNamespace()  # type: ignore[attr-defined]
+        prev_zd = sys.modules.get("zendriver")
+        sys.modules["zendriver"] = zd_stub
+        try:
+            zd_path = Path(ADAPTERS_DIR) / "zendriver" / "app.py"
+            zd_spec = importlib.util.spec_from_file_location("_test_zendriver_app", zd_path)
+            assert zd_spec is not None and zd_spec.loader is not None
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            zd_spec.loader.exec_module(zd_mod)
+
+            class FakeZDPage:
+                def __init__(self) -> None:
+                    self.url = "https://example.com/zd"
+                    self.ready_polls = 0
+                    self.hydrated = False
+
+                async def evaluate(self, expr: str) -> object:
+                    if expr == "document.readyState":
+                        self.ready_polls += 1
+                        return "interactive" if self.ready_polls == 1 else "complete"
+                    if not self.hydrated:
+                        return json.dumps({
+                            "html": "<html><body><div style='display:none'>Hidden</div></body></html>",
+                            "innerText": "",
+                            "title": "Shell",
+                            "url": "https://example.com/zd",
+                        })
+                    return json.dumps({
+                        "html": "<html><body><main>Rendered ZD Content</main></body></html>",
+                        "innerText": "Rendered ZD Content",
+                        "title": "Loaded ZD",
+                        "url": "https://example.com/zd/ready",
+                    })
+
+                async def screenshot_b64(self, format: str = "png") -> str:
+                    self.hydrated = True
+                    self.url = "https://example.com/zd/ready"
+                    return base64.b64encode(b"ZD_PNG").decode("ascii")
+
+            zd_page = FakeZDPage()
+            zd_cap = {"status": 200, "headers": {"content-type": "text/html"}, "url": "https://example.com/zd", "nav_seq": 1}
+            zd_deadline = time.monotonic() + 5.0
+            asyncio.run(zd_mod._wait_for_document_ready(zd_page, zd_deadline, max_wait_sec=2.0))
+            self.assertEqual(zd_page.ready_polls, 2)
+
+            zd_pre = asyncio.run(zd_mod._read_zendriver_snapshot(zd_page, zd_cap, zd_deadline))
+            self.assertEqual(zd_pre["inner_text"], "")
+            self.assertTrue(zd_pre["has_inner_text"])
+
+            zd_shot, zd_post = asyncio.run(
+                zd_mod._capture_zendriver_screenshot_and_sync(
+                    zd_page,
+                    ScrapeRequest(url="https://example.com/zd", timeout_ms=5000, capture_screenshot=True),
+                    zd_cap,
+                    zd_pre,
+                    zd_deadline,
+                )
+            )
+            self.assertEqual(zd_shot, b"ZD_PNG")
+            self.assertEqual(zd_post["title"], "Loaded ZD")
+            self.assertEqual(zd_post["inner_text"], "Rendered ZD Content")
+            self.assertEqual(zd_post["url"], "https://example.com/zd/ready")
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+
+        # 3. botasaurus: atomic run_js snapshot + post-screenshot re-sync.
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = object  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_path = Path(ADAPTERS_DIR) / "botasaurus" / "app.py"
+            bota_spec = importlib.util.spec_from_file_location("_test_botasaurus_app", bota_path)
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            class FakeBotaDriver:
+                def __init__(self) -> None:
+                    self.current_url = "https://example.com/bota"
+                    self.stage = "pre"
+
+                def run_js(self, _script: str) -> str:
+                    if self.stage == "pre":
+                        return json.dumps({
+                            "html": "<html><body><div style='display:none'>hidden</div></body></html>",
+                            "innerText": "",
+                            "title": "Pre",
+                            "url": "https://example.com/bota",
+                        })
+                    return json.dumps({
+                        "html": "<html><body><h1>Post Shot</h1></body></html>",
+                        "innerText": "Post Shot",
+                        "title": "Post",
+                        "url": "https://example.com/bota/done",
+                    })
+
+                def save_screenshot(self, path: str) -> None:
+                    self.stage = "post"
+                    self.current_url = "https://example.com/bota/done"
+                    with open(path, "wb") as fh:
+                        fh.write(b"BOTA_PNG")
+
+            bota_drv = FakeBotaDriver()
+            bota_cap = {"status": 200, "headers": {"content-type": "text/html"}, "url": "https://example.com/bota", "nav_seq": 1}
+            bota_dl = time.monotonic() + 5.0
+            bota_pre = bota_mod._read_botasaurus_snapshot(bota_drv, bota_cap, bota_dl)
+            self.assertEqual(bota_pre["inner_text"], "")
+            bota_shot, bota_post = bota_mod._capture_botasaurus_screenshot_and_sync(
+                bota_drv,
+                ScrapeRequest(url="https://example.com/bota", timeout_ms=5000, capture_screenshot=True),
+                bota_cap,
+                bota_pre,
+                bota_dl,
+            )
+            self.assertEqual(bota_shot, b"BOTA_PNG")
+            self.assertEqual(bota_post["inner_text"], "Post Shot")
+            self.assertEqual(bota_post["url"], "https://example.com/bota/done")
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
+        # 4. seleniumbase: atomic evaluate snapshot + post-screenshot navigation-retry re-sync.
+        mycdp_stub = types.ModuleType("mycdp")
+        mycdp_stub.page = types.SimpleNamespace(capture_screenshot=lambda format_="png": ("shot", format_))  # type: ignore[attr-defined]
+        mycdp_stub.fetch = types.SimpleNamespace()  # type: ignore[attr-defined]
+        mycdp_stub.network = types.SimpleNamespace()  # type: ignore[attr-defined]
+        sb_stub = types.ModuleType("seleniumbase")
+        sb_stub.SB = object  # type: ignore[attr-defined]
+        prev_mycdp = sys.modules.get("mycdp")
+        prev_sb = sys.modules.get("seleniumbase")
+        sys.modules["mycdp"] = mycdp_stub
+        sys.modules["seleniumbase"] = sb_stub
+        try:
+            sb_path = Path(ADAPTERS_DIR) / "seleniumbase" / "app.py"
+            sb_spec = importlib.util.spec_from_file_location("_test_seleniumbase_app", sb_path)
+            assert sb_spec is not None and sb_spec.loader is not None
+            sb_mod = importlib.util.module_from_spec(sb_spec)
+            sb_spec.loader.exec_module(sb_mod)
+
+            sb_loop = asyncio.new_event_loop()
+            try:
+                sb_state = {"stage": "pre", "shot_calls": 0}
+                sb_cap = {"status": 403, "headers": {"cf-mitigated": "challenge"}, "url": "https://example.com/sb-pre", "nav_seq": 1}
+
+                class FakeSBPage:
+                    async def evaluate(self, _expr: str) -> str:
+                        if sb_state["stage"] == "pre":
+                            return json.dumps({
+                                "html": "<html><body><div style='display:none'>hidden</div></body></html>",
+                                "innerText": "",
+                                "title": "Pre SB",
+                                "url": "https://example.com/sb-pre",
+                            })
+                        return json.dumps({
+                            "html": "<html><body><h1>Post SB</h1></body></html>",
+                            "innerText": "Post SB",
+                            "title": "Post SB",
+                            "url": "https://example.com/sb-post",
+                        })
+
+                    async def send(self, _cmd: object) -> str:
+                        sb_state["shot_calls"] += 1
+                        if sb_state["shot_calls"] == 1:
+                            sb_state["stage"] = "post"
+                            sb_cap["status"] = 200
+                            sb_cap["headers"] = {"content-type": "text/html", "server": "sb-origin"}
+                            sb_cap["url"] = "https://example.com/sb-post"
+                            sb_cap["nav_seq"] = 2
+                            raise RuntimeError("execution context was destroyed while page is navigating")
+                        return base64.b64encode(b"SB_POST_PNG").decode("ascii")
+
+                fake_sb = types.SimpleNamespace(
+                    cdp=types.SimpleNamespace(
+                        loop=sb_loop,
+                        page=FakeSBPage(),
+                        sleep=lambda _s: None,
+                    )
+                )
+                sb_dl = time.monotonic() + 5.0
+                sb_pre = sb_mod._read_sb_snapshot(fake_sb, sb_cap, sb_dl)
+                self.assertEqual(sb_pre["status"], 403)
+                self.assertEqual(sb_pre["inner_text"], "")
+                sb_shot, sb_post = sb_mod._capture_sb_screenshot_and_sync(
+                    fake_sb,
+                    ScrapeRequest(url="https://example.com/sb-pre", timeout_ms=5000, capture_screenshot=True),
+                    sb_cap,
+                    sb_pre,
+                    sb_dl,
+                )
+                self.assertEqual(sb_state["shot_calls"], 2)
+                self.assertEqual(sb_shot, b"SB_POST_PNG")
+                self.assertEqual(sb_post["status"], 200)
+                self.assertEqual(sb_post["inner_text"], "Post SB")
+                self.assertEqual(sb_post["url"], "https://example.com/sb-post")
+            finally:
+                sb_loop.close()
+        finally:
+            if prev_mycdp is None:
+                sys.modules.pop("mycdp", None)
+            else:
+                sys.modules["mycdp"] = prev_mycdp
+            if prev_sb is None:
+                sys.modules.pop("seleniumbase", None)
+            else:
+                sys.modules["seleniumbase"] = prev_sb
+
+        # 5. crawl4ai: before_return_html hook snapshots rendered innerText + status/headers consistently.
+        c4a_stub = types.ModuleType("crawl4ai")
+
+        class FakeCrawl4AIResult:
+            def __init__(self) -> None:
+                self.success = True
+                self.status_code = 200
+                self.response_headers = {"content-type": "text/html"}
+                self.html = "<html><body><div style='display:none'>Hidden</div><p>Crawl4AI Body</p></body></html>"
+                self.metadata = {"title": "Crawl4AI Page"}
+                self.redirected_url = "https://example.com/c4a"
+                self.url = "https://example.com/c4a"
+                self.screenshot = base64.b64encode(b"C4A_PNG").decode("ascii")
+
+        class FakeCrawl4AIStrategy:
+            def __init__(self) -> None:
+                self.hooks: dict[str, object] = {}
+
+            def set_hook(self, name: str, fn: object) -> None:
+                self.hooks[name] = fn
+
+        class FakeAsyncWebCrawler:
+            def __init__(self, config: object = None) -> None:
+                self.crawler_strategy = FakeCrawl4AIStrategy()
+
+            async def start(self) -> None:
+                return
+
+            async def close(self) -> None:
+                return
+
+            async def arun(self, url: str, config: object = None) -> FakeCrawl4AIResult:
+                main_frame = object()
+                listeners: list[object] = []
+
+                class FakeC4APage:
+                    def __init__(self) -> None:
+                        self.main_frame = main_frame
+                        self.url = "https://example.com/c4a"
+                        self.stage = "after_goto"
+
+                    def on(self, ev: str, fn: object) -> None:
+                        if ev == "response":
+                            listeners.append(fn)
+
+                    async def wait_for_load_state(self, _s: str, timeout: int = 1000) -> None:
+                        return
+
+                    async def wait_for_timeout(self, _ms: int) -> None:
+                        self.stage = "settled"
+
+                    async def evaluate(self, _expr: str) -> dict[str, object]:
+                        if self.stage == "after_goto":
+                            return {
+                                "html": "<html><head><title>Check</title></head><body><p>Verifying the device</p></body></html>",
+                                "innerText": "Verifying the device",
+                                "title": "Check",
+                                "url": "https://example.com/c4a",
+                            }
+                        if self.stage == "settled":
+                            return {
+                                "html": "<html><body><div style='display:none'>Hidden</div><p>Initial hydrated text that passes challenge settle cleanly.</p></body></html>",
+                                "innerText": "Initial hydrated text that passes challenge settle cleanly.",
+                                "title": "Settled",
+                                "url": "https://example.com/c4a",
+                            }
+                        return {
+                            "html": "<html><body><div style='display:none'>Hidden</div><p>Crawl4AI Final Rendered Body</p></body></html>",
+                            "innerText": "Crawl4AI Final Rendered Body",
+                            "title": "Crawl4AI Page",
+                            "url": "https://example.com/c4a",
+                        }
+
+                page = FakeC4APage()
+                await self.crawler_strategy.hooks["before_goto"](page, None, url)  # type: ignore[operator]
+                resp = types.SimpleNamespace(
+                    status=200,
+                    headers={"content-type": "text/html; charset=utf-8", "server": "c4a-origin"},
+                    url="https://example.com/c4a",
+                    frame=main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in listeners:
+                    fn(resp)  # type: ignore[operator]
+                await self.crawler_strategy.hooks["after_goto"](page, None, url, resp)  # type: ignore[operator]
+                page.stage = "return"
+                await self.crawler_strategy.hooks["before_return_html"](page, None)  # type: ignore[operator]
+                return FakeCrawl4AIResult()
+
+        c4a_stub.AsyncWebCrawler = FakeAsyncWebCrawler  # type: ignore[attr-defined]
+        c4a_stub.BrowserConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        c4a_stub.CacheMode = types.SimpleNamespace(BYPASS="bypass")  # type: ignore[attr-defined]
+        c4a_stub.CrawlerRunConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        prev_c4a = sys.modules.get("crawl4ai")
+        sys.modules["crawl4ai"] = c4a_stub
+        try:
+            c4a_path = Path(ADAPTERS_DIR) / "crawl4ai" / "app.py"
+            c4a_spec = importlib.util.spec_from_file_location("_test_crawl4ai_app", c4a_path)
+            assert c4a_spec is not None and c4a_spec.loader is not None
+            c4a_mod = importlib.util.module_from_spec(c4a_spec)
+            c4a_spec.loader.exec_module(c4a_mod)
+
+            c4a_res = asyncio.run(
+                c4a_mod._scrape_async(
+                    ScrapeRequest(url="https://example.com/c4a", timeout_ms=5000, capture_screenshot=True)
+                )
+            )
+            self.assertEqual(c4a_res.http_status, 200)
+            self.assertEqual(c4a_res.title, "Crawl4AI Page")
+            self.assertEqual(c4a_res.visible_text_sample, "Crawl4AI Final Rendered Body")
+            self.assertTrue(c4a_res.visible_text_is_rendered)
+            self.assertEqual(c4a_res.screenshot_bytes, b"C4A_PNG")
+            self.assertEqual(c4a_res.headers_subset.get("server"), "c4a-origin")
+
+            # Model Crawl4AI's real execution order: before_return_html -> navigation/tracker
+            # advance during take_screenshot -> post-navigation screenshot. Must NOT return a
+            # mismatched pair of pre-navigation metadata with post-navigation screenshot.
+            class DriftingCrawl4AIResult:
+                def __init__(self) -> None:
+                    self.success = True
+                    self.status_code = 403
+                    self.response_headers = {"cf-mitigated": "challenge", "content-type": "text/html"}
+                    self.html = "<html><head><title>Challenge A</title></head><body>Checking...</body></html>"
+                    self.metadata = {"title": "Challenge A"}
+                    self.redirected_url = "https://example.com/c4a-page-b"
+                    self.url = "https://example.com/c4a-page-b"
+                    self.screenshot = base64.b64encode(b"PAGE_B_SHOT_PNG").decode("ascii")
+
+            class DriftingAsyncWebCrawler(FakeAsyncWebCrawler):
+                async def arun(self, url: str, config: object = None) -> DriftingCrawl4AIResult:  # type: ignore[override]
+                    main_frame = object()
+                    listeners: list[object] = []
+
+                    class DriftingC4APage:
+                        def __init__(self) -> None:
+                            self.main_frame = main_frame
+                            self.url = "https://example.com/c4a-page-a"
+
+                        def on(self, ev: str, fn: object) -> None:
+                            if ev == "response":
+                                listeners.append(fn)
+
+                        async def wait_for_load_state(self, _s: str, timeout: int = 1000) -> None:
+                            return
+
+                        async def wait_for_timeout(self, _ms: int) -> None:
+                            return
+
+                        async def evaluate(self, _expr: str) -> dict[str, object]:
+                            return {
+                                "html": "<html><head><title>Page A</title></head><body><p>Page A Rendered Body With Enough Text To Pass Challenge Settle</p></body></html>",
+                                "innerText": "Page A Rendered Body With Enough Text To Pass Challenge Settle",
+                                "title": "Page A",
+                                "url": "https://example.com/c4a-page-a",
+                            }
+
+                    page = DriftingC4APage()
+                    await self.crawler_strategy.hooks["before_goto"](page, None, url)  # type: ignore[operator]
+                    resp_a = types.SimpleNamespace(
+                        status=403,
+                        headers={"cf-mitigated": "challenge", "content-type": "text/html"},
+                        url="https://example.com/c4a-page-a",
+                        frame=main_frame,
+                        request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                    )
+                    for fn in listeners:
+                        fn(resp_a)  # type: ignore[operator]
+                    await self.crawler_strategy.hooks["before_return_html"](page, None)  # type: ignore[operator]
+                    # Navigation fires AFTER before_return_html while take_screenshot runs!
+                    page.url = "https://example.com/c4a-page-b"
+                    resp_b = types.SimpleNamespace(
+                        status=200,
+                        headers={"content-type": "text/html", "server": "origin-b"},
+                        url="https://example.com/c4a-page-b",
+                        frame=main_frame,
+                        request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                    )
+                    for fn in listeners:
+                        fn(resp_b)  # type: ignore[operator]
+                    return DriftingCrawl4AIResult()
+
+            c4a_mod.AsyncWebCrawler = DriftingAsyncWebCrawler  # type: ignore[attr-defined]
+            drifted_res = asyncio.run(
+                c4a_mod._scrape_async(
+                    ScrapeRequest(url="https://example.com/c4a-page-a", timeout_ms=5000, capture_screenshot=True)
+                )
+            )
+            self.assertEqual(drifted_res.http_status, 403)
+            self.assertEqual(drifted_res.final_url, "https://example.com/c4a-page-a")
+            self.assertEqual(drifted_res.title, "Page A")
+            self.assertIsNone(drifted_res.screenshot_bytes)
+        finally:
+            if prev_c4a is None:
+                sys.modules.pop("crawl4ai", None)
+            else:
+                sys.modules["crawl4ai"] = prev_c4a
+
+    def test_drifted_screenshot_dropped_when_post_refresh_fails_expires_or_crosses_nav(self) -> None:
+        import asyncio
+        from _shared.py_runtime import (
+            navigate_and_capture_playwright_async,
+            navigate_and_capture_playwright_sync,
+        )
+
+        class FakeFrame:
+            pass
+
+        class FakeRequest:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], url: str, frame: object) -> None:
+                self.status = status
+                self.headers = headers
+                self.url = url
+                self.frame = frame
+                self.request = FakeRequest()
+
+        # 1. Sync & Async Playwright: Page A returns 403, navigation retry captures Page B's
+        #    screenshot, post-screenshot DOM read fails -> screenshot MUST be None.
+        class FailingPostReadSyncPage:
+            def __init__(self, mode: str = "fail") -> None:
+                self.main_frame = FakeFrame()
+                self.url = "https://example.com/a"
+                self._listeners: list[object] = []
+                self.stage = "pageA"
+                self.shot_attempts = 0
+                self.post_evals = 0
+                self.mode = mode
+
+            def on(self, event: str, fn: object) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def _emit(self, resp: FakeResponse) -> None:
+                for fn in self._listeners:
+                    fn(resp)  # type: ignore[operator]
+
+            def goto(self, url: str, wait_until: str = "load", timeout: int = 5000) -> object:
+                r = FakeResponse(403, {"cf-mitigated": "challenge", "content-type": "text/html"}, url, self.main_frame)
+                self._emit(r)
+                return r
+
+            def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                return
+
+            def evaluate(self, _expr: str) -> dict[str, object]:
+                if self.stage == "pageA":
+                    return {
+                        "html": "<html><head><title>Blocked A</title></head><body>Blocked</body></html>",
+                        "innerText": "Blocked",
+                        "title": "Blocked A",
+                        "url": "https://example.com/a",
+                    }
+                if self.mode == "cross_nav":
+                    self.post_evals += 1
+                    if self.post_evals == 1:
+                        self.stage = "pageC"
+                        self.url = "https://example.com/c"
+                        self._emit(FakeResponse(200, {"content-type": "text/html"}, self.url, self.main_frame))
+                    return {
+                        "html": "<html><head><title>Page C</title></head><body>C</body></html>",
+                        "innerText": "C",
+                        "title": "Page C",
+                        "url": "https://example.com/c",
+                    }
+                raise RuntimeError("post-screenshot DOM read failed")
+
+            def content(self) -> str:
+                raise RuntimeError("post-screenshot content() failed")
+
+            def screenshot(self, **_kwargs: object) -> bytes:
+                self.shot_attempts += 1
+                if self.shot_attempts == 1:
+                    self.stage = "pageB"
+                    self.url = "https://example.com/b"
+                    self._emit(FakeResponse(200, {"content-type": "text/html"}, self.url, self.main_frame))
+                    raise RuntimeError("Page.screenshot: execution context was destroyed because the page is navigating")
+                if self.mode == "expire":
+                    time.sleep(0.32)
+                return b"PAGE_B_PNG"
+
+        for mode in ("fail", "expire", "cross_nav"):
+            p = FailingPostReadSyncPage(mode=mode)
+            dl = time.monotonic() + (0.35 if mode == "expire" else 5.0)
+            res = navigate_and_capture_playwright_sync(
+                p,
+                ScrapeRequest(url="https://example.com/a", timeout_ms=5000, capture_screenshot=True),
+                deadline=dl,
+                max_challenge_settle_sec=0.0,
+            )
+            self.assertEqual(p.shot_attempts, 2, msg=f"sync mode={mode}")
+            self.assertIsNone(res.screenshot_bytes, msg=f"sync mode={mode} must drop mismatched screenshot")
+            if mode in ("fail", "expire"):
+                self.assertEqual(res.http_status, 403, msg=f"sync mode={mode}")
+
+        class FailingPostReadAsyncPage(FailingPostReadSyncPage):
+            async def goto(self, url: str, wait_until: str = "load", timeout: int = 5000) -> object:  # type: ignore[override]
+                return super().goto(url, wait_until=wait_until, timeout=timeout)
+
+            async def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:  # type: ignore[override]
+                return
+
+            async def evaluate(self, expr: str) -> dict[str, object]:  # type: ignore[override]
+                return super().evaluate(expr)
+
+            async def content(self) -> str:  # type: ignore[override]
+                return super().content()
+
+            async def screenshot(self, **kwargs: object) -> bytes:  # type: ignore[override]
+                return super().screenshot(**kwargs)
+
+        ap = FailingPostReadAsyncPage(mode="fail")
+        ares = asyncio.run(
+            navigate_and_capture_playwright_async(
+                ap,
+                ScrapeRequest(url="https://example.com/a", timeout_ms=5000, capture_screenshot=True),
+                max_challenge_settle_sec=0.0,
+            )
+        )
+        self.assertEqual(ap.shot_attempts, 2)
+        self.assertEqual(ares.http_status, 403)
+        self.assertIsNone(ares.screenshot_bytes)
+
+        # 2. chrome-cdp: Page A 403 -> screenshot retry on Page B -> post DOM read fails -> shot is None.
+        cdp_mod = _load_chrome_cdp_module()
+
+        class FailingPostCDP:
+            def __init__(self, mode: str = "fail") -> None:
+                self.main_status = 403
+                self.main_headers = {"cf-mitigated": "challenge", "content-type": "text/html"}
+                self.final_url = "https://example.com/a"
+                self.nav_seq = 1
+                self.stage = "pageA"
+                self.shot_calls = 0
+                self.post_evals = 0
+                self.mode = mode
+
+            def drain_events(self, _dl: float, stop_predicate: object = None) -> None:
+                return
+
+            def call(self, method: str, params: dict | None = None, timeout_sec: float = 5.0) -> dict:
+                if method == "Page.captureScreenshot":
+                    self.shot_calls += 1
+                    if self.shot_calls == 1:
+                        self.stage = "pageB"
+                        self.main_status = 200
+                        self.main_headers = {"content-type": "text/html"}
+                        self.final_url = "https://example.com/b"
+                        self.nav_seq = 2
+                        raise RuntimeError("execution context was destroyed while page is navigating")
+                    return {"data": base64.b64encode(b"CDP_B_PNG").decode("ascii")}
+                if method == "Runtime.evaluate":
+                    if self.stage == "pageA":
+                        return {
+                            "result": {
+                                "value": json.dumps({
+                                    "html": "<html><body>403 A</body></html>",
+                                    "innerText": "403 A",
+                                    "title": "A",
+                                    "url": "https://example.com/a",
+                                })
+                            }
+                        }
+                    if self.mode == "cross_nav":
+                        self.post_evals += 1
+                        if self.post_evals == 1:
+                            self.stage = "pageC"
+                            self.final_url = "https://example.com/c"
+                            self.nav_seq = 3
+                        return {
+                            "result": {
+                                "value": json.dumps({
+                                    "html": "<html><body>C</body></html>",
+                                    "innerText": "C",
+                                    "title": "C",
+                                    "url": "https://example.com/c",
+                                })
+                            }
+                        }
+                    raise RuntimeError("CDP Runtime.evaluate failed post-screenshot")
+                return {}
+
+        for cdp_mode in ("fail", "cross_nav"):
+            f_cdp = FailingPostCDP(mode=cdp_mode)
+            dl = time.monotonic() + 5.0
+            pre = cdp_mod._read_cdp_snapshot(f_cdp, dl)
+            shot, post = cdp_mod._capture_cdp_screenshot_and_sync(
+                f_cdp,
+                ScrapeRequest(url="https://example.com/a", timeout_ms=5000, capture_screenshot=True),
+                pre,
+                dl,
+            )
+            self.assertEqual(f_cdp.shot_calls, 2)
+            self.assertIsNone(shot, msg=f"chrome-cdp mode={cdp_mode} must drop mismatched screenshot")
+            if cdp_mode == "fail":
+                self.assertEqual(post["status"], 403)
+
+        # 3. zendriver: Page A 403 -> nav retry captures Page B shot -> post DOM fails -> shot is None.
+        zd_stub = types.ModuleType("zendriver")
+        zd_stub.cdp = types.SimpleNamespace()  # type: ignore[attr-defined]
+        prev_zd = sys.modules.get("zendriver")
+        sys.modules["zendriver"] = zd_stub
+        try:
+            zd_spec = importlib.util.spec_from_file_location("_test_zd_drop", Path(ADAPTERS_DIR) / "zendriver" / "app.py")
+            assert zd_spec is not None and zd_spec.loader is not None
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            zd_spec.loader.exec_module(zd_mod)
+
+            zd_cap = {"status": 403, "headers": {"cf-mitigated": "challenge"}, "url": "https://example.com/a", "nav_seq": 1}
+
+            class FailingPostZDPage:
+                def __init__(self) -> None:
+                    self.url = "https://example.com/a"
+                    self.stage = "pageA"
+                    self.shots = 0
+
+                async def evaluate(self, _expr: str) -> str:
+                    if self.stage == "pageA":
+                        return json.dumps({
+                            "html": "<html><body>403 A</body></html>",
+                            "innerText": "403 A",
+                            "title": "A",
+                            "url": "https://example.com/a",
+                        })
+                    raise RuntimeError("zd post-shot evaluate failed")
+
+                async def get_content(self) -> str:
+                    raise RuntimeError("zd post-shot get_content failed")
+
+                async def screenshot_b64(self, format: str = "png") -> str:
+                    self.shots += 1
+                    if self.shots == 1:
+                        self.stage = "pageB"
+                        self.url = "https://example.com/b"
+                        zd_cap["status"] = 200
+                        zd_cap["url"] = "https://example.com/b"
+                        zd_cap["nav_seq"] = 2
+                        raise RuntimeError("execution context was destroyed because the page is navigating")
+                    return base64.b64encode(b"ZD_B_PNG").decode("ascii")
+
+            zp = FailingPostZDPage()
+            zdl = time.monotonic() + 5.0
+            zpre = asyncio.run(zd_mod._read_zendriver_snapshot(zp, zd_cap, zdl))
+            zshot, zpost = asyncio.run(
+                zd_mod._capture_zendriver_screenshot_and_sync(
+                    zp,
+                    ScrapeRequest(url="https://example.com/a", timeout_ms=5000, capture_screenshot=True),
+                    zd_cap,
+                    zpre,
+                    zdl,
+                )
+            )
+            self.assertEqual(zp.shots, 2)
+            self.assertIsNone(zshot)
+            self.assertEqual(zpost["status"], 403)
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+
+        # 4. seleniumbase: Page A 403 -> nav retry captures Page B shot -> post DOM fails -> shot is None.
+        mycdp_stub = types.ModuleType("mycdp")
+        mycdp_stub.page = types.SimpleNamespace(capture_screenshot=lambda format_="png": ("shot", format_))  # type: ignore[attr-defined]
+        mycdp_stub.fetch = types.SimpleNamespace()  # type: ignore[attr-defined]
+        mycdp_stub.network = types.SimpleNamespace()  # type: ignore[attr-defined]
+        sb_stub = types.ModuleType("seleniumbase")
+        sb_stub.SB = object  # type: ignore[attr-defined]
+        prev_mycdp = sys.modules.get("mycdp")
+        prev_sb = sys.modules.get("seleniumbase")
+        sys.modules["mycdp"] = mycdp_stub
+        sys.modules["seleniumbase"] = sb_stub
+        try:
+            sb_spec = importlib.util.spec_from_file_location("_test_sb_drop", Path(ADAPTERS_DIR) / "seleniumbase" / "app.py")
+            assert sb_spec is not None and sb_spec.loader is not None
+            sb_mod = importlib.util.module_from_spec(sb_spec)
+            sb_spec.loader.exec_module(sb_mod)
+
+            sb_loop = asyncio.new_event_loop()
+            try:
+                sb_cap = {"status": 403, "headers": {"cf-mitigated": "challenge"}, "url": "https://example.com/a", "nav_seq": 1}
+                sb_state = {"stage": "pageA", "shots": 0}
+
+                class FailingPostSBPage:
+                    async def evaluate(self, _expr: str) -> str:
+                        if sb_state["stage"] == "pageA":
+                            return json.dumps({
+                                "html": "<html><body>403 A</body></html>",
+                                "innerText": "403 A",
+                                "title": "A",
+                                "url": "https://example.com/a",
+                            })
+                        raise RuntimeError("sb post-shot eval failed")
+
+                    async def get_content(self) -> str:
+                        raise RuntimeError("sb post-shot get_content failed")
+
+                    async def send(self, _cmd: object) -> str:
+                        sb_state["shots"] += 1
+                        if sb_state["shots"] == 1:
+                            sb_state["stage"] = "pageB"
+                            sb_cap["status"] = 200
+                            sb_cap["url"] = "https://example.com/b"
+                            sb_cap["nav_seq"] = 2
+                            raise RuntimeError("execution context was destroyed while page is navigating")
+                        return base64.b64encode(b"SB_B_PNG").decode("ascii")
+
+                fake_sb = types.SimpleNamespace(
+                    cdp=types.SimpleNamespace(loop=sb_loop, page=FailingPostSBPage(), sleep=lambda _s: None)
+                )
+                sbdl = time.monotonic() + 5.0
+                sbpre = sb_mod._read_sb_snapshot(fake_sb, sb_cap, sbdl)
+                sbshot, sbpost = sb_mod._capture_sb_screenshot_and_sync(
+                    fake_sb,
+                    ScrapeRequest(url="https://example.com/a", timeout_ms=5000, capture_screenshot=True),
+                    sb_cap,
+                    sbpre,
+                    sbdl,
+                )
+                self.assertEqual(sb_state["shots"], 2)
+                self.assertIsNone(sbshot)
+                self.assertEqual(sbpost["status"], 403)
+            finally:
+                sb_loop.close()
+        finally:
+            if prev_mycdp is None:
+                sys.modules.pop("mycdp", None)
+            else:
+                sys.modules["mycdp"] = prev_mycdp
+            if prev_sb is None:
+                sys.modules.pop("seleniumbase", None)
+            else:
+                sys.modules["seleniumbase"] = prev_sb
+
+        # 5. botasaurus: Page A 403 -> nav retry captures Page B shot -> post DOM fails -> shot is None.
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = object  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_spec = importlib.util.spec_from_file_location("_test_bota_drop", Path(ADAPTERS_DIR) / "botasaurus" / "app.py")
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            bota_cap = {"status": 403, "headers": {"cf-mitigated": "challenge"}, "url": "https://example.com/a", "nav_seq": 1}
+
+            class FailingPostBotaDriver:
+                def __init__(self) -> None:
+                    self.current_url = "https://example.com/a"
+                    self.stage = "pageA"
+                    self.shots = 0
+
+                @property
+                def page_html(self) -> str:
+                    raise RuntimeError("bota post-shot page_html failed")
+
+                def run_js(self, _script: str) -> str:
+                    if self.stage == "pageA":
+                        return json.dumps({
+                            "html": "<html><body>403 A</body></html>",
+                            "innerText": "403 A",
+                            "title": "A",
+                            "url": "https://example.com/a",
+                        })
+                    raise RuntimeError("bota post-shot run_js failed")
+
+                def save_screenshot(self, path: str) -> None:
+                    self.shots += 1
+                    if self.shots == 1:
+                        self.stage = "pageB"
+                        self.current_url = "https://example.com/b"
+                        bota_cap["status"] = 200
+                        bota_cap["url"] = "https://example.com/b"
+                        bota_cap["nav_seq"] = 2
+                        raise RuntimeError("execution context was destroyed while page is navigating")
+                    with open(path, "wb") as fh:
+                        fh.write(b"BOTA_B_PNG")
+
+            bd = FailingPostBotaDriver()
+            bdl = time.monotonic() + 5.0
+            bpre = bota_mod._read_botasaurus_snapshot(bd, bota_cap, bdl)
+            bshot, bpost = bota_mod._capture_botasaurus_screenshot_and_sync(
+                bd,
+                ScrapeRequest(url="https://example.com/a", timeout_ms=5000, capture_screenshot=True),
+                bota_cap,
+                bpre,
+                bdl,
+            )
+            self.assertEqual(bd.shots, 2)
+            self.assertIsNone(bshot)
+            self.assertEqual(bpost["status"], 403)
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
+    def test_deadline_enforcement_across_sync_playwright_scrapling_botasaurus_cdp_zendriver(self) -> None:
+        import asyncio
+        from _shared.py_runtime import read_rendered_snapshot_sync
+
+        # 1. read_rendered_snapshot_sync must skip evaluate/content/title when deadline is expired.
+        class CountingSyncPage:
+            def __init__(self) -> None:
+                self.eval_calls = 0
+                self.content_calls = 0
+                self.title_calls = 0
+                self.url = "https://example.com/expired"
+
+            def evaluate(self, _expr: str) -> dict[str, object]:
+                self.eval_calls += 1
+                return {"html": "<html>should not run</html>", "innerText": "x", "title": "X", "url": self.url}
+
+            def content(self) -> str:
+                self.content_calls += 1
+                return "<html>should not run</html>"
+
+            def title(self) -> str:
+                self.title_calls += 1
+                return "X"
+
+        exp_page = CountingSyncPage()
+        snap = read_rendered_snapshot_sync(
+            exp_page,
+            deadline=time.monotonic() + 0.01,  # below 50ms floor
+            retries=2,
+            fallback_html="<html><body>cached</body></html>",
+            allow_content_fallback=True,
+        )
+        self.assertEqual(exp_page.eval_calls, 0)
+        self.assertEqual(exp_page.content_calls, 0)
+        self.assertEqual(exp_page.title_calls, 0)
+        self.assertEqual(snap["html"], "<html><body>cached</body></html>")
+        self.assertFalse(snap["has_inner_text"])
+
+        with self.assertRaises(TimeoutError):
+            read_rendered_snapshot_sync(
+                exp_page,
+                deadline=time.monotonic() - 0.01,
+                retries=2,
+                fallback_html="",
+                allow_content_fallback=True,
+            )
+        self.assertEqual(exp_page.eval_calls, 0)
+        self.assertEqual(exp_page.content_calls, 0)
+
+        # 2. chrome-cdp: no 0.25s floor; first combined eval wrapped in try/except with fallback.
+        cdp_mod = _load_chrome_cdp_module()
+        seen_timeouts: list[float] = []
+
+        class FallbackAndBudgetCDP:
+            def __init__(self) -> None:
+                self.main_status = 200
+                self.main_headers = {"content-type": "text/html"}
+                self.final_url = "https://example.com/cdp"
+                self.nav_seq = 1
+                self.calls = 0
+
+            def call(self, method: str, params: dict | None = None, timeout_sec: float = 5.0) -> dict:
+                seen_timeouts.append(timeout_sec)
+                self.calls += 1
+                expr = str((params or {}).get("expression") or "")
+                if "JSON.stringify" in expr:
+                    raise RuntimeError("combined eval failed")
+                if "outerHTML" in expr:
+                    return {"result": {"value": "<html><body>Fallback CDP HTML</body></html>"}}
+                if "window.location.href" in expr:
+                    return {"result": {"value": "https://example.com/cdp-fb"}}
+                if "document.title" in expr:
+                    return {"result": {"value": "Fallback CDP"}}
+                return {}
+
+        fb_cdp = FallbackAndBudgetCDP()
+        cdp_snap = cdp_mod._read_cdp_snapshot(fb_cdp, time.monotonic() + 0.12)
+        self.assertEqual(cdp_snap["html"], "<html><body>Fallback CDP HTML</body></html>")
+        self.assertEqual(cdp_snap["title"], "Fallback CDP")
+        self.assertFalse(cdp_snap["has_inner_text"])
+        self.assertTrue(all(0.0 < t <= 0.125 for t in seen_timeouts), f"CDP overran tight budget: {seen_timeouts}")
+
+        # Expired deadline skips all CDP calls.
+        seen_timeouts.clear()
+        with self.assertRaises(TimeoutError):
+            cdp_mod._read_cdp_snapshot(fb_cdp, time.monotonic() - 0.01)
+        self.assertEqual(seen_timeouts, [])
+
+        # 3. zendriver: respects tight budget < 0.25s without floor and skips calls when expired.
+        zd_stub = types.ModuleType("zendriver")
+        zd_stub.cdp = types.SimpleNamespace()  # type: ignore[attr-defined]
+        prev_zd = sys.modules.get("zendriver")
+        sys.modules["zendriver"] = zd_stub
+        try:
+            zd_spec = importlib.util.spec_from_file_location("_test_zd_budget", Path(ADAPTERS_DIR) / "zendriver" / "app.py")
+            assert zd_spec is not None and zd_spec.loader is not None
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            zd_spec.loader.exec_module(zd_mod)
+
+            class SlowZDPage:
+                def __init__(self) -> None:
+                    self.url = "https://example.com/zd-slow"
+                    self.eval_calls = 0
+
+                async def evaluate(self, _expr: str) -> str:
+                    self.eval_calls += 1
+                    await asyncio.sleep(0.5)
+                    return "{}"
+
+                async def get_content(self) -> str:
+                    await asyncio.sleep(0.5)
+                    return ""
+
+            slow_zd = SlowZDPage()
+            t0 = time.monotonic()
+            asyncio.run(zd_mod._read_zendriver_snapshot(slow_zd, {"status": 200, "headers": {}, "url": "", "nav_seq": 1}, time.monotonic() + 0.08))
+            self.assertLess(time.monotonic() - t0, 0.2)
+
+            slow_zd.eval_calls = 0
+            asyncio.run(zd_mod._read_zendriver_snapshot(slow_zd, {"status": 200, "headers": {}, "url": "", "nav_seq": 1}, time.monotonic() - 0.01))
+            self.assertEqual(slow_zd.eval_calls, 0)
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+
+        # 4. botasaurus: passes bounded timeout to run_js when supported and skips current_url/run_js when expired.
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = object  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_spec = importlib.util.spec_from_file_location("_test_bota_budget", Path(ADAPTERS_DIR) / "botasaurus" / "app.py")
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            class TimeoutAwareBotaDriver:
+                def __init__(self) -> None:
+                    self.seen_timeouts: list[float] = []
+                    self.url_reads = 0
+                    self.js_calls = 0
+
+                @property
+                def current_url(self) -> str:
+                    self.url_reads += 1
+                    return "https://example.com/bota"
+
+                def run_js(self, _script: str, timeout: float = 10.0) -> str:
+                    self.js_calls += 1
+                    self.seen_timeouts.append(timeout)
+                    return json.dumps({
+                        "html": "<html><body>Bota OK</body></html>",
+                        "innerText": "Bota OK",
+                        "title": "Bota",
+                        "url": "https://example.com/bota",
+                    })
+
+            tdrv = TimeoutAwareBotaDriver()
+            bcap = {"status": 200, "headers": {"content-type": "text/html"}, "url": "https://example.com/bota", "nav_seq": 1}
+            bsnap = bota_mod._read_botasaurus_snapshot(tdrv, bcap, time.monotonic() + 0.4)
+            self.assertEqual(bsnap["inner_text"], "Bota OK")
+            self.assertEqual(len(tdrv.seen_timeouts), 1)
+            self.assertGreater(tdrv.seen_timeouts[0], 0.0)
+            self.assertLessEqual(tdrv.seen_timeouts[0], 0.41)
+
+            # When deadline is expired, post-screenshot sync must NOT call driver.current_url or driver.run_js!
+            tdrv.url_reads = 0
+            tdrv.js_calls = 0
+            shot, post = bota_mod._capture_botasaurus_screenshot_and_sync(
+                tdrv,
+                ScrapeRequest(url="https://example.com/bota", timeout_ms=5000, capture_screenshot=False),
+                bcap,
+                bsnap,
+                time.monotonic() + 0.05,
+            )
+            self.assertIsNone(shot)
+            self.assertEqual(tdrv.url_reads, 0)
+            self.assertEqual(tdrv.js_calls, 0)
+            self.assertEqual(post["inner_text"], "Bota OK")
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
+        # 5. scrapling: DCL handler skips read_rendered_snapshot_sync when remaining budget <= 0.15s.
+        scrapling_eval_calls = {"n": 0}
+
+        class ExpiredDCLPage:
+            def __init__(self) -> None:
+                self.main_frame = object()
+                self.url = "https://example.com/scrapling-expired"
+                self._listeners: dict[str, list[object]] = {}
+
+            def on(self, ev: str, fn: object) -> None:
+                self._listeners.setdefault(ev, []).append(fn)
+
+            def emit(self, ev: str, *args: object) -> None:
+                for fn in self._listeners.get(ev, []):
+                    fn(*args)  # type: ignore[operator]
+
+            def evaluate(self, _expr: str) -> dict[str, object]:
+                scrapling_eval_calls["n"] += 1
+                return {"html": "<html>late</html>", "innerText": "late", "title": "Late", "url": self.url}
+
+        class ExpiredStealthySession:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def __enter__(self) -> "ExpiredStealthySession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def fetch(self, url: str, timeout: int = 30000) -> object:
+                page = ExpiredDCLPage()
+                page_setup = self.kwargs.get("page_setup")
+                if callable(page_setup):
+                    page_setup(page)
+                # Sleep past the 0.15s DCL safety floor (req timeout_ms=200 -> 0.2s total).
+                time.sleep(0.08)
+                page.emit("domcontentloaded")
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded.")
+
+        fake_scrapling = types.ModuleType("scrapling")
+        fake_fetchers = types.ModuleType("scrapling.fetchers")
+        fake_fetchers.StealthySession = ExpiredStealthySession  # type: ignore[attr-defined]
+        prev_scrapling = sys.modules.get("scrapling")
+        prev_fetchers = sys.modules.get("scrapling.fetchers")
+        sys.modules["scrapling"] = fake_scrapling
+        sys.modules["scrapling.fetchers"] = fake_fetchers
+        try:
+            sc_spec = importlib.util.spec_from_file_location("_test_scrapling_budget", Path(ADAPTERS_DIR) / "scrapling" / "app.py")
+            assert sc_spec is not None and sc_spec.loader is not None
+            sc_mod = importlib.util.module_from_spec(sc_spec)
+            sc_spec.loader.exec_module(sc_mod)
+
+            with self.assertRaises(TimeoutError):
+                sc_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/scrapling-expired", timeout_ms=200))
+            self.assertEqual(scrapling_eval_calls["n"], 0)
+        finally:
+            if prev_scrapling is None:
+                sys.modules.pop("scrapling", None)
+            else:
+                sys.modules["scrapling"] = prev_scrapling
+            if prev_fetchers is None:
+                sys.modules.pop("scrapling.fetchers", None)
+            else:
+                sys.modules["scrapling.fetchers"] = prev_fetchers
+
+    def test_mid_screenshot_nav_and_spa_route_change_drop_screenshot(self) -> None:
+        from _shared.py_runtime import navigate_and_capture_playwright_sync, read_rendered_snapshot_sync
+
+        # 1. Sync Playwright: same-document SPA route change during post-screenshot read drops screenshot.
+        main_frame = object()
+
+        class SPARouteChangeSyncPage:
+            def __init__(self) -> None:
+                self._listeners: list[Any] = []
+                self._url = "https://example.com/step1"
+                self._evals = 0
+
+            def main_frame(self) -> object:
+                return main_frame
+
+            @property
+            def url(self) -> str:
+                return self._url
+
+            def on(self, event: str, fn: Any) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, url: str, **_kwargs: Any) -> Any:
+                resp = types.SimpleNamespace(
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    url=url,
+                    frame=main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in self._listeners:
+                    fn(resp)
+                return resp
+
+            def wait_for_load_state(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            def evaluate(self, _expr: str) -> dict[str, str]:
+                self._evals += 1
+                if self._evals >= 2:
+                    self._url = "https://example.com/step2"
+                    return {
+                        "html": "<html><head><title>Step 2</title></head><body>Step 2</body></html>",
+                        "innerText": "Step 2",
+                        "title": "Step 2",
+                        "url": "https://example.com/step2",
+                    }
+                return {
+                    "html": "<html><head><title>Step 1</title></head><body>Step 1</body></html>",
+                    "innerText": "Step 1",
+                    "title": "Step 1",
+                    "url": "https://example.com/step1",
+                }
+
+            def screenshot(self, **_kwargs: Any) -> bytes:
+                return b"STEP1_PNG"
+
+        res_spa = navigate_and_capture_playwright_sync(
+            SPARouteChangeSyncPage(),
+            ScrapeRequest(url="https://example.com/step1", timeout_ms=8000, capture_screenshot=True),
+            max_challenge_settle_sec=0.0,
+        )
+        self.assertIsNone(res_spa.screenshot_bytes)
+        self.assertEqual(res_spa.final_url, "https://example.com/step2")
+
+        # 2. Sync Playwright: 60ms remaining budget skips unbounded page.evaluate().
+        eval_count = {"n": 0}
+
+        class SlowEvalPage:
+            url = "https://example.com/slow"
+
+            def evaluate(self, _expr: str) -> dict[str, str]:
+                eval_count["n"] += 1
+                time.sleep(0.2)
+                return {"html": "<html></html>", "innerText": "slow", "title": "", "url": self.url}
+
+        snap = read_rendered_snapshot_sync(
+            SlowEvalPage(),
+            deadline=time.monotonic() + 0.06,
+            retries=1,
+            allow_content_fallback=False,
+        )
+        self.assertEqual(eval_count["n"], 0)
+        self.assertFalse(snap["from_eval"])
+
+        # 3. Botasaurus prefers bounded run_js(timeout=...) over unbounded run_cdp_command.
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = object  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_spec = importlib.util.spec_from_file_location("_test_bota_pref", Path(ADAPTERS_DIR) / "botasaurus" / "app.py")
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            seen = {"cdp": 0, "js_timeout": None}
+
+            class DualBotaDriver:
+                def run_cdp_command(self, _cmd: object) -> object:
+                    seen["cdp"] += 1
+                    return None
+
+                def run_js(self, _script: str, timeout: float | None = None) -> dict[str, str]:
+                    seen["js_timeout"] = timeout
+                    return {"html": "<html>ok</html>", "innerText": "ok", "title": "OK", "url": "https://example.com"}
+
+            res_eval = bota_mod._eval_botasaurus_snapshot_js(DualBotaDriver(), 1.2)
+            self.assertEqual(seen["cdp"], 0)
+            self.assertIsNotNone(seen["js_timeout"])
+            self.assertAlmostEqual(float(seen["js_timeout"]), 1.2, places=2)
+            self.assertEqual(res_eval["innerText"], "ok")
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
 
 if __name__ == "__main__":
     unittest.main()

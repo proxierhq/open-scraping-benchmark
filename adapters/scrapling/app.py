@@ -13,9 +13,11 @@ from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
     attach_main_frame_response_tracker,
+    extract_html_metadata,
     filter_headers_subset,
     is_timeout_error,
     navigate_and_capture_playwright_sync,
+    read_rendered_snapshot_sync,
     resolve_package_version,
     run_scrape_in_subprocess,
     run_worker_cli,
@@ -30,6 +32,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     captured_result: dict[str, ScrapeResult | None] = {"result": None}
     dcl_snapshot: dict[str, Any] = {
         "html": "",
+        "inner_text": "",
+        "has_inner_text": False,
         "title": "",
         "url": "",
         "status": 0,
@@ -40,11 +44,13 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
 
         def _on_domcontentloaded(*_args: Any) -> None:
-            # Snapshot response metadata BEFORE reading DOM/title and verify nav_seq
-            # did not advance mid-read so HTML and status/headers always match the
-            # exact same navigation.
+            # Snapshot response metadata BEFORE reading DOM/title/innerText and verify
+            # nav_seq did not advance mid-read so HTML, visible text, and status/headers
+            # always match the exact same navigation.
             try:
-                if time.monotonic() >= deadline:
+                # Sync Playwright page.evaluate() ignores set_default_timeout; skip
+                # initiating a DCL snapshot if remaining budget is below a safe floor.
+                if (deadline - time.monotonic()) <= 0.15:
                     return
                 tracker = tracker_holder.get("tracker") or {}
                 nav_seq_before = int(tracker.get("nav_seq") or 0)
@@ -53,25 +59,25 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 snap_headers = dict(raw_headers) if isinstance(raw_headers, dict) else {}
                 snap_tracker_url = str(tracker.get("url") or "")
 
-                html = str(page.content() or "")
+                snap = read_rendered_snapshot_sync(
+                    page,
+                    deadline=deadline,
+                    retries=1,
+                    allow_content_fallback=True,
+                )
+                html = str(snap.get("html") or "")
                 if not html:
                     return
-                title = ""
-                try:
-                    title = str(page.title() or "")
-                except Exception:
-                    title = ""
-                cur_url = ""
-                try:
-                    cur_url = str(page.url or "")
-                except Exception:
-                    cur_url = ""
+                title = str(snap.get("title") or "")
+                cur_url = str(snap.get("url") or "")
                 if int(tracker.get("nav_seq") or 0) != nav_seq_before:
                     return
                 resolved_url = cur_url if cur_url and cur_url != "about:blank" else snap_tracker_url
                 if not resolved_url or resolved_url == "about:blank":
                     return
                 dcl_snapshot["html"] = html
+                dcl_snapshot["inner_text"] = str(snap.get("inner_text") or "")
+                dcl_snapshot["has_inner_text"] = bool(snap.get("has_inner_text", False))
                 dcl_snapshot["title"] = title
                 dcl_snapshot["url"] = resolved_url
                 dcl_snapshot["status"] = snap_status
@@ -96,6 +102,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     pass
 
     def page_action(page: Any) -> Any:
+        if (deadline - time.monotonic()) <= 0.05:
+            return page
         try:
             captured_result["result"] = navigate_and_capture_playwright_sync(
                 page,
@@ -141,12 +149,20 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             content_type = headers_subset.get("content-type", "")
             if not content_type:
                 content_type = "text/html; charset=utf-8"
+            rescued_has_inner = bool(dcl_snapshot["has_inner_text"])
+            rescued_visible = (
+                str(dcl_snapshot["inner_text"] or "")
+                if rescued_has_inner
+                else extract_html_metadata(rescued_html)[1]
+            )
             return ScrapeResult(
                 http_status=rescued_status,
                 final_url=rescued_url,
                 title=str(dcl_snapshot["title"] or ""),
                 content_type=content_type,
                 body_bytes=len(rescued_html.encode("utf-8", errors="replace")),
+                visible_text_sample=rescued_visible,
+                visible_text_is_rendered=rescued_has_inner,
                 headers_subset=headers_subset,
                 html=rescued_html,
                 screenshot_bytes=None,

@@ -15,10 +15,14 @@ from seleniumbase import SB
 
 from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
+    RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    extract_html_metadata,
     filter_headers_subset,
+    is_navigation_in_flight_error,
     looks_like_challenge,
+    parse_rendered_snapshot_payload,
     resolve_package_version,
     run_scrape_in_subprocess,
     run_worker_cli,
@@ -64,6 +68,177 @@ def _cdp_run_bounded(sb: Any, coro: Any, deadline: float, cap_sec: float | None 
         return sb.cdp.loop.run_until_complete(asyncio.wait_for(coro, timeout=budget))
     except asyncio.TimeoutError as exc:
         raise TimeoutError("seleniumbase CDP call timed out") from exc
+
+
+def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dict[str, Any]:
+    """Read an atomic single-eval JS snapshot paired with main-frame status/headers."""
+    for attempt in range(2):
+        if time.monotonic() >= deadline:
+            break
+        nav_seq_before = int(captured.get("nav_seq") or 0)
+        status_before = int(captured.get("status") or 0)
+        headers_before = dict(captured.get("headers") or {})
+        cap_url_before = str(captured.get("url") or "")
+
+        parsed: dict[str, Any] | None = None
+        try:
+            raw = _cdp_run_bounded(
+                sb,
+                sb.cdp.page.evaluate(RENDERED_SNAPSHOT_CDP_JS),
+                deadline,
+                cap_sec=3.0,
+            )
+            parsed = parse_rendered_snapshot_payload(raw)
+        except Exception as exc:
+            if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
+                sleep_s = min(0.25, deadline - time.monotonic())
+                if sleep_s > 0:
+                    sb.cdp.sleep(sleep_s)
+                continue
+            parsed = None
+
+        if parsed is None:
+            html_val = ""
+            for _ in range(2):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    html_val = str(
+                        _cdp_run_bounded(sb, sb.cdp.page.get_content(), deadline, cap_sec=3.0) or ""
+                    )
+                    break
+                except Exception:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.3:
+                        break
+                    sb.cdp.sleep(min(0.25, rem))
+            title_val = ""
+            if time.monotonic() < deadline:
+                try:
+                    raw_t = _cdp_run_bounded(sb, sb.cdp.page.evaluate("document.title"), deadline, cap_sec=1.5)
+                    if isinstance(raw_t, str):
+                        title_val = raw_t
+                except Exception:
+                    title_val = ""
+            url_val = ""
+            if time.monotonic() < deadline:
+                try:
+                    raw_u = _cdp_run_bounded(sb, sb.cdp.page.evaluate("window.location.href"), deadline, cap_sec=1.5)
+                    if isinstance(raw_u, str):
+                        url_val = raw_u
+                except Exception:
+                    url_val = ""
+            parsed = {
+                "html": html_val,
+                "inner_text": "",
+                "has_inner_text": False,
+                "title": title_val,
+                "url": url_val,
+            }
+
+        nav_seq_after = int(captured.get("nav_seq") or 0)
+        if nav_seq_after != nav_seq_before and attempt == 0 and (deadline - time.monotonic()) > 0.25:
+            continue
+        return {
+            **parsed,
+            "status": status_before,
+            "headers": headers_before,
+            "cap_url": cap_url_before,
+            "nav_seq": nav_seq_before,
+            "nav_drifted": nav_seq_after != nav_seq_before,
+        }
+
+    return {
+        "html": "",
+        "inner_text": "",
+        "has_inner_text": False,
+        "title": "",
+        "url": "",
+        "status": int(captured.get("status") or 0),
+        "headers": dict(captured.get("headers") or {}),
+        "cap_url": str(captured.get("url") or ""),
+        "nav_seq": int(captured.get("nav_seq") or 0),
+        "nav_drifted": False,
+    }
+
+
+def _capture_sb_screenshot_and_sync(
+    sb: Any,
+    req: ScrapeRequest,
+    captured: dict[str, Any],
+    snap: dict[str, Any],
+    deadline: float,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Capture optional screenshot and re-read an atomic post-screenshot snapshot
+    so screenshot, DOM, innerText, title, URL, status, and headers stay aligned."""
+    pre_shot_nav_seq = int(snap.get("nav_seq") or 0)
+    pre_shot_url = str(snap.get("cap_url") or snap.get("url") or "")
+    screenshot_bytes: bytes | None = None
+    screenshot_attempted = False
+    screenshot_retried = False
+    if req.capture_screenshot:
+        for attempt in range(2):
+            rem_shot = deadline - time.monotonic()
+            if rem_shot <= 0.3:
+                break
+            screenshot_attempted = True
+            try:
+                shot_b64 = _cdp_run_bounded(
+                    sb,
+                    sb.cdp.page.send(mycdp.page.capture_screenshot(format_="png")),
+                    deadline,
+                    cap_sec=4.0,
+                )
+                if isinstance(shot_b64, str) and shot_b64:
+                    screenshot_bytes = base64.b64decode(shot_b64)
+                break
+            except Exception as exc:
+                if (
+                    attempt == 0
+                    and is_navigation_in_flight_error(exc)
+                    and (deadline - time.monotonic()) > 0.5
+                ):
+                    screenshot_retried = True
+                    sleep_s = min(0.4, deadline - time.monotonic() - 0.2)
+                    if sleep_s > 0:
+                        sb.cdp.sleep(sleep_s)
+                    continue
+                screenshot_bytes = None
+                break
+
+    seq_after_shot = int(captured.get("nav_seq") or 0)
+    url_after_shot = str(captured.get("url") or "")
+    nav_shifted = seq_after_shot != pre_shot_nav_seq
+    url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
+    shot_drifted = nav_shifted or url_shifted or screenshot_retried
+    post_sync_ok = False
+
+    if (screenshot_attempted or nav_shifted or url_shifted) and (deadline - time.monotonic()) > 0.15:
+        refresh_seq_before = int(captured.get("nav_seq") or 0)
+        try:
+            post_snap = _read_sb_snapshot(sb, captured, deadline)
+            refresh_seq_after = int(captured.get("nav_seq") or 0)
+            has_content = bool(post_snap.get("html") or post_snap.get("has_inner_text"))
+            crossed_nav_during_refresh = (
+                refresh_seq_after != refresh_seq_before
+                or int(post_snap.get("nav_seq") or 0) != refresh_seq_after
+                or bool(post_snap.get("nav_drifted"))
+            )
+            if has_content and not crossed_nav_during_refresh:
+                snap = post_snap
+                post_sync_ok = refresh_seq_after == seq_after_shot
+            elif has_content and not bool(post_snap.get("nav_drifted")):
+                snap = post_snap
+                post_sync_ok = False
+        except Exception:
+            post_sync_ok = False
+
+    if screenshot_bytes is not None:
+        if shot_drifted and not post_sync_ok:
+            screenshot_bytes = None
+        elif int(snap.get("nav_seq") or 0) != seq_after_shot:
+            screenshot_bytes = None
+    return screenshot_bytes, snap
 
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
@@ -184,84 +359,55 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         if nav_timed_out and time.monotonic() >= deadline and int(captured["status"]) <= 0:
             raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
 
-        def _read_page_bounded() -> tuple[str, str, str]:
-            html_val = ""
-            for _ in range(3):
-                if time.monotonic() >= deadline:
-                    break
-                try:
-                    html_val = str(
-                        _cdp_run_bounded(sb, sb.cdp.page.get_content(), deadline, cap_sec=3.0) or ""
-                    )
-                    break
-                except Exception:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.3:
-                        break
-                    sb.cdp.sleep(min(0.25, rem))
-            title_val = ""
-            if time.monotonic() < deadline:
-                try:
-                    raw_t = _cdp_run_bounded(sb, sb.cdp.page.evaluate("document.title"), deadline, cap_sec=1.5)
-                    if isinstance(raw_t, str):
-                        title_val = raw_t
-                except Exception:
-                    title_val = ""
-            url_val = ""
-            if time.monotonic() < deadline:
-                try:
-                    raw_u = _cdp_run_bounded(sb, sb.cdp.page.evaluate("window.location.href"), deadline, cap_sec=1.5)
-                    if isinstance(raw_u, str):
-                        url_val = raw_u
-                except Exception:
-                    url_val = ""
-            return html_val, title_val, url_val
-
-        html_text, title, final_url = _read_page_bounded()
-        if nav_timed_out and int(captured["status"]) <= 0 and len(html_text) < 200:
+        snap = _read_sb_snapshot(sb, captured, deadline)
+        if nav_timed_out and int(snap["status"]) <= 0 and len(str(snap["html"] or "")) < 200:
             raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
 
         # Bounded challenge-settle loop (up to 12s within timeout_ms) for JS challenges.
         reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
-            int(captured["status"]),
-            captured["headers"],
-            title,
-            html_text,
+            snap["status"],
+            snap["headers"],
+            snap["title"],
+            snap["html"],
+            snap["inner_text"] if snap["has_inner_text"] else None,
         ):
-            step = min(1.0, max(0.2, settle_deadline - time.monotonic()))
+            step = min(1.0, settle_deadline - time.monotonic())
+            if step <= 0:
+                break
             sb.cdp.sleep(step)
-            html_text, title, final_url = _read_page_bounded()
+            snap = _read_sb_snapshot(sb, captured, deadline)
 
-        screenshot_bytes: bytes | None = None
-        if req.capture_screenshot and (deadline - time.monotonic()) > 0.3:
-            try:
-                shot_b64 = _cdp_run_bounded(
-                    sb,
-                    sb.cdp.page.send(mycdp.page.capture_screenshot(format_="png")),
-                    deadline,
-                    cap_sec=4.0,
-                )
-                if isinstance(shot_b64, str) and shot_b64:
-                    screenshot_bytes = base64.b64decode(shot_b64)
-            except Exception:
-                screenshot_bytes = None
+        screenshot_bytes, snap = _capture_sb_screenshot_and_sync(
+            sb, req, captured, snap, deadline
+        )
 
-        headers_subset = filter_headers_subset(captured["headers"], req.proxy_url)
+        html_text = str(snap["html"] or "")
+        headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
         content_type = headers_subset.get("content-type", "")
         if not content_type and html_text:
             content_type = "text/html; charset=utf-8"
 
+        final_url = str(snap["url"] or "")
         if not final_url or final_url == "about:blank":
-            final_url = str(captured["url"] or req.url)
+            final_url = str(snap["cap_url"] or req.url)
+
+        has_inner_text = bool(snap["has_inner_text"])
+        visible_text_sample = (
+            str(snap["inner_text"] or "")
+            if has_inner_text
+            else extract_html_metadata(html_text)[1]
+        )
 
         return ScrapeResult(
-            http_status=int(captured["status"]),
+            http_status=int(snap["status"]),
             final_url=final_url,
-            title=title,
+            title=str(snap["title"] or ""),
             content_type=content_type,
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
+            visible_text_sample=visible_text_sample,
+            visible_text_is_rendered=has_inner_text,
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
