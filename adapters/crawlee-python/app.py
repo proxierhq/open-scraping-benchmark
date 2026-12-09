@@ -14,7 +14,10 @@ from crawlee.crawlers import (
     PlaywrightCrawlingContext,
     PlaywrightPreNavCrawlingContext,
 )
+from crawlee.events import LocalEventManager
 from crawlee.proxy_configuration import ProxyConfiguration
+from crawlee.request_loaders import RequestList
+from crawlee.statistics import Statistics
 from crawlee.storage_clients import MemoryStorageClient
 
 from _shared.py_runtime import (
@@ -36,8 +39,17 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     tracker_holder: dict[str, Any] = {"tracker": None, "page": None}
 
     memory_mbytes = int(os.environ.get("CRAWLEE_MEMORY_MBYTES", "1800") or "1800")
-    config = Configuration(purge_on_start=True, memory_mbytes=memory_mbytes)
+    config = Configuration(purge_on_start=False, memory_mbytes=memory_mbytes)
     storage_client = MemoryStorageClient()
+    event_manager = LocalEventManager.from_config(config)
+    # Use an ephemeral per-scrape RequestList rather than Crawlee's globally cached
+    # default RequestQueue so repeat URLs across consecutive Daily Runs or Live
+    # Tests are never deduplicated and queue state never accumulates over time.
+    request_manager = RequestList([req.url])
+    statistics = Statistics.with_default_state(
+        persistence_enabled=False,
+        save_error_snapshots=False,
+    )
     proxy_configuration = (
         ProxyConfiguration(proxy_urls=[req.proxy_url]) if req.proxy_url else None
     )
@@ -53,7 +65,10 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         request_handler_timeout=timedelta(seconds=timeout_sec + 15.0),
         proxy_configuration=proxy_configuration,
         configuration=config,
+        event_manager=event_manager,
         storage_client=storage_client,
+        request_manager=request_manager,
+        statistics=statistics,
         goto_options={"wait_until": "load"},
         browser_new_context_options={
             "viewport": {"width": 1280, "height": 720},
@@ -108,7 +123,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     async def _on_failed(context: Any, error: Exception) -> None:
         await _capture_from_error_context(context, error)
 
-    await crawler.run([req.url])
+    await crawler.run(purge_request_queue=False)
 
     if "result" in outcome:
         return outcome["result"]

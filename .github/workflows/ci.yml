@@ -48,6 +48,7 @@ jobs:
       - name: Python adapter runtime & version checker tests
         run: |
           python3 -m unittest adapters/_shared/test_py_runtime.py
+          PYTHONPATH=adapters python3 -m unittest adapters/crawlee-python/test_crawlee_python.py
           python3 -m unittest scripts/test_check_contender_versions.py
 
       - name: Node adapter runtime tests
