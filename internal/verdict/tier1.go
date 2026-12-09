@@ -268,10 +268,13 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		return "waf_datadome_interstitial", true
 	}
 	if ddVal, hasDD := headers["x-datadome"]; hasDD {
+		isDataDomeLowDensity := input.BodyBytes >= minHTMLTextRatioBodyBytes &&
+			float64(uncappedRunes)/float64(input.BodyBytes) < minHTMLVisibleTextRatio
 		if input.HTTPStatus == 401 || input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 ||
 			containsAny(ddVal, "block", "captcha", "interstitial") ||
 			(isChallengeSized && containsAny(combined, "datadome", "captcha", "access denied", "blocked", "verify you are human")) ||
-			uncappedRunes < minHTMLPassRunes ||
+			uncappedRunes < 40 ||
+			(uncappedRunes < minHTMLPassRunes && isDataDomeLowDensity) ||
 			isBareDataDomeShell(lowerTitle, input.TargetURL, input.FinalURL, input.BodyBytes, uncappedRunes) {
 			return "waf_datadome_interstitial", true
 		}
@@ -335,14 +338,19 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	}
 
 	// 9b. Amazon continue-shopping & robot-check interstitials.
-	// Gate "click the button below to continue shopping" by interstitial size (< 600 runes)
-	// or corroborating Amazon bot/CAPTCHA markers so rich genuine cart pages are not hard-blocked.
+	// Require corroborating Amazon origin/title/bot context on "click the button below to
+	// continue shopping" so an unrelated shop's short cart page is not hard-blocked.
 	hasAmazonBotMarker := containsAny(combined,
 		"not a robot",
 		"/errors/validatecaptcha",
 		"opfcaptcha",
 	) || containsAny(lowerFinalURL, "/errors/validatecaptcha", "opfcaptcha") ||
 		containsAny(location, "/errors/validatecaptcha", "opfcaptcha")
+	hasAmazonOriginContext := hasAmazonBotMarker ||
+		strings.Contains(lowerTitle, "amazon") ||
+		strings.Contains(lowerText, "amazon.com") ||
+		strings.Contains(lowerFinalURL, "amazon.") ||
+		strings.Contains(strings.ToLower(input.TargetURL), "amazon.")
 
 	if containsAny(combined,
 		"enter the characters you see below",
@@ -354,6 +362,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	) || containsAny(lowerFinalURL, "/errors/validatecaptcha", "opfcaptcha") ||
 		containsAny(location, "/errors/validatecaptcha", "opfcaptcha") ||
 		(strings.Contains(combined, "click the button below to continue shopping") &&
+			hasAmazonOriginContext &&
 			(uncappedRunes < maxInterstitialPhraseRunes || hasAmazonBotMarker)) {
 		return "bot_wall_amazon_interstitial", true
 	}
@@ -397,19 +406,25 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		(isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue")) {
 		return "bot_wall_js_cookie_challenge", true
 	}
-	// Generic challenge/interstitial signatures gated by title/size/corroboration so
-	// ordinary editorial articles and tutorials mentioning these phrases are never hard-blocked.
+	// Generic challenge/interstitial signatures require title match, non-200 status, or
+	// corroborating challenge text so short ordinary editorial pages are never hard-blocked.
 	if lowerTitle == "client challenge" ||
-		(strings.Contains(combined, "client challenge") && (isChallengeSized || uncappedRunes < maxInterstitialPhraseRunes)) {
+		(strings.Contains(combined, "client challenge") &&
+			(isNonOKStatus ||
+				(uncappedRunes < maxInterstitialPhraseRunes &&
+					containsAny(combined, "a required part of this site", "browser extension", "javascript", "cookies", "security check", "verify")))) {
 		return "bot_wall_interstitial", true
 	}
-	if (isNonOKStatus || uncappedRunes < maxInterstitialPhraseRunes) &&
-		containsAny(combined, "verifying the device", "the requested content will be available after verification") {
+	if strings.Contains(combined, "the requested content will be available after verification") ||
+		(strings.Contains(combined, "verifying the device") &&
+			(isNonOKStatus || lowerTitle == "verifying the device" || lowerTitle == "verifying the device..." ||
+				(uncappedRunes < maxInterstitialPhraseRunes &&
+					containsAny(combined, "verifying the device...", "please wait", "check your browser", "checking your browser", "security check")))) {
 		return "bot_wall_interstitial", true
 	}
 	if strings.Contains(combined, "pardon our interruption") &&
-		(isNonOKStatus || uncappedRunes < maxImpervaInterruptionRunes ||
-			containsAny(combined, "something about your browser", "think you were a bot")) {
+		(isNonOKStatus || lowerTitle == "pardon our interruption" ||
+			containsAny(combined, "something about your browser", "think you were a bot", "disabled cookies", "browser does not support javascript")) {
 		return "bot_wall_interstitial", true
 	}
 	if containsAny(lowerTitle,

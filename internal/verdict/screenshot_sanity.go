@@ -3,6 +3,7 @@ package verdict
 import (
 	"bytes"
 	"image"
+	"io"
 	"math"
 	"strings"
 
@@ -102,6 +103,10 @@ func validAnalyzeDimensions(w, h int) bool {
 // visual integrity using full-frame luminance spread/dominance/edges and body-region
 // (y = 20%..90%) variance, dominance, and gradient edge density.
 func AnalyzeScreenshot(webpBytes []byte) ScreenshotStats {
+	return analyzeScreenshotWithDecoder(webpBytes, webp.Decode)
+}
+
+func analyzeScreenshotWithDecoder(webpBytes []byte, decodeFn func(io.Reader) (image.Image, error)) ScreenshotStats {
 	if len(webpBytes) == 0 {
 		return ScreenshotStats{Quality: EvidenceNoScreenshot}
 	}
@@ -111,7 +116,7 @@ func AnalyzeScreenshot(webpBytes []byte) ScreenshotStats {
 		return ScreenshotStats{Quality: EvidenceDecodeError}
 	}
 
-	img, err := webp.Decode(bytes.NewReader(webpBytes))
+	img, err := decodeFn(bytes.NewReader(webpBytes))
 	if err != nil {
 		return ScreenshotStats{Quality: EvidenceDecodeError}
 	}
@@ -272,12 +277,26 @@ func analyzeImage(img image.Image) ScreenshotStats {
 		BodyEdgeDensity:     bodyEdgeDensity,
 	}
 
+	fullNonDomPixels := totalPixels - maxBucket
+	fullEdgeToInk := 0.0
+	if fullNonDomPixels > 0 {
+		fullEdgeToInk = float64(fullEdges) / float64(fullNonDomPixels)
+	}
+	// Minimalist text-only pages rendered near the top of a plain canvas have crisp thin
+	// ink strokes (high edge-to-ink ratio, >= 98% background, stdDev >= 5) rather than a
+	// solid dark/colored navigation banner over an empty unhydrated body shell.
+	isMinimalistTopText := domFrac >= 0.98 &&
+		stdDev >= blankMaxStdDev &&
+		fullEdgeToInk >= sparseMaxEdgeToInk
+
 	isBlank := (stdDev < blankMaxStdDev && domFrac >= blankMinDominantFrac) ||
 		(stdDev < blankSoftMaxStdDev && domFrac >= blankSoftMinDominantFrac && fullEdgeDensity < blankSoftMaxEdgeDensity)
-	isEmptyBody := bodyDomFrac >= emptyBodyMinDominantFrac &&
+	isEmptyBody := !isMinimalistTopText &&
+		bodyDomFrac >= emptyBodyMinDominantFrac &&
 		bodyEdgeDensity < emptyBodyMaxEdgeDensity &&
 		bodyStdDev < emptyBodyMaxStdDev
-	isSparse := bodyDomFrac >= sparseMinDominantFrac &&
+	isSparse := !isMinimalistTopText &&
+		bodyDomFrac >= sparseMinDominantFrac &&
 		bodyEdgeDensity < sparseMaxEdgeDensity &&
 		bodyEdgeToInk < sparseMaxEdgeToInk
 

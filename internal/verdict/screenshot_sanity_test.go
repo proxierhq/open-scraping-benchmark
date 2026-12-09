@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -230,6 +231,19 @@ func makeVP8LHeaderOnlyWebP(w, h int) []byte {
 	return out
 }
 
+func makeMinimalistTopText1280x720WebP(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 1280, 720))
+	fillRect(img, 0, 0, 1280, 720, color.NRGBA{255, 255, 255, 255})
+	ink := color.NRGBA{0, 0, 0, 255}
+	// Four readable dark horizontal text lines placed strictly above the 20% body cutoff
+	// (y < 144 on 720px height): ~4,160 dark px out of 921,600 (dom ~99.55%, std ~17).
+	for _, y := range []int{28, 54, 80, 106} {
+		fillRect(img, 60, y, 580, y+2, ink)
+	}
+	return encodeTestWebP(t, img)
+}
+
 func makeMinimalistText1280x720WebP(t *testing.T) []byte {
 	t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, 1280, 720))
@@ -276,8 +290,16 @@ func TestAnalyzeScreenshotFixtures(t *testing.T) {
 				if err != nil || cfg.Width != tc.w || cfg.Height != tc.h {
 					t.Fatalf("DecodeConfig = (%dx%d, %v), want (%dx%d, nil)", cfg.Width, cfg.Height, err, tc.w, tc.h)
 				}
-				if got := AnalyzeScreenshot(hdr); got.Quality != EvidenceDecodeError {
+				decodeCalled := false
+				got := analyzeScreenshotWithDecoder(hdr, func(r io.Reader) (image.Image, error) {
+					decodeCalled = true
+					return webp.Decode(r)
+				})
+				if got.Quality != EvidenceDecodeError {
 					t.Fatalf("AnalyzeScreenshot(%dx%d) = %q, want %q", tc.w, tc.h, got.Quality, EvidenceDecodeError)
+				}
+				if decodeCalled {
+					t.Fatalf("full webp.Decode was invoked for oversized %dx%d header; pre-decode guard failed", tc.w, tc.h)
 				}
 			})
 		}
@@ -335,6 +357,34 @@ func TestAnalyzeScreenshotFixtures(t *testing.T) {
 			ContentType:       "text/html; charset=utf-8",
 			BodyBytes:         2400,
 			VisibleTextSample: strings.Repeat("All API endpoints and background job queues are operational with normal latency across all regions. ", 3),
+			ScreenshotBytes:   webpBytes,
+		})
+		if res.Verdict != VerdictPass || res.EvidenceQuality != EvidenceVerified {
+			t.Fatalf("Engine.Evaluate = (%q, %q, %q), want (pass, verified)", res.Verdict, res.Reason, res.EvidenceQuality)
+		}
+	})
+
+	t.Run("verified on minimalist 1280x720 white page with 4 readable lines above 20% body cutoff", func(t *testing.T) {
+		webpBytes := makeMinimalistTopText1280x720WebP(t)
+		stats := AnalyzeScreenshot(webpBytes)
+		if stats.Quality != EvidenceVerified {
+			t.Fatalf("Quality = %q, want %q (stats=%+v)", stats.Quality, EvidenceVerified, stats)
+		}
+		if stats.LuminanceStdDev < 14.0 || stats.LuminanceStdDev > 22.0 {
+			t.Errorf("LuminanceStdDev = %.2f, expected ~17", stats.LuminanceStdDev)
+		}
+		if stats.DominantBucketFrac < 0.99 || stats.DominantBucketFrac > 0.999 {
+			t.Errorf("DominantBucketFrac = %.4f, expected ~0.9955", stats.DominantBucketFrac)
+		}
+
+		res := NewEngine(nil).Evaluate(context.Background(), Input{
+			TargetURL:         "https://notes.example.com/v2.1",
+			FinalURL:          "https://notes.example.com/v2.1",
+			HTTPStatus:        200,
+			Title:             "Release Notes v2.1",
+			ContentType:       "text/html; charset=utf-8",
+			BodyBytes:         2200,
+			VisibleTextSample: strings.Repeat("Release v2.1 fixes scheduler drift and adds streaming metrics export. ", 4),
 			ScreenshotBytes:   webpBytes,
 		})
 		if res.Verdict != VerdictPass || res.EvidenceQuality != EvidenceVerified {
