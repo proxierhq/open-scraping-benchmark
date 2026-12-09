@@ -490,11 +490,19 @@ fn decode_html_entity(entity: &str) -> Option<char> {
         .or_else(|| entity.strip_prefix("#X"))
     {
         let code = u32::from_str_radix(hex, 16).ok()?;
-        return char::from_u32(code);
+        return if code == 0 {
+            Some('\u{FFFD}')
+        } else {
+            char::from_u32(code)
+        };
     }
     if let Some(dec) = entity.strip_prefix('#') {
         let code = dec.parse::<u32>().ok()?;
-        return char::from_u32(code);
+        return if code == 0 {
+            Some('\u{FFFD}')
+        } else {
+            char::from_u32(code)
+        };
     }
     match entity {
         "amp" => Some('&'),
@@ -556,6 +564,7 @@ impl NormalizedCollector {
     }
 
     fn push_char(&mut self, ch: char) {
+        let ch = if ch == '\0' { '\u{FFFD}' } else { ch };
         if ch.is_whitespace() {
             self.push_space();
             return;
@@ -1636,6 +1645,16 @@ mod tests {
         let (title, text) = extract_html_metadata(&html, 4000);
         assert_eq!(title, "Real Title");
         assert_eq!(text, "Actual content");
+    }
+
+    #[test]
+    fn test_nul_characters_and_zero_entities_replaced_with_replacement_char() {
+        let html = "<html><head><title>Bad\0Title&#0;Hex&#x0;</title></head><body>Body\0&#0;&#x00;Text</body></html>";
+        let (title, text) = extract_html_metadata(html, 4000);
+        assert!(!title.contains('\0'), "title must not contain NUL: {title:?}");
+        assert!(!text.contains('\0'), "text must not contain NUL: {text:?}");
+        assert_eq!(title, "Bad\u{FFFD}Title\u{FFFD}Hex\u{FFFD}");
+        assert_eq!(text, "Body\u{FFFD}\u{FFFD}\u{FFFD}Text");
     }
 
     #[test]
