@@ -205,9 +205,9 @@ fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
     }
     let parsed = Url::parse(cleaned)
         .map_err(|err| format!("invalid proxy_url: {err}"))?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
+    let scheme = parsed.scheme();
     if !matches!(
-        scheme.as_str(),
+        scheme,
         "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
     ) {
         return Err(format!("invalid proxy_url: unsupported scheme {scheme:?}"));
@@ -215,7 +215,9 @@ fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
     if parsed.host_str().map(str::is_empty).unwrap_or(true) {
         return Err("invalid proxy_url: missing host".to_string());
     }
-    Ok(Some(cleaned.to_string()))
+    // Return the canonicalized URL (lowercase scheme) so wreq's scheme matcher
+    // never drops mixed-case/uppercase SOCKS or HTTP proxy URLs and fails open.
+    Ok(Some(parsed.to_string()))
 }
 
 fn scrub_proxy_credentials(text: &str, proxy_url: &str) -> String {
@@ -239,37 +241,37 @@ fn scrub_proxy_credentials(text: &str, proxy_url: &str) -> String {
 
     let mut candidates: BTreeSet<String> = BTreeSet::new();
 
+    let mut add_secret = |val: String| {
+        if !val.is_empty() {
+            let collapsed = collapse_whitespace(&val);
+            candidates.insert(val);
+            if !collapsed.is_empty() {
+                candidates.insert(collapsed);
+            }
+        }
+    };
+
     if let Some((_, after_scheme)) = cleaned_proxy.split_once("://") {
         let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            if !userinfo.is_empty() {
-                candidates.insert(userinfo.to_string());
-                candidates.insert(percent_decode_str(userinfo).decode_utf8_lossy().into_owned());
-            }
+            add_secret(userinfo.to_string());
+            add_secret(percent_decode_str(userinfo).decode_utf8_lossy().into_owned());
             if let Some((raw_u, raw_p)) = userinfo.split_once(':') {
-                if !raw_u.is_empty() {
-                    candidates.insert(raw_u.to_string());
-                    candidates.insert(percent_decode_str(raw_u).decode_utf8_lossy().into_owned());
-                }
-                if !raw_p.is_empty() {
-                    candidates.insert(raw_p.to_string());
-                    candidates.insert(percent_decode_str(raw_p).decode_utf8_lossy().into_owned());
-                }
+                add_secret(raw_u.to_string());
+                add_secret(percent_decode_str(raw_u).decode_utf8_lossy().into_owned());
+                add_secret(raw_p.to_string());
+                add_secret(percent_decode_str(raw_p).decode_utf8_lossy().into_owned());
             }
         }
     }
 
     if let Ok(parsed) = Url::parse(cleaned_proxy) {
         let user = parsed.username();
-        if !user.is_empty() {
-            candidates.insert(user.to_string());
-            candidates.insert(percent_decode_str(user).decode_utf8_lossy().into_owned());
-        }
+        add_secret(user.to_string());
+        add_secret(percent_decode_str(user).decode_utf8_lossy().into_owned());
         if let Some(pass) = parsed.password() {
-            if !pass.is_empty() {
-                candidates.insert(pass.to_string());
-                candidates.insert(percent_decode_str(pass).decode_utf8_lossy().into_owned());
-            }
+            add_secret(pass.to_string());
+            add_secret(percent_decode_str(pass).decode_utf8_lossy().into_owned());
         }
     }
 
@@ -309,7 +311,10 @@ fn filter_headers_subset(headers: &HeaderMap, proxy_url: &str) -> BTreeMap<Strin
                 .map(|&b| char::from(b))
                 .collect::<String>(),
         };
-        let collapsed = collapse_whitespace(&raw_str);
+        // Scrub proxy credentials BEFORE collapsing whitespace so secrets
+        // containing consecutive spaces cannot survive in normalized form.
+        let scrubbed_raw = scrub_proxy_credentials(&raw_str, proxy_url);
+        let collapsed = collapse_whitespace(&scrubbed_raw);
         if collapsed.is_empty() {
             continue;
         }
@@ -357,19 +362,18 @@ fn extract_html_metadata(html_text: &str, max_text_chars: usize) -> (String, Str
 
     let mut title_parts: Vec<String> = Vec::new();
     let mut title_len: usize = 0;
+    let mut saw_title = false;
     let mut text_parts: Vec<String> = Vec::new();
     let mut text_len: usize = 0;
 
-    fn walk(
-        node: ego_tree::NodeRef<'_, Node>,
-        ignored_depth: usize,
-        in_title: bool,
-        max_chars: usize,
-        title_parts: &mut Vec<String>,
-        title_len: &mut usize,
-        text_parts: &mut Vec<String>,
-        text_len: &mut usize,
-    ) {
+    // Iterative DFS traversal avoids stack overflow on adversarially nested HTML.
+    let mut stack: Vec<(ego_tree::NodeRef<'_, Node>, usize, bool)> =
+        vec![(document.tree.root(), 0, false)];
+
+    while let Some((node, ignored_depth, in_title)) = stack.pop() {
+        if saw_title && !in_title && text_len >= max_chars * 2 {
+            break;
+        }
         match node.value() {
             Node::Element(el) => {
                 let tag = el.name().to_ascii_lowercase();
@@ -378,71 +382,46 @@ fn extract_html_metadata(html_text: &str, max_text_chars: usize) -> (String, Str
                 } else {
                     ignored_depth
                 };
-                let next_in_title = if next_ignored == 0 && tag == "title" {
+                if next_ignored > 0 {
+                    continue;
+                }
+                let next_in_title = if tag == "title" {
+                    saw_title = true;
                     true
                 } else {
                     in_title
                 };
-                for child in node.children() {
-                    walk(
-                        child,
-                        next_ignored,
-                        next_in_title,
-                        max_chars,
-                        title_parts,
-                        title_len,
-                        text_parts,
-                        text_len,
-                    );
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push((child, next_ignored, next_in_title));
                 }
             }
             Node::Text(text) => {
                 if ignored_depth > 0 {
-                    return;
+                    continue;
                 }
                 let s: &str = text.as_ref();
                 if s.is_empty() {
-                    return;
+                    continue;
                 }
                 if in_title {
-                    if *title_len < MAX_TITLE_CHARS * 2 {
-                        *title_len += s.chars().count();
+                    if title_len < MAX_TITLE_CHARS * 2 {
+                        title_len += s.chars().count();
                         title_parts.push(s.to_string());
                     }
-                    return;
-                }
-                if *text_len < max_chars * 2 {
-                    *text_len += s.chars().count();
+                } else if text_len < max_chars * 2 {
+                    text_len += s.chars().count();
                     text_parts.push(s.to_string());
                 }
             }
             _ => {
-                for child in node.children() {
-                    walk(
-                        child,
-                        ignored_depth,
-                        in_title,
-                        max_chars,
-                        title_parts,
-                        title_len,
-                        text_parts,
-                        text_len,
-                    );
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push((child, ignored_depth, in_title));
                 }
             }
         }
     }
-
-    walk(
-        document.tree.root(),
-        0,
-        false,
-        max_chars,
-        &mut title_parts,
-        &mut title_len,
-        &mut text_parts,
-        &mut text_len,
-    );
 
     let title = truncate_chars(&collapse_whitespace(&title_parts.concat()), MAX_TITLE_CHARS);
     let visible_text = truncate_chars(&collapse_whitespace(&text_parts.join(" ")), max_chars);
@@ -606,6 +585,8 @@ fn classify_wreq_error(err: &wreq::Error, msg_lower: &str) -> &'static str {
 }
 
 async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) -> ScrapeOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+
     let validated_proxy = match validate_proxy_url(proxy_url) {
         Ok(p) => p,
         Err(err) => {
@@ -623,25 +604,55 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
         }
     };
 
-    let mut builder = Client::builder()
-        .emulation(Emulation::Chrome149)
-        .no_proxy()
-        .cookie_store(true)
-        .gzip(true)
-        .brotli(true)
-        .zstd(true)
-        .deflate(true)
-        .redirect(redirect::Policy::limited(MAX_REDIRECT_HOPS))
-        .connect_timeout(timeout)
-        .timeout(timeout);
+    let attempt_fut = async {
+        let mut builder = Client::builder()
+            .emulation(Emulation::Chrome149)
+            .no_proxy()
+            .cookie_store(true)
+            .gzip(true)
+            .brotli(true)
+            .zstd(true)
+            .deflate(true)
+            .redirect(redirect::Policy::limited(MAX_REDIRECT_HOPS))
+            .connect_timeout(timeout)
+            .timeout(timeout);
 
-    if let Some(ref p_url) = validated_proxy {
-        match Proxy::all(p_url) {
-            Ok(proxy) => {
-                builder = builder.proxy(proxy);
+        if let Some(ref p_url) = validated_proxy {
+            match Proxy::all(p_url) {
+                Ok(proxy) => {
+                    builder = builder.proxy(proxy);
+                }
+                Err(err) => {
+                    let raw_msg = format_error_chain(&err);
+                    return ScrapeOutcome {
+                        http_status: 0,
+                        final_url: scrub_proxy_credentials(target_url, proxy_url),
+                        title: String::new(),
+                        content_type: String::new(),
+                        body_bytes: 0,
+                        visible_text_sample: String::new(),
+                        headers_subset: BTreeMap::new(),
+                        error_kind: "proxy_error".to_string(),
+                        error_message: scrub_proxy_credentials(
+                            &format!("proxy configuration failed: {raw_msg}"),
+                            proxy_url,
+                        ),
+                    };
+                }
             }
+        }
+
+        let client = match builder.build() {
+            Ok(c) => c,
             Err(err) => {
                 let raw_msg = format_error_chain(&err);
+                let kind = if validated_proxy.is_some()
+                    && raw_msg.to_ascii_lowercase().contains("proxy")
+                {
+                    "proxy_error"
+                } else {
+                    "scrape_error"
+                };
                 return ScrapeOutcome {
                     http_status: 0,
                     final_url: scrub_proxy_credentials(target_url, proxy_url),
@@ -650,27 +661,39 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                     body_bytes: 0,
                     visible_text_sample: String::new(),
                     headers_subset: BTreeMap::new(),
-                    error_kind: "proxy_error".to_string(),
+                    error_kind: kind.to_string(),
                     error_message: scrub_proxy_credentials(
-                        &format!("proxy configuration failed: {raw_msg}"),
+                        &format!("wreq client build failed: {raw_msg}"),
                         proxy_url,
                     ),
                 };
             }
-        }
-    }
+        };
 
-    let client = match builder.build() {
-        Ok(c) => c,
-        Err(err) => {
-            let raw_msg = format_error_chain(&err);
-            let kind = if validated_proxy.is_some()
-                && raw_msg.to_ascii_lowercase().contains("proxy")
-            {
-                "proxy_error"
-            } else {
-                "scrape_error"
-            };
+        let resp = match client.get(target_url).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                let raw_msg = format_error_chain(&err);
+                let msg_lower = raw_msg.to_ascii_lowercase();
+                let err_kind = classify_wreq_error(&err, &msg_lower);
+                return ScrapeOutcome {
+                    http_status: 0,
+                    final_url: scrub_proxy_credentials(target_url, proxy_url),
+                    title: String::new(),
+                    content_type: String::new(),
+                    body_bytes: 0,
+                    visible_text_sample: String::new(),
+                    headers_subset: BTreeMap::new(),
+                    error_kind: err_kind.to_string(),
+                    error_message: scrub_proxy_credentials(&raw_msg, proxy_url),
+                };
+            }
+        };
+
+        let status = resp.status().as_u16();
+        // Forwarding HTTP proxies return 407 as a normal HTTP response rather than a
+        // transport error; surface it as proxy_error so the runner classifies it accurately.
+        if validated_proxy.is_some() && status == 407 {
             return ScrapeOutcome {
                 http_status: 0,
                 final_url: scrub_proxy_credentials(target_url, proxy_url),
@@ -679,18 +702,11 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                 body_bytes: 0,
                 visible_text_sample: String::new(),
                 headers_subset: BTreeMap::new(),
-                error_kind: kind.to_string(),
-                error_message: scrub_proxy_credentials(
-                    &format!("wreq client build failed: {raw_msg}"),
-                    proxy_url,
-                ),
+                error_kind: "proxy_error".to_string(),
+                error_message: "proxy authentication required (HTTP 407)".to_string(),
             };
         }
-    };
 
-    let request_fut = async {
-        let resp = client.get(target_url).send().await?;
-        let status = resp.status().as_u16();
         let final_url = resp.uri().to_string();
         let mut headers_subset = filter_headers_subset(resp.headers(), proxy_url);
         let content_type = headers_subset
@@ -707,7 +723,25 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
         let mut body: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let raw_msg = format_error_chain(&err);
+                    let msg_lower = raw_msg.to_ascii_lowercase();
+                    let err_kind = classify_wreq_error(&err, &msg_lower);
+                    return ScrapeOutcome {
+                        http_status: 0,
+                        final_url: scrub_proxy_credentials(target_url, proxy_url),
+                        title: String::new(),
+                        content_type: String::new(),
+                        body_bytes: 0,
+                        visible_text_sample: String::new(),
+                        headers_subset: BTreeMap::new(),
+                        error_kind: err_kind.to_string(),
+                        error_message: scrub_proxy_credentials(&raw_msg, proxy_url),
+                    };
+                }
+            };
             let remaining = MAX_RESPONSE_BODY_BYTES.saturating_sub(body.len());
             if remaining == 0 {
                 break;
@@ -719,50 +753,55 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
             }
         }
 
-        Ok::<_, wreq::Error>((status, final_url, content_type, headers_subset, body))
+        let body_bytes = body.len();
+        let ct_for_parse = content_type.clone();
+        let (title, visible_text_sample) = match tokio::task::spawn_blocking(move || {
+            let html_text = decode_body_text(&body, &ct_for_parse);
+            extract_html_metadata(&html_text, DEFAULT_VISIBLE_TEXT_CHARS)
+        })
+        .await
+        {
+            Ok(meta) => meta,
+            Err(err) => {
+                return ScrapeOutcome {
+                    http_status: 0,
+                    final_url: scrub_proxy_credentials(target_url, proxy_url),
+                    title: String::new(),
+                    content_type: String::new(),
+                    body_bytes: 0,
+                    visible_text_sample: String::new(),
+                    headers_subset: BTreeMap::new(),
+                    error_kind: "scrape_error".to_string(),
+                    error_message: scrub_proxy_credentials(
+                        &format!("html metadata extraction failed: {err}"),
+                        proxy_url,
+                    ),
+                };
+            }
+        };
+
+        ScrapeOutcome {
+            http_status: status,
+            final_url: scrub_proxy_credentials(
+                if final_url.is_empty() {
+                    target_url
+                } else {
+                    &final_url
+                },
+                proxy_url,
+            ),
+            title,
+            content_type,
+            body_bytes,
+            visible_text_sample,
+            headers_subset,
+            error_kind: String::new(),
+            error_message: String::new(),
+        }
     };
 
-    match tokio::time::timeout(timeout, request_fut).await {
-        Ok(Ok((status, final_url, content_type, headers_subset, body))) => {
-            let body_bytes = body.len();
-            let html_text = decode_body_text(&body, &content_type);
-            let (title, visible_text_sample) =
-                extract_html_metadata(&html_text, DEFAULT_VISIBLE_TEXT_CHARS);
-            ScrapeOutcome {
-                http_status: status,
-                final_url: scrub_proxy_credentials(
-                    if final_url.is_empty() {
-                        target_url
-                    } else {
-                        &final_url
-                    },
-                    proxy_url,
-                ),
-                title,
-                content_type,
-                body_bytes,
-                visible_text_sample,
-                headers_subset,
-                error_kind: String::new(),
-                error_message: String::new(),
-            }
-        }
-        Ok(Err(err)) => {
-            let raw_msg = format_error_chain(&err);
-            let msg_lower = raw_msg.to_ascii_lowercase();
-            let err_kind = classify_wreq_error(&err, &msg_lower);
-            ScrapeOutcome {
-                http_status: 0,
-                final_url: scrub_proxy_credentials(target_url, proxy_url),
-                title: String::new(),
-                content_type: String::new(),
-                body_bytes: 0,
-                visible_text_sample: String::new(),
-                headers_subset: BTreeMap::new(),
-                error_kind: err_kind.to_string(),
-                error_message: scrub_proxy_credentials(&raw_msg, proxy_url),
-            }
-        }
+    match tokio::time::timeout_at(deadline, attempt_fut).await {
+        Ok(outcome) => outcome,
         Err(_) => ScrapeOutcome {
             http_status: 0,
             final_url: scrub_proxy_credentials(target_url, proxy_url),
@@ -1053,8 +1092,15 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
+        headers.insert(
+            "server",
+            "edge my  secret   pass node".parse().unwrap(),
+        );
 
-        let subset = filter_headers_subset(&headers, "http://alice:hunter2@proxy.local:8080");
+        let subset = filter_headers_subset(
+            &headers,
+            "http://alice:my%20%20secret%20%20%20pass@proxy.local:8080",
+        );
         assert_eq!(
             subset.get("content-type").map(String::as_str),
             Some("text/html; charset=utf-8")
@@ -1068,6 +1114,39 @@ mod tests {
         assert!(!subset.contains_key("set-cookie"));
         let loc = subset.get("location").unwrap();
         assert!(!loc.contains("alice") && !loc.contains("hunter2"));
+        let server = subset.get("server").unwrap();
+        assert!(
+            !server.contains("secret") && !server.contains("pass"),
+            "multi-space secret survived header normalization: {server}"
+        );
+    }
+
+    #[test]
+    fn test_extract_html_metadata_deeply_nested_html_does_not_overflow_stack() {
+        let depth = 15_000;
+        let mut html = String::with_capacity(depth * 11 + 64);
+        html.push_str("<html><head><title>Deep</title></head><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("leaf-text");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let (title, text) = extract_html_metadata(&html, 4000);
+        assert_eq!(title, "Deep");
+        assert!(text.contains("leaf-text"));
+    }
+
+    fn expected_pinned_wreq_version() -> String {
+        let cargo_toml = include_str!("../Cargo.toml");
+        let pat = Regex::new(r#"(?m)^wreq\s*=\s*\{[^}]*\bversion\s*=\s*"=?([^"]+)""#).unwrap();
+        pat.captures(cargo_toml)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .expect("pinned wreq version must exist in Cargo.toml")
     }
 
     #[tokio::test]
@@ -1088,7 +1167,7 @@ mod tests {
         assert_eq!(health["adapter"], "wreq");
         assert_eq!(health["supports_screenshots"], false);
         assert_eq!(health["tool_version"], WREQ_TOOL_VERSION);
-        assert_eq!(WREQ_TOOL_VERSION, "0.16.5");
+        assert_eq!(WREQ_TOOL_VERSION, expected_pinned_wreq_version());
 
         let scrape_resp = client
             .post(format!("http://{adapter_addr}/scrape"))
@@ -1317,5 +1396,102 @@ mod tests {
             saw_auth.load(Ordering::SeqCst),
             "proxy must receive decoded Basic auth header for percent-encoded credentials"
         );
+    }
+
+    #[tokio::test]
+    async fn test_uppercase_socks_proxy_never_falls_back_to_direct_egress() {
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_handler = Arc::clone(&direct_hits);
+
+        let target_app = Router::new().route(
+            "/secret",
+            get(move || {
+                let hits = Arc::clone(&direct_hits_handler);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "<html><body>direct-bypass</body></html>")
+                }
+            }),
+        );
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(target_listener, target_app).await.unwrap();
+        });
+
+        // Reserve and immediately close a local port so SOCKS5 connect is deterministically refused.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_proxy_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let adapter_addr = spawn_test_adapter(vec![PathBuf::from("/nonexistent/cgroup")]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        let resp = client
+            .post(format!("http://{adapter_addr}/scrape"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "url": format!("http://{target_addr}/secret"),
+                    "proxy_url": format!("SOCKS5://user:pass@{closed_proxy_addr}"),
+                    "timeout_ms": 3000
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let parsed: ScrapeResponse = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(parsed.http_status, 0);
+        assert!(
+            !parsed.error_kind.is_empty(),
+            "uppercase SOCKS5 proxy to unreachable port must fail"
+        );
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "uppercase SOCKS5 proxy must never fall back to direct egress"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_proxied_http_407_classified_as_proxy_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = proxy_listener.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let adapter_addr = spawn_test_adapter(vec![PathBuf::from("/nonexistent/cgroup")]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        let resp = client
+            .post(format!("http://{adapter_addr}/scrape"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "url": "http://example.invalid/protected",
+                    "proxy_url": format!("http://baduser:badpass@{proxy_addr}"),
+                    "timeout_ms": 5000
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let parsed: ScrapeResponse = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(parsed.http_status, 0);
+        assert_eq!(parsed.error_kind, "proxy_error");
+        assert!(!parsed.error_message.contains("baduser"));
+        assert!(!parsed.error_message.contains("badpass"));
     }
 }
