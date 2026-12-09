@@ -675,14 +675,27 @@ fn find_closing_raw_tag_span<F: FnMut() -> bool>(
     Ok((bytes.len(), bytes.len()))
 }
 
+#[derive(Clone, Copy)]
+enum TagAttrState {
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    QuotedAttrValue(u8),
+    UnquotedAttrValue,
+    SelfClosingStart,
+}
+
+/// Scans to the closing `>` of a tag using the HTML5 attribute tokenizer state machine,
+/// returning `(next_index, self_closing_flag)`.
 fn find_tag_end<F: FnMut() -> bool>(
     bytes: &[u8],
     start: usize,
     is_expired: &mut F,
-) -> Result<usize, DeadlineExceeded> {
+) -> Result<(usize, bool), DeadlineExceeded> {
     let mut i = start;
     let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
-    let mut quote: Option<u8> = None;
+    let mut state = TagAttrState::BeforeAttrName;
     while i < bytes.len() {
         if i >= next_check {
             if is_expired() {
@@ -691,16 +704,55 @@ fn find_tag_end<F: FnMut() -> bool>(
             next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
         }
         let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Ok(i + 1),
-            None => {}
+        match state {
+            TagAttrState::BeforeAttrName => match b {
+                b if b.is_ascii_whitespace() => {}
+                b'/' => state = TagAttrState::SelfClosingStart,
+                b'>' => return Ok((i + 1, false)),
+                _ => state = TagAttrState::AttrName,
+            },
+            TagAttrState::AttrName => match b {
+                b if b.is_ascii_whitespace() => state = TagAttrState::AfterAttrName,
+                b'=' => state = TagAttrState::BeforeAttrValue,
+                b'/' => state = TagAttrState::SelfClosingStart,
+                b'>' => return Ok((i + 1, false)),
+                _ => {}
+            },
+            TagAttrState::AfterAttrName => match b {
+                b if b.is_ascii_whitespace() => {}
+                b'=' => state = TagAttrState::BeforeAttrValue,
+                b'/' => state = TagAttrState::SelfClosingStart,
+                b'>' => return Ok((i + 1, false)),
+                _ => state = TagAttrState::AttrName,
+            },
+            TagAttrState::BeforeAttrValue => match b {
+                b if b.is_ascii_whitespace() => {}
+                b'"' | b'\'' => state = TagAttrState::QuotedAttrValue(b),
+                b'>' => return Ok((i + 1, false)),
+                _ => state = TagAttrState::UnquotedAttrValue,
+            },
+            TagAttrState::QuotedAttrValue(q) => {
+                if b == q {
+                    state = TagAttrState::BeforeAttrName;
+                }
+            }
+            TagAttrState::UnquotedAttrValue => match b {
+                b if b.is_ascii_whitespace() => state = TagAttrState::BeforeAttrName,
+                b'>' => return Ok((i + 1, false)),
+                _ => {}
+            },
+            TagAttrState::SelfClosingStart => {
+                if b == b'>' {
+                    return Ok((i + 1, true));
+                }
+                // Reconsume current byte in BeforeAttrName state.
+                state = TagAttrState::BeforeAttrName;
+                continue;
+            }
         }
         i += 1;
     }
-    Ok(bytes.len())
+    Ok((bytes.len(), false))
 }
 
 fn find_comment_end<F: FnMut() -> bool>(
@@ -793,7 +845,8 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             }
             // Declaration or processing instruction: <!...> or <?...>
             if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
-                i = find_tag_end(bytes, i + 2, is_expired)?;
+                let (next_i, _) = find_tag_end(bytes, i + 2, is_expired)?;
+                i = next_i;
                 continue;
             }
 
@@ -825,19 +878,12 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             }
 
             let tag_name = &html_text[name_start..name_end];
-            let tag_end = find_tag_end(bytes, name_end, is_expired)?;
+            let (tag_end, tag_self_closing) = find_tag_end(bytes, name_end, is_expired)?;
             // In HTML5, normal HTML elements (script/style/title/textarea/template/etc.)
-            // are never self-closing; only foreign elements such as <svg/> can self-close,
-            // and only when the trailing '/' is not part of an unquoted attribute value.
-            let foreign_self_closing = !is_end
-                && tag_name.eq_ignore_ascii_case("svg")
-                && tag_end >= 2
-                && bytes[tag_end - 1] == b'>'
-                && bytes[tag_end - 2] == b'/'
-                && (tag_end - 2 == name_end
-                    || bytes[tag_end - 3].is_ascii_whitespace()
-                    || bytes[tag_end - 3] == b'"'
-                    || bytes[tag_end - 3] == b'\'');
+            // are never self-closing; only foreign elements such as <svg/> honor the
+            // tokenizer's self-closing flag.
+            let foreign_self_closing =
+                !is_end && tag_self_closing && tag_name.eq_ignore_ascii_case("svg");
 
             if !is_end {
                 if matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
@@ -1721,6 +1767,18 @@ mod tests {
         let (title_tpl, text_tpl) = extract_html_metadata(html_tpl, 4000);
         assert_eq!(title_tpl, "Top Title");
         assert_eq!(text_tpl, "Preserved body");
+
+        // Self-closing <svg> with a valueless attribute closes immediately and preserves body,
+        // while an unquoted attribute ending in '/' does NOT self-close <svg>.
+        let html_svg_valueless =
+            "<!doctype html><html><body><svg data-icon/><main>Preserved body</main></body></html>";
+        let (_, text_svg_valueless) = extract_html_metadata(html_svg_valueless, 4000);
+        assert_eq!(text_svg_valueless, "Preserved body");
+
+        let html_svg_unquoted =
+            "<!doctype html><html><body><svg data-path=/icon/>ignored-svg</svg><main>After svg</main></body></html>";
+        let (_, text_svg_unquoted) = extract_html_metadata(html_svg_unquoted, 4000);
+        assert_eq!(text_svg_unquoted, "After svg");
     }
 
     #[test]
