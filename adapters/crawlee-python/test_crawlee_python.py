@@ -44,8 +44,18 @@ def _load_crawlee_python_module(fake_state: dict[str, Any]) -> types.ModuleType:
         def __init__(self, proxy_urls: list[str]) -> None:
             self.proxy_urls = proxy_urls
 
+    class FakeCrawleeRequest:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        @classmethod
+        def from_url(cls, url: str) -> "FakeCrawleeRequest":
+            if ":bad" in url:
+                raise ValueError(f"invalid URL: {url}")
+            return cls(url)
+
     class FakeRequestList:
-        def __init__(self, requests: list[str]) -> None:
+        def __init__(self, requests: list[Any]) -> None:
             self.requests = list(requests)
             fake_state["request_lists"].append(self)
 
@@ -144,7 +154,8 @@ def _load_crawlee_python_module(fake_state: dict[str, Any]) -> types.ModuleType:
                         global_seen_urls.add(u)
                         urls_to_crawl.append(u)
 
-            for url in urls_to_crawl:
+            for item in urls_to_crawl:
+                url = item.url if hasattr(item, "url") else str(item)
                 status = int(fake_state.get("next_status", 200))
                 title = str(fake_state.get("next_title", "Repeat Page"))
                 html = str(
@@ -166,6 +177,7 @@ def _load_crawlee_python_module(fake_state: dict[str, Any]) -> types.ModuleType:
                 await self.router.handler(ctx)
 
     crawlee_pkg = types.ModuleType("crawlee")
+    crawlee_pkg.Request = FakeCrawleeRequest  # type: ignore[attr-defined]
     cfg_mod = types.ModuleType("crawlee.configuration")
     cfg_mod.Configuration = FakeConfiguration  # type: ignore[attr-defined]
     crawlers_mod = types.ModuleType("crawlee.crawlers")
@@ -229,11 +241,11 @@ class CrawleePythonAdapterTests(unittest.TestCase):
         self.assertEqual(second.title, "Repeat Page")
         self.assertIn("Catalog", second.html)
 
-        # Each scrape must create a fresh ephemeral RequestList and never touch the global RequestQueue.
+        # Each scrape must create a fresh ephemeral RequestList with validated Request objects.
         self.assertEqual(len(state["request_lists"]), 2)
         self.assertIsNot(state["request_lists"][0], state["request_lists"][1])
-        self.assertEqual(state["request_lists"][0].requests, [target_url])
-        self.assertEqual(state["request_lists"][1].requests, [target_url])
+        self.assertEqual([r.url for r in state["request_lists"][0].requests], [target_url])
+        self.assertEqual([r.url for r in state["request_lists"][1].requests], [target_url])
         self.assertEqual(len(state["global_queue_urls"]), 0)
 
         for crawler in state["crawlers"]:
@@ -264,6 +276,14 @@ class CrawleePythonAdapterTests(unittest.TestCase):
         self.assertEqual(second.http_status, 403)
         self.assertEqual(second.title, "Access Denied")
         self.assertEqual(len(state["global_queue_urls"]), 0)
+
+    def test_malformed_url_raises_request_validation_error(self) -> None:
+        state: dict[str, Any] = {}
+        mod = _load_crawlee_python_module(state)
+
+        with self.assertRaisesRegex(ValueError, "invalid URL"):
+            mod.scrape(ScrapeRequest(url="http://localhost:bad/", timeout_ms=10000))
+        self.assertEqual(len(state["request_lists"]), 0)
 
 
 if __name__ == "__main__":

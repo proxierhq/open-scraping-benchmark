@@ -8,6 +8,7 @@ import os
 import time
 from typing import Any
 
+from crawlee import Request
 from crawlee.configuration import Configuration
 from crawlee.crawlers import (
     PlaywrightCrawler,
@@ -42,10 +43,11 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     config = Configuration(purge_on_start=False, memory_mbytes=memory_mbytes)
     storage_client = MemoryStorageClient()
     event_manager = LocalEventManager.from_config(config)
-    # Use an ephemeral per-scrape RequestList rather than Crawlee's globally cached
-    # default RequestQueue so repeat URLs across consecutive Daily Runs or Live
-    # Tests are never deduplicated and queue state never accumulates over time.
-    request_manager = RequestList([req.url])
+    # Validate the URL eagerly via Request.from_url() before handing it to an
+    # ephemeral per-scrape RequestList (which silently skips invalid string URLs),
+    # so repeat URLs are never deduplicated, malformed URLs fail immediately with
+    # Crawlee's validation error, and queue state never accumulates over time.
+    request_manager = RequestList([Request.from_url(req.url)])
     statistics = Statistics.with_default_state(
         persistence_enabled=False,
         save_error_snapshots=False,
