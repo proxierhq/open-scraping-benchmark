@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,6 +29,7 @@ import (
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
 	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
 	"github.com/proxierhq/open-scraping-benchmark/internal/seed"
+	"github.com/proxierhq/open-scraping-benchmark/migrations"
 )
 
 // openDisposableTestPool creates a uniquely named disposable Postgres database
@@ -1478,4 +1481,204 @@ func makeTestWebP() []byte {
 	copy(buf[8:12], "WEBP")
 	copy(buf[12:], payload)
 	return buf
+}
+
+func TestMigration0010PurgeCrawleePython(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+
+	// Build a pre-0010 migration FS containing 0001..0009 so we can populate historical
+	// crawlee-python data before applying 0010_purge_crawlee_python.sql.
+	pre0010 := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("read migrations.FS: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") || entry.Name() >= "0010_" {
+			continue
+		}
+		data, readErr := fs.ReadFile(migrations.FS, entry.Name())
+		if readErr != nil {
+			t.Fatalf("read %s: %v", entry.Name(), readErr)
+		}
+		pre0010[entry.Name()] = &fstest.MapFile{Data: data}
+	}
+	if _, err := db.MigrateFS(ctx, pool, pre0010); err != nil {
+		t.Fatalf("apply pre-0010 migrations: %v", err)
+	}
+
+	// Seed retired crawlee-python alongside an active contender (playwright).
+	for _, row := range []struct {
+		slug, name, lang string
+	}{
+		{"crawlee-python", "Crawlee (Python)", "python"},
+		{"playwright", "Playwright", "node"},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO bench.contenders
+				(slug, display_name, kind, language, default_mode, headed, supports_screenshots, memory_scope, license, repo_url, enabled, live_test_enabled)
+			VALUES ($1, $2, 'browser', $3, 'default', FALSE, TRUE, 'container_cgroup', 'Apache-2.0', 'https://example.com/' || $1, TRUE, TRUE)
+		`, row.slug, row.name, row.lang); err != nil {
+			t.Fatalf("insert contender %s: %v", row.slug, err)
+		}
+	}
+
+	const (
+		runID            = "11111111-1111-4111-8111-111111111111"
+		cpScreenshot     = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		pwScreenshot     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		sharedScreenshot = "cccccccccccccccccccccccccccccccc"
+	)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.runs (id, run_type, status, runner_location, judge_mode, roster_slugs, started_at, completed_at)
+		VALUES ($1, 'live', 'completed', 'UK (London)', 'none', ARRAY['crawlee-python', 'playwright'], NOW() - INTERVAL '1 hour', NOW())
+	`, runID); err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+
+	var cpAttemptID, pwAttemptID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO bench.attempts
+			(run_id, contender_slug, target_url, verdict, verdict_source, http_status, timing_ms, peak_memory_mb, memory_scope, screenshot_id)
+		VALUES ($1, 'crawlee-python', 'https://example.com/page', 'pass', 'tier1', 200, 1200, 180.5, 'container_cgroup', $2)
+		RETURNING id
+	`, runID, cpScreenshot).Scan(&cpAttemptID); err != nil {
+		t.Fatalf("insert crawlee-python attempt: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.attempts
+			(run_id, contender_slug, target_url, verdict, verdict_source, http_status, timing_ms, peak_memory_mb, memory_scope, screenshot_id)
+		VALUES ($1, 'crawlee-python', 'https://example.com/shared', 'pass', 'tier1', 200, 1100, 175.0, 'container_cgroup', $2)
+	`, runID, sharedScreenshot); err != nil {
+		t.Fatalf("insert crawlee-python shared attempt: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO bench.attempts
+			(run_id, contender_slug, target_url, verdict, verdict_source, http_status, timing_ms, peak_memory_mb, memory_scope, screenshot_id)
+		VALUES ($1, 'playwright', 'https://example.com/page', 'pass', 'tier1', 200, 900, 210.0, 'container_cgroup', $2)
+		RETURNING id
+	`, runID, pwScreenshot).Scan(&pwAttemptID); err != nil {
+		t.Fatalf("insert playwright attempt: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.attempts
+			(run_id, contender_slug, target_url, verdict, verdict_source, http_status, timing_ms, peak_memory_mb, memory_scope, screenshot_id)
+		VALUES ($1, 'playwright', 'https://example.com/shared', 'pass', 'tier1', 200, 950, 215.0, 'container_cgroup', $2)
+	`, runID, sharedScreenshot); err != nil {
+		t.Fatalf("insert playwright shared attempt: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.run_contender_rollups
+			(run_id, contender_slug, total_attempts, pass_count, blocked_count, error_count, success_rate, latency_p50_ms, latency_p95_ms, memory_p50_mb, memory_p95_mb)
+		VALUES
+			($1, 'crawlee-python', 2, 2, 0, 0, 1.0, 1150, 1200, 177.5, 180.5),
+			($1, 'playwright', 2, 2, 0, 0, 1.0, 925, 950, 212.5, 215.0)
+	`, runID); err != nil {
+		t.Fatalf("insert rollups: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.flagged_verdicts (attempt_id, reason, status)
+		VALUES ($1, 'false_negative', 'open'), ($2, 'false_positive', 'open')
+	`, cpAttemptID, pwAttemptID); err != nil {
+		t.Fatalf("insert flagged verdicts: %v", err)
+	}
+
+	// Apply full migrations (including 0010_purge_crawlee_python.sql).
+	applied, err := db.Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("db.Migrate (0010): %v", err)
+	}
+	if applied < 1 {
+		t.Fatalf("applied migrations = %d, want >= 1", applied)
+	}
+
+	// Re-execute 0010 SQL directly to confirm full idempotency.
+	sql0010, err := fs.ReadFile(migrations.FS, "0010_purge_crawlee_python.sql")
+	if err != nil {
+		t.Fatalf("read 0010_purge_crawlee_python.sql: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sql0010)); err != nil {
+		t.Fatalf("re-execute 0010_purge_crawlee_python.sql: %v", err)
+	}
+
+	var count int
+	for _, check := range []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"contenders crawlee-python", `SELECT COUNT(*) FROM bench.contenders WHERE slug = 'crawlee-python'`, 0},
+		{"attempts crawlee-python", `SELECT COUNT(*) FROM bench.attempts WHERE contender_slug = 'crawlee-python'`, 0},
+		{"rollups crawlee-python", `SELECT COUNT(*) FROM bench.run_contender_rollups WHERE contender_slug = 'crawlee-python'`, 0},
+		{"flagged crawlee-python", `SELECT COUNT(*) FROM bench.flagged_verdicts WHERE attempt_id = ` + fmt.Sprintf("%d", cpAttemptID), 0},
+		{"contenders playwright preserved", `SELECT COUNT(*) FROM bench.contenders WHERE slug = 'playwright'`, 1},
+		{"attempts playwright preserved", `SELECT COUNT(*) FROM bench.attempts WHERE contender_slug = 'playwright'`, 2},
+		{"rollups playwright preserved", `SELECT COUNT(*) FROM bench.run_contender_rollups WHERE contender_slug = 'playwright'`, 1},
+		{"flagged playwright preserved", `SELECT COUNT(*) FROM bench.flagged_verdicts WHERE attempt_id = ` + fmt.Sprintf("%d", pwAttemptID), 1},
+	} {
+		if err := pool.QueryRow(ctx, check.query).Scan(&count); err != nil {
+			t.Fatalf("%s query failed: %v", check.name, err)
+		}
+		if count != check.want {
+			t.Errorf("%s = %d, want %d", check.name, count, check.want)
+		}
+	}
+
+	var roster []string
+	if err := pool.QueryRow(ctx, `SELECT roster_slugs FROM bench.runs WHERE id = $1`, runID).Scan(&roster); err != nil {
+		t.Fatalf("query roster_slugs: %v", err)
+	}
+	if !slices.Equal(roster, []string{"playwright"}) {
+		t.Errorf("roster_slugs = %v, want [playwright]", roster)
+	}
+
+	// Assert directly against bench.pending_screenshot_deletions (not only via
+	// ListPendingDeletions, which filters live attempts) that ONLY the unshared
+	// crawlee-python screenshot was staged and the shared screenshot was NOT queued.
+	rawPendingRows, err := pool.Query(ctx, `SELECT screenshot_id FROM bench.pending_screenshot_deletions ORDER BY screenshot_id`)
+	if err != nil {
+		t.Fatalf("query bench.pending_screenshot_deletions: %v", err)
+	}
+	var rawPending []string
+	for rawPendingRows.Next() {
+		var sid string
+		if err := rawPendingRows.Scan(&sid); err != nil {
+			t.Fatalf("scan pending_screenshot_deletions: %v", err)
+		}
+		rawPending = append(rawPending, sid)
+	}
+	rawPendingRows.Close()
+	if err := rawPendingRows.Err(); err != nil {
+		t.Fatalf("iterate pending_screenshot_deletions: %v", err)
+	}
+	if !slices.Equal(rawPending, []string{cpScreenshot}) {
+		t.Errorf("raw bench.pending_screenshot_deletions = %v, want [%s]", rawPending, cpScreenshot)
+	}
+
+	var sharedRefCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.attempts WHERE contender_slug = 'playwright' AND screenshot_id = $1`, sharedScreenshot).Scan(&sharedRefCount); err != nil {
+		t.Fatalf("query playwright shared screenshot reference: %v", err)
+	}
+	if sharedRefCount != 1 {
+		t.Errorf("playwright shared screenshot count = %d, want 1", sharedRefCount)
+	}
+
+	store := db.NewStore(pool)
+	pending, err := store.ListPendingDeletions(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListPendingDeletions: %v", err)
+	}
+	if !slices.Equal(pending, []string{cpScreenshot}) {
+		t.Errorf("pending screenshot deletions = %v, want [%s]", pending, cpScreenshot)
+	}
 }
