@@ -853,19 +853,26 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             let is_end = i + 1 < len && bytes[i + 1] == b'/';
             let name_start = if is_end { i + 2 } else { i + 1 };
             let mut name_end = name_start;
-            let mut name_next_check = name_start + DEADLINE_CHECK_STRIDE_BYTES;
-            while name_end < len
-                && (bytes[name_end].is_ascii_alphanumeric()
-                    || bytes[name_end] == b'-'
-                    || bytes[name_end] == b':')
-            {
-                if name_end >= name_next_check {
-                    if is_expired() {
-                        return Err(DeadlineExceeded);
-                    }
-                    name_next_check = name_end + DEADLINE_CHECK_STRIDE_BYTES;
-                }
+            // Per HTML5 tag-open / tag-name states, a tag name starts with an ASCII
+            // letter and continues until ASCII whitespace, '/', or '>' (so custom
+            // elements like <style_theme-banner> or <svg_icon-panel> are never
+            // truncated to <style> or <svg>).
+            if name_start < len && bytes[name_start].is_ascii_alphabetic() {
                 name_end += 1;
+                let mut name_next_check = name_start + DEADLINE_CHECK_STRIDE_BYTES;
+                while name_end < len
+                    && !bytes[name_end].is_ascii_whitespace()
+                    && bytes[name_end] != b'/'
+                    && bytes[name_end] != b'>'
+                {
+                    if name_end >= name_next_check {
+                        if is_expired() {
+                            return Err(DeadlineExceeded);
+                        }
+                        name_next_check = name_end + DEADLINE_CHECK_STRIDE_BYTES;
+                    }
+                    name_end += 1;
+                }
             }
 
             // Stray '<' not starting a tag name -> treat as text.
@@ -1779,6 +1786,12 @@ mod tests {
             "<!doctype html><html><body><svg data-path=/icon/>ignored-svg</svg><main>After svg</main></body></html>";
         let (_, text_svg_unquoted) = extract_html_metadata(html_svg_unquoted, 4000);
         assert_eq!(text_svg_unquoted, "After svg");
+
+        // Custom elements sharing a raw/foreign tag prefix must not trigger <style>/<svg> skipping.
+        let html_custom =
+            "<!doctype html><html><body><style_theme-banner>Banner</style_theme-banner><svg_icon-panel>Icon</svg_icon-panel><main>Article</main></body></html>";
+        let (_, text_custom) = extract_html_metadata(html_custom, 4000);
+        assert_eq!(text_custom, "Banner Icon Article");
     }
 
     #[test]
