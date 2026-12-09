@@ -528,44 +528,103 @@ fn decode_html_entity(entity: &str) -> Option<char> {
     }
 }
 
-fn unescape_html_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let max_end = (i + 16).min(bytes.len());
-            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
-                let entity = &input[i + 1..i + 1 + rel_semi];
-                if let Some(ch) = decode_html_entity(entity) {
-                    out.push(ch);
-                    i += rel_semi + 2;
-                    continue;
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+struct NormalizedCollector {
+    buf: String,
+    char_count: usize,
+    max_chars: usize,
+    pending_space: bool,
 }
 
-fn find_closing_raw_tag(
+impl NormalizedCollector {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            buf: String::new(),
+            char_count: 0,
+            max_chars: max_chars.max(1),
+            pending_space: false,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.char_count >= self.max_chars
+    }
+
+    fn push_space(&mut self) {
+        if !self.buf.is_empty() {
+            self.pending_space = true;
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if ch.is_whitespace() {
+            self.push_space();
+            return;
+        }
+        if self.char_count >= self.max_chars {
+            return;
+        }
+        if self.pending_space {
+            self.buf.push(' ');
+            self.char_count += 1;
+            self.pending_space = false;
+            if self.char_count >= self.max_chars {
+                return;
+            }
+        }
+        self.buf.push(ch);
+        self.char_count += 1;
+    }
+
+    fn push_html_text<F: FnMut() -> bool>(
+        &mut self,
+        input: &str,
+        is_expired: &mut F,
+    ) -> Result<(), DeadlineExceeded> {
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        let mut next_check = DEADLINE_CHECK_STRIDE_BYTES;
+        while i < bytes.len() && !self.is_full() {
+            if i >= next_check {
+                if is_expired() {
+                    return Err(DeadlineExceeded);
+                }
+                next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+            }
+            if bytes[i] == b'&' {
+                let max_end = (i + 16).min(bytes.len());
+                if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
+                    let entity = &input[i + 1..i + 1 + rel_semi];
+                    if let Some(ch) = decode_html_entity(entity) {
+                        self.push_char(ch);
+                        i += rel_semi + 2;
+                        continue;
+                    }
+                }
+            }
+            let ch = input[i..].chars().next().unwrap();
+            self.push_char(ch);
+            i += ch.len_utf8();
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> String {
+        self.buf
+    }
+}
+
+fn find_closing_raw_tag<F: FnMut() -> bool>(
     bytes: &[u8],
     start: usize,
     tag: &str,
-    deadline: tokio::time::Instant,
+    is_expired: &mut F,
 ) -> Result<usize, DeadlineExceeded> {
     let tag_bytes = tag.as_bytes();
     let mut i = start;
     let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
     while i + 2 + tag_bytes.len() <= bytes.len() {
         if i >= next_check {
-            if tokio::time::Instant::now() >= deadline {
+            if is_expired() {
                 return Err(DeadlineExceeded);
             }
             next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
@@ -581,7 +640,14 @@ fn find_closing_raw_tag(
                 || bytes[after].is_ascii_whitespace()
             {
                 let mut end = after;
+                let mut end_next_check = after + DEADLINE_CHECK_STRIDE_BYTES;
                 while end < bytes.len() && bytes[end] != b'>' {
+                    if end >= end_next_check {
+                        if is_expired() {
+                            return Err(DeadlineExceeded);
+                        }
+                        end_next_check = end + DEADLINE_CHECK_STRIDE_BYTES;
+                    }
                     end += 1;
                 }
                 return Ok(if end < bytes.len() { end + 1 } else { bytes.len() });
@@ -592,17 +658,17 @@ fn find_closing_raw_tag(
     Ok(bytes.len())
 }
 
-fn find_tag_end(
+fn find_tag_end<F: FnMut() -> bool>(
     bytes: &[u8],
     start: usize,
-    deadline: tokio::time::Instant,
+    is_expired: &mut F,
 ) -> Result<usize, DeadlineExceeded> {
     let mut i = start;
     let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         if i >= next_check {
-            if tokio::time::Instant::now() >= deadline {
+            if is_expired() {
                 return Err(DeadlineExceeded);
             }
             next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
@@ -620,16 +686,16 @@ fn find_tag_end(
     Ok(bytes.len())
 }
 
-fn find_comment_end(
+fn find_comment_end<F: FnMut() -> bool>(
     bytes: &[u8],
     start: usize,
-    deadline: tokio::time::Instant,
+    is_expired: &mut F,
 ) -> Result<usize, DeadlineExceeded> {
     let mut i = start;
     let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
     while i + 2 < bytes.len() {
         if i >= next_check {
-            if tokio::time::Instant::now() >= deadline {
+            if is_expired() {
                 return Err(DeadlineExceeded);
             }
             next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
@@ -642,29 +708,45 @@ fn find_comment_end(
     Ok(bytes.len())
 }
 
+fn find_next_lt<F: FnMut() -> bool>(
+    bytes: &[u8],
+    start: usize,
+    is_expired: &mut F,
+) -> Result<usize, DeadlineExceeded> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        let end = (pos + DEADLINE_CHECK_STRIDE_BYTES).min(bytes.len());
+        if let Some(rel) = bytes[pos..end].iter().position(|&b| b == b'<') {
+            return Ok(pos + rel);
+        }
+        pos = end;
+        if pos < bytes.len() && is_expired() {
+            return Err(DeadlineExceeded);
+        }
+    }
+    Ok(bytes.len())
+}
+
 /// Streaming, O(1)-stack, deadline-checked HTML `<title>` and visible text extractor.
 /// Runs synchronously on the attempt's own task so parsing can NEVER outlive the
 /// scrape deadline or overlap with the next request after returning.
-fn extract_html_metadata_with_deadline(
+fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
     html_text: &str,
     max_text_chars: usize,
-    deadline: tokio::time::Instant,
+    is_expired: &mut F,
 ) -> Result<(String, String), DeadlineExceeded> {
-    if tokio::time::Instant::now() >= deadline {
+    if is_expired() {
         return Err(DeadlineExceeded);
     }
     if html_text.is_empty() {
         return Ok((String::new(), String::new()));
     }
 
-    let max_chars = max_text_chars.max(1);
-    let title_budget = MAX_TITLE_CHARS * 4;
-    let text_budget = max_chars * 4;
     let bytes = html_text.as_bytes();
     let len = bytes.len();
 
-    let mut title_raw = String::new();
-    let mut text_raw = String::new();
+    let mut title = NormalizedCollector::new(MAX_TITLE_CHARS);
+    let mut text = NormalizedCollector::new(max_text_chars);
     let mut saw_title = false;
     let mut in_title = false;
     let mut ignored_depth: usize = 0;
@@ -674,35 +756,42 @@ fn extract_html_metadata_with_deadline(
 
     while i < len {
         if i >= next_deadline_check {
-            if tokio::time::Instant::now() >= deadline {
+            if is_expired() {
                 return Err(DeadlineExceeded);
             }
             next_deadline_check = i + DEADLINE_CHECK_STRIDE_BYTES;
         }
-        if saw_title && !in_title && text_raw.len() >= text_budget {
+        if saw_title && !in_title && text.is_full() {
             break;
         }
 
         if bytes[i] == b'<' {
             // HTML comment: <!-- ... -->
             if bytes[i..].starts_with(b"<!--") {
-                i = find_comment_end(bytes, i + 4, deadline)?;
+                i = find_comment_end(bytes, i + 4, is_expired)?;
                 continue;
             }
             // Declaration or processing instruction: <!...> or <?...>
             if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
-                i = find_tag_end(bytes, i + 2, deadline)?;
+                i = find_tag_end(bytes, i + 2, is_expired)?;
                 continue;
             }
 
             let is_end = i + 1 < len && bytes[i + 1] == b'/';
             let name_start = if is_end { i + 2 } else { i + 1 };
             let mut name_end = name_start;
+            let mut name_next_check = name_start + DEADLINE_CHECK_STRIDE_BYTES;
             while name_end < len
                 && (bytes[name_end].is_ascii_alphanumeric()
                     || bytes[name_end] == b'-'
                     || bytes[name_end] == b':')
             {
+                if name_end >= name_next_check {
+                    if is_expired() {
+                        return Err(DeadlineExceeded);
+                    }
+                    name_next_check = name_end + DEADLINE_CHECK_STRIDE_BYTES;
+                }
                 name_end += 1;
             }
 
@@ -710,11 +799,9 @@ fn extract_html_metadata_with_deadline(
             if name_end == name_start {
                 if ignored_depth == 0 {
                     if in_title {
-                        if title_raw.len() < title_budget {
-                            title_raw.push('<');
-                        }
-                    } else if text_raw.len() < text_budget {
-                        text_raw.push('<');
+                        title.push_char('<');
+                    } else {
+                        text.push_char('<');
                     }
                 }
                 i += 1;
@@ -722,7 +809,7 @@ fn extract_html_metadata_with_deadline(
             }
 
             let tag_name = html_text[name_start..name_end].to_ascii_lowercase();
-            let tag_end = find_tag_end(bytes, name_end, deadline)?;
+            let tag_end = find_tag_end(bytes, name_end, is_expired)?;
             let self_closing = !is_end
                 && tag_end >= 2
                 && bytes[tag_end - 1] == b'>'
@@ -730,7 +817,7 @@ fn extract_html_metadata_with_deadline(
 
             if !is_end {
                 if !self_closing && IGNORED_RAW_HTML_TAGS.contains(&tag_name.as_str()) {
-                    i = find_closing_raw_tag(bytes, tag_end, &tag_name, deadline)?;
+                    i = find_closing_raw_tag(bytes, tag_end, &tag_name, is_expired)?;
                     continue;
                 }
                 if !self_closing && IGNORED_NESTED_HTML_TAGS.contains(&tag_name.as_str()) {
@@ -738,77 +825,47 @@ fn extract_html_metadata_with_deadline(
                 } else if ignored_depth == 0 && !self_closing && tag_name == "title" {
                     in_title = true;
                     saw_title = true;
-                } else if ignored_depth == 0
-                    && !in_title
-                    && !text_raw.is_empty()
-                    && !text_raw.ends_with(' ')
-                    && text_raw.len() < text_budget
-                {
-                    text_raw.push(' ');
+                } else if ignored_depth == 0 && !in_title {
+                    text.push_space();
                 }
             } else if IGNORED_NESTED_HTML_TAGS.contains(&tag_name.as_str()) {
                 ignored_depth = ignored_depth.saturating_sub(1);
             } else if tag_name == "title" {
                 in_title = false;
-            } else if ignored_depth == 0
-                && !in_title
-                && !text_raw.is_empty()
-                && !text_raw.ends_with(' ')
-                && text_raw.len() < text_budget
-            {
-                text_raw.push(' ');
+            } else if ignored_depth == 0 && !in_title {
+                text.push_space();
             }
 
             i = tag_end;
             continue;
         }
 
-        let next_lt = bytes[i..]
-            .iter()
-            .position(|&b| b == b'<')
-            .map(|rel| i + rel)
-            .unwrap_or(len);
-
+        let next_lt = find_next_lt(bytes, i, is_expired)?;
         if ignored_depth == 0 {
             let chunk = &html_text[i..next_lt];
             if in_title {
-                if title_raw.len() < title_budget {
-                    let remaining = title_budget - title_raw.len();
-                    let take = chunk
-                        .char_indices()
-                        .take_while(|&(idx, ch)| idx + ch.len_utf8() <= remaining)
-                        .last()
-                        .map(|(idx, ch)| idx + ch.len_utf8())
-                        .unwrap_or(0);
-                    title_raw.push_str(&chunk[..take]);
-                }
-            } else if text_raw.len() < text_budget {
-                let remaining = text_budget - text_raw.len();
-                let take = chunk
-                    .char_indices()
-                    .take_while(|&(idx, ch)| idx + ch.len_utf8() <= remaining)
-                    .last()
-                    .map(|(idx, ch)| idx + ch.len_utf8())
-                    .unwrap_or(0);
-                text_raw.push_str(&chunk[..take]);
+                title.push_html_text(chunk, is_expired)?;
+            } else {
+                text.push_html_text(chunk, is_expired)?;
             }
         }
         i = next_lt;
     }
 
-    if tokio::time::Instant::now() >= deadline {
+    if is_expired() {
         return Err(DeadlineExceeded);
     }
 
-    let title = truncate_chars(
-        &collapse_whitespace(&unescape_html_entities(&title_raw)),
-        MAX_TITLE_CHARS,
-    );
-    let visible_text = truncate_chars(
-        &collapse_whitespace(&unescape_html_entities(&text_raw)),
-        max_chars,
-    );
-    Ok((title, visible_text))
+    Ok((title.finish(), text.finish()))
+}
+
+fn extract_html_metadata_with_deadline(
+    html_text: &str,
+    max_text_chars: usize,
+    deadline: tokio::time::Instant,
+) -> Result<(String, String), DeadlineExceeded> {
+    let mut is_expired = || tokio::time::Instant::now() >= deadline;
+    extract_html_metadata_with_clock(html_text, max_text_chars, &mut is_expired)
 }
 
 #[cfg(test)]
@@ -1563,6 +1620,56 @@ mod tests {
         );
         assert_eq!(decode_res, Err(DeadlineExceeded));
         assert!(started_decode.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn test_whitespace_does_not_crowd_out_visible_text_sample() {
+        let html = format!(
+            "<!doctype html>{}<html><head><title>  Real   Title  </title></head><body>{}<p>Actual content</p></body></html>",
+            " ".repeat(20_000),
+            "\n\t  ".repeat(5_000)
+        );
+        let (title, text) = extract_html_metadata(&html, 4000);
+        assert_eq!(title, "Real Title");
+        assert_eq!(text, "Actual content");
+    }
+
+    #[test]
+    fn test_mid_scan_deadline_expiry_aborts_every_inner_loop() {
+        let cases: Vec<(&str, String)> = vec![
+            ("plain-text-run", "a".repeat(32_768)),
+            (
+                "long-tag-name",
+                format!("<{}>ok", "a".repeat(32_768)),
+            ),
+            (
+                "long-raw-closing-tag",
+                format!("<script>x</script{}>ok", " ".repeat(32_768)),
+            ),
+            (
+                "long-comment",
+                format!("<!--{}-->ok", "x".repeat(32_768)),
+            ),
+        ];
+
+        for (label, html) in cases {
+            let mut checks = 0usize;
+            let mut is_expired = || {
+                checks += 1;
+                // Allow entry + initial stride, then expire mid-scan.
+                checks >= 3
+            };
+            let res = extract_html_metadata_with_clock(&html, 4000, &mut is_expired);
+            assert_eq!(
+                res,
+                Err(DeadlineExceeded),
+                "case {label} did not abort mid-scan"
+            );
+            assert!(
+                checks <= 4,
+                "case {label} performed too many checks ({checks}) before aborting"
+            );
+        }
     }
 
     #[test]
