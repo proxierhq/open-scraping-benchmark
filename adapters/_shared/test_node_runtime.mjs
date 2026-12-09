@@ -1403,7 +1403,7 @@ test("drifted or retried screenshot is dropped when post-screenshot refresh fail
   }
 });
 
-test("navigateAndCapturePlaywright passes animations: disabled to page.screenshot", async () => {
+test("navigateAndCapturePlaywright captures viewport PNG without passing animations: disabled", async () => {
   const { navigateAndCapturePlaywright } = await import("./node_runtime.mjs");
   const mainFrame = {};
   const listeners = [];
@@ -1445,5 +1445,5 @@ test("navigateAndCapturePlaywright passes animations: disabled to page.screensho
     { maxChallengeSettleMs: 0 },
   );
   assert.deepEqual(res.screenshot_bytes, Buffer.from("NODE_PNG"));
-  assert.equal(seenScreenshotOpts?.animations, "disabled");
+  assert.notEqual(seenScreenshotOpts?.animations, "disabled");
 });

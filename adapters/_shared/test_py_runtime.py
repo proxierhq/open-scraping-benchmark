@@ -2768,7 +2768,7 @@ if __name__ == "__main__":
             max_challenge_settle_sec=0.0,
         )
         self.assertEqual(res_sync.screenshot_bytes, b"SYNC_PNG")
-        self.assertEqual(seen_sync_kwargs.get("animations"), "disabled")
+        self.assertNotEqual(seen_sync_kwargs.get("animations"), "disabled")
 
         class AsyncPage:
             url = "https://example.com"
@@ -2806,7 +2806,7 @@ if __name__ == "__main__":
             )
         )
         self.assertEqual(res_async.screenshot_bytes, b"ASYNC_PNG")
-        self.assertEqual(seen_async_kwargs.get("animations"), "disabled")
+        self.assertNotEqual(seen_async_kwargs.get("animations"), "disabled")
 
         # 2. Crawl4AI uses domcontentloaded + bounded post-goto load wait, honors subsecond timeouts,
         # and computes page_timeout after browser startup.
@@ -2926,7 +2926,7 @@ if __name__ == "__main__":
             )
             self.assertEqual(res_c4.error_kind, "")
             self.assertEqual(res_c4.screenshot_bytes, b"C4_HOOK_PNG")
-            self.assertEqual(seen_c4_shot_kwargs.get("animations"), "disabled")
+            self.assertNotEqual(seen_c4_shot_kwargs.get("animations"), "disabled")
             self.assertEqual(captured_run_cfgs[-1].get("screenshot"), False)
             self.assertEqual(captured_run_cfgs[-1].get("wait_until"), "domcontentloaded")
             self.assertLessEqual(int(captured_run_cfgs[-1]["page_timeout"]), 26000)
