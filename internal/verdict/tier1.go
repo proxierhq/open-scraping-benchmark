@@ -3,44 +3,55 @@ package verdict
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
 const (
-	minHTMLPassRunes            = 200
-	minHTMLPassBodyBytes        = 512
-	minHTMLNoTitleBodyBytes     = 2048
-	minHTMLTextRatioBodyBytes   = 8192
-	minHTMLVisibleTextRatio     = 0.005 // 0.5% visible text vs raw HTML bytes on large shells
-	maxGenericCaptchaPassRunes  = 500   // rich HTTP 200 articles mentioning CAPTCHA are not interstitials
-	minLiveUnknownPassRunes     = 350
-	minLiveUnknownPassBodyBytes = 4096
+	minHTMLPassRunes             = 200
+	minHTMLPassBodyBytes         = 512
+	minHTMLNoTitleBodyBytes      = 2048
+	minHTMLTextRatioBodyBytes    = 8192
+	minHTMLVisibleTextRatio      = 0.005 // 0.5% visible text vs raw HTML bytes on large shells
+	maxGenericCaptchaPassRunes   = 500   // rich HTTP 200 articles mentioning CAPTCHA are not interstitials
+	tier1InspectTextMaxRunes     = 2000  // wider window for Tier 1 phrase matching (DB stays capped at 500)
+	minThinFallbackPassRunes     = 80    // ambiguous shells under 80 runes must default to blocked
+	minLowRatioFallbackPassRunes = 300   // low-ratio shells with thin text default to blocked
+	minLowRatioFallbackPassRatio = 0.002 // extremely sparse HTML shells (<0.2% visible text) default to blocked
+	minLiveUnknownPassRunes      = 350
+	minLiveUnknownPassBodyBytes  = 4096
 )
 
 // ClassifyTier1 evaluates a scrape attempt using pure deterministic rules without
 // making any external network calls.
 func ClassifyTier1(input Input) Tier1Result {
 	sanitized := SanitizeVisibleText(input.VisibleTextSample, DefaultVisibleTextMaxRunes)
+	inspectText := SanitizeVisibleText(input.VisibleTextSample, tier1InspectTextMaxRunes)
 	uncappedText := SanitizeVisibleText(input.VisibleTextSample, math.MaxInt)
 	uncappedRunes := utf8.RuneCountInString(uncappedText)
 	textRunes := utf8.RuneCountInString(sanitized)
 
 	lowerTitle := strings.ToLower(SanitizeVisibleText(input.Title, 300))
-	lowerText := strings.ToLower(sanitized)
+	lowerText := strings.ToLower(inspectText)
 	lowerFinalURL := strings.ToLower(strings.TrimSpace(input.FinalURL))
 	lowerContentType := normalizeMediaType(input.ContentType)
 	headers := normalizeHeaders(input.HeadersSubset)
 
+	makeResult := func(outcome Tier1Outcome, fallback Verdict, reason string) Tier1Result {
+		return Tier1Result{
+			Outcome:              outcome,
+			FallbackVerdict:      fallback,
+			Reason:               reason,
+			SanitizedVisibleText: sanitized,
+			UncappedRunes:        uncappedRunes,
+		}
+	}
+
 	// 1. Explicit adapter / transport error takes precedence.
 	if kind := strings.TrimSpace(input.ErrorKind); kind != "" {
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               classifyErrorKind(kind),
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, classifyErrorKind(kind))
 	}
 	if input.HTTPStatus <= 0 {
 		// CLI-only adapters (such as Obscura `--dump html`) cannot report an HTTP
@@ -49,57 +60,27 @@ func ClassifyTier1(input Input) Tier1Result {
 		// and route valid or thin HTML to Tier 2 instead of failing with no_http_status.
 		if input.HTTPStatus == 0 && isHTMLContentType(lowerContentType) && input.BodyBytes > 0 && uncappedRunes > 0 {
 			if reason, matched := matchHardWAFOrCaptcha(input, headers, lowerTitle, lowerText, lowerFinalURL, lowerContentType, uncappedRunes); matched {
-				return Tier1Result{
-					Outcome:              Tier1Blocked,
-					FallbackVerdict:      VerdictBlocked,
-					Reason:               reason,
-					SanitizedVisibleText: sanitized,
-				}
+				return makeResult(Tier1Blocked, VerdictBlocked, reason)
 			}
 			if hasSoftWallSignals(lowerTitle, lowerText) || (uncappedRunes < maxGenericCaptchaPassRunes && hasBlockSignals(lowerTitle, lowerText)) {
-				return Tier1Result{
-					Outcome:              Tier1Ambiguous,
-					FallbackVerdict:      VerdictBlocked,
-					Reason:               "unknown_status_block_signals",
-					SanitizedVisibleText: sanitized,
-				}
+				return makeResult(Tier1Ambiguous, VerdictBlocked, "unknown_status_block_signals")
 			}
 			hasTitle := lowerTitle != ""
 			if input.BodyBytes >= minHTMLPassBodyBytes && (uncappedRunes >= minHTMLPassRunes || hasTitle) {
-				return Tier1Result{
-					Outcome:              Tier1Ambiguous,
-					FallbackVerdict:      VerdictPass,
-					Reason:               "unknown_status_html_content",
-					SanitizedVisibleText: sanitized,
-				}
+				return makeResult(Tier1Ambiguous, VerdictPass, "unknown_status_html_content")
 			}
 			fallback := VerdictPass
-			if uncappedRunes < 50 || (!hasTitle && input.BodyBytes < 1024) {
+			if uncappedRunes < minThinFallbackPassRunes || (!hasTitle && input.BodyBytes < 1024) {
 				fallback = VerdictBlocked
 			}
-			return Tier1Result{
-				Outcome:              Tier1Ambiguous,
-				FallbackVerdict:      fallback,
-				Reason:               "unknown_status_thin_html_ambiguous",
-				SanitizedVisibleText: sanitized,
-			}
+			return makeResult(Tier1Ambiguous, fallback, "unknown_status_thin_html_ambiguous")
 		}
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               "no_http_status",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, "no_http_status")
 	}
 
 	// 2. Proxy auth failure is always an infra/proxy error, not a target block.
 	if input.HTTPStatus == 407 {
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               "http_407_proxy_auth_required",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, "http_407_proxy_auth_required")
 	}
 
 	// 3. Hard WAF / CAPTCHA / bot-wall signatures.
@@ -108,12 +89,7 @@ func ClassifyTier1(input Input) Tier1Result {
 	if reason, matched := matchHardWAFOrCaptcha(input, headers, lowerTitle, lowerText, lowerFinalURL, lowerContentType, uncappedRunes); matched {
 		// Avoid misclassifying a normal 404/410 page unless an explicit WAF mitigation header fired.
 		if (input.HTTPStatus != 404 && input.HTTPStatus != 410) || hasExplicitWAFHeader(headers) {
-			return Tier1Result{
-				Outcome:              Tier1Blocked,
-				FallbackVerdict:      VerdictBlocked,
-				Reason:               reason,
-				SanitizedVisibleText: sanitized,
-			}
+			return makeResult(Tier1Blocked, VerdictBlocked, reason)
 		}
 	}
 
@@ -121,168 +97,68 @@ func ClassifyTier1(input Input) Tier1Result {
 	status := input.HTTPStatus
 	switch {
 	case status == 429:
-		return Tier1Result{
-			Outcome:              Tier1Blocked,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "http_429_rate_limited",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Blocked, VerdictBlocked, "http_429_rate_limited")
 	case status == 403:
 		if hasBlockSignals(lowerTitle, lowerText) || textRunes < minHTMLPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minHTMLNoTitleBodyBytes) {
-			return Tier1Result{
-				Outcome:              Tier1Blocked,
-				FallbackVerdict:      VerdictBlocked,
-				Reason:               "http_403_forbidden",
-				SanitizedVisibleText: sanitized,
-			}
+			return makeResult(Tier1Blocked, VerdictBlocked, "http_403_forbidden")
 		}
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "http_403_ambiguous",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_403_ambiguous")
 	case status == 401:
-		return Tier1Result{
-			Outcome:              Tier1Blocked,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "http_401_unauthorized",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Blocked, VerdictBlocked, "http_401_unauthorized")
 	case status == 406:
-		return Tier1Result{
-			Outcome:              Tier1Blocked,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "http_406_not_acceptable",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Blocked, VerdictBlocked, "http_406_not_acceptable")
 	case status == 451:
-		return Tier1Result{
-			Outcome:              Tier1Blocked,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "http_451_unavailable_for_legal_reasons",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Blocked, VerdictBlocked, "http_451_unavailable_for_legal_reasons")
 	case status == 404:
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               "http_404_not_found",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, "http_404_not_found")
 	case status == 410:
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               "http_410_gone",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, "http_410_gone")
 	case status >= 400 && status < 500:
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               fmt.Sprintf("http_%d_client_error", status),
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, fmt.Sprintf("http_%d_client_error", status))
 	case status >= 500 && status < 600:
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               classify5xxReason(status),
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, classify5xxReason(status))
 	case status >= 300 && status < 400:
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               fmt.Sprintf("http_%d_redirect", status),
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, fmt.Sprintf("http_%d_redirect", status))
 	case status < 200 || status >= 600:
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               fmt.Sprintf("http_%d_unexpected_status", status),
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, fmt.Sprintf("http_%d_unexpected_status", status))
 	}
 
 	// 5. HTTP 2xx evaluation.
 	if status == 204 {
-		return Tier1Result{
-			Outcome:              Tier1Error,
-			FallbackVerdict:      VerdictError,
-			Reason:               "http_204_no_content",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Error, VerdictError, "http_204_no_content")
 	}
 
 	// Soft-wall keywords on HTTP 2xx without hard CAPTCHA/WAF markers -> ambiguous.
 	if hasSoftWallSignals(lowerTitle, lowerText) {
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "http_200_soft_block_ambiguous",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
 	}
 
 	// Reject clearly non-document binary responses as ambiguous (e.g. image/octet-stream).
 	if lowerContentType != "" && !isAllowedDocumentContentType(lowerContentType) {
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      VerdictError,
-			Reason:               "unexpected_content_type_ambiguous",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Ambiguous, VerdictError, "unexpected_content_type_ambiguous")
 	}
 
 	if input.BodyBytes == 0 && textRunes == 0 {
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      VerdictBlocked,
-			Reason:               "empty_body_ambiguous",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Ambiguous, VerdictBlocked, "empty_body_ambiguous")
 	}
 
 	// JSON / XML structured content passes without requiring an HTML <title>,
 	// but requires actual non-empty visible content (never pass 0-text payloads).
 	if isStructuredContentType(lowerContentType) {
 		if uncappedRunes == 0 {
-			return Tier1Result{
-				Outcome:              Tier1Ambiguous,
-				FallbackVerdict:      VerdictBlocked,
-				Reason:               "empty_structured_text_ambiguous",
-				SanitizedVisibleText: sanitized,
-			}
+			return makeResult(Tier1Ambiguous, VerdictBlocked, "empty_structured_text_ambiguous")
 		}
 		trimmedStruct := strings.TrimSpace(sanitized)
 		looksStructured := strings.HasPrefix(trimmedStruct, "{") ||
 			strings.HasPrefix(trimmedStruct, "[") ||
 			strings.HasPrefix(trimmedStruct, "<")
 		if !looksStructured && uncappedRunes < 20 {
-			return Tier1Result{
-				Outcome:              Tier1Ambiguous,
-				FallbackVerdict:      VerdictBlocked,
-				Reason:               "thin_content_ambiguous",
-				SanitizedVisibleText: sanitized,
-			}
+			return makeResult(Tier1Ambiguous, VerdictBlocked, "thin_content_ambiguous")
 		}
-		if !looksStructured && input.IsLiveUnknownDomain && uncappedRunes < 80 && input.BodyBytes > 0 && input.BodyBytes < 256 {
-			return Tier1Result{
-				Outcome:              Tier1Ambiguous,
-				FallbackVerdict:      VerdictPass,
-				Reason:               "live_unknown_borderline_ambiguous",
-				SanitizedVisibleText: sanitized,
-			}
+		if !looksStructured && input.IsLiveUnknownDomain && uncappedRunes < minThinFallbackPassRunes && input.BodyBytes > 0 && input.BodyBytes < 256 {
+			return makeResult(Tier1Ambiguous, VerdictBlocked, "live_unknown_borderline_ambiguous")
 		}
-		return Tier1Result{
-			Outcome:              Tier1Pass,
-			FallbackVerdict:      VerdictPass,
-			Reason:               "ok_structured_content",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Pass, VerdictPass, "ok_structured_content")
 	}
 
 	// HTML & plain-text content thresholds.
@@ -291,15 +167,13 @@ func ClassifyTier1(input Input) Tier1Result {
 
 	if uncappedRunes < minHTMLPassRunes {
 		fallback := VerdictPass
-		if uncappedRunes < 50 || (isHTML && !hasTitle && input.BodyBytes > 0 && input.BodyBytes < 1024) {
+		lowRatio := isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && float64(uncappedRunes)/float64(input.BodyBytes) < minHTMLVisibleTextRatio
+		if uncappedRunes < minThinFallbackPassRunes ||
+			(isHTML && !hasTitle && input.BodyBytes > 0 && input.BodyBytes < 1024) ||
+			lowRatio {
 			fallback = VerdictBlocked
 		}
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      fallback,
-			Reason:               "thin_content_ambiguous",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Ambiguous, fallback, "thin_content_ambiguous")
 	}
 
 	// Low visible-text-to-body density on large HTML shells (e.g. heavy JS challenge
@@ -307,12 +181,11 @@ func ClassifyTier1(input Input) Tier1Result {
 	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes {
 		ratio := float64(uncappedRunes) / float64(input.BodyBytes)
 		if ratio < minHTMLVisibleTextRatio {
-			return Tier1Result{
-				Outcome:              Tier1Ambiguous,
-				FallbackVerdict:      VerdictPass,
-				Reason:               "low_text_ratio_ambiguous",
-				SanitizedVisibleText: sanitized,
+			fallback := VerdictPass
+			if uncappedRunes < minLowRatioFallbackPassRunes || ratio < minLowRatioFallbackPassRatio || !hasTitle {
+				fallback = VerdictBlocked
 			}
+			return makeResult(Tier1Ambiguous, fallback, "low_text_ratio_ambiguous")
 		}
 	}
 
@@ -321,40 +194,29 @@ func ClassifyTier1(input Input) Tier1Result {
 		if uncappedRunes < 250 {
 			fallback = VerdictBlocked
 		}
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      fallback,
-			Reason:               "missing_title_small_body_ambiguous",
-			SanitizedVisibleText: sanitized,
-		}
+		return makeResult(Tier1Ambiguous, fallback, "missing_title_small_body_ambiguous")
 	}
 
 	if input.BodyBytes > 0 && input.BodyBytes < minHTMLPassBodyBytes {
-		return Tier1Result{
-			Outcome:              Tier1Ambiguous,
-			FallbackVerdict:      VerdictPass,
-			Reason:               "small_body_ambiguous",
-			SanitizedVisibleText: sanitized,
+		fallback := VerdictPass
+		if uncappedRunes < 250 || (isHTML && !hasTitle) {
+			fallback = VerdictBlocked
 		}
+		return makeResult(Tier1Ambiguous, fallback, "small_body_ambiguous")
 	}
 
 	if input.IsLiveUnknownDomain {
 		if uncappedRunes < minLiveUnknownPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minLiveUnknownPassBodyBytes) || (isHTML && !hasTitle) {
-			return Tier1Result{
-				Outcome:              Tier1Ambiguous,
-				FallbackVerdict:      VerdictPass,
-				Reason:               "live_unknown_borderline_ambiguous",
-				SanitizedVisibleText: sanitized,
+			fallback := VerdictPass
+			lowRatio := isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && float64(uncappedRunes)/float64(input.BodyBytes) < minHTMLVisibleTextRatio
+			if uncappedRunes < minThinFallbackPassRunes || (isHTML && !hasTitle && uncappedRunes < minLiveUnknownPassRunes) || lowRatio {
+				fallback = VerdictBlocked
 			}
+			return makeResult(Tier1Ambiguous, fallback, "live_unknown_borderline_ambiguous")
 		}
 	}
 
-	return Tier1Result{
-		Outcome:              Tier1Pass,
-		FallbackVerdict:      VerdictPass,
-		Reason:               "ok_content_threshold",
-		SanitizedVisibleText: sanitized,
-	}
+	return makeResult(Tier1Pass, VerdictPass, "ok_content_threshold")
 }
 
 func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, lowerText, lowerFinalURL, lowerContentType string, uncappedRunes int) (string, bool) {
@@ -406,7 +268,8 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		if input.HTTPStatus == 401 || input.HTTPStatus == 403 || input.HTTPStatus == 429 || input.HTTPStatus == 503 ||
 			containsAny(ddVal, "block", "captcha", "interstitial") ||
 			(isChallengeSized && containsAny(combined, "datadome", "captcha", "access denied", "blocked", "verify you are human")) ||
-			uncappedRunes < minHTMLPassRunes {
+			uncappedRunes < minHTMLPassRunes ||
+			isBareDataDomeShell(lowerTitle, input.TargetURL, input.FinalURL, input.BodyBytes, uncappedRunes) {
 			return "waf_datadome_interstitial", true
 		}
 	}
@@ -467,6 +330,20 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		return "waf_aws_challenge", true
 	}
 
+	// 9b. Amazon continue-shopping & robot-check interstitials (ungated by challenge size).
+	if containsAny(combined,
+		"click the button below to continue shopping",
+		"enter the characters you see below",
+		"type the characters you see in this image",
+		"sorry, we just need to make sure you're not a robot",
+		"sorry, we just need to make sure you\u2019re not a robot",
+		"/errors/validatecaptcha",
+		"opfcaptcha",
+	) || containsAny(lowerFinalURL, "/errors/validatecaptcha", "opfcaptcha") ||
+		containsAny(location, "/errors/validatecaptcha", "opfcaptcha") {
+		return "bot_wall_amazon_interstitial", true
+	}
+
 	// 10. Generic CAPTCHA and explicit bot-wall interstitials.
 	// Require interstitial/challenge sizing (or non-200 status / actual challenge vendor host)
 	// so rich HTTP 200 articles discussing CAPTCHA technologies (e.g. /guides/hcaptcha)
@@ -506,12 +383,20 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		(isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue")) {
 		return "bot_wall_js_cookie_challenge", true
 	}
-	if containsAny(lowerTitle,
+	// High-specificity challenge/interstitial signatures must NOT be bypassed by
+	// challenge-size gating (e.g. ~600-rune Imperva/Akamai/device-check pages).
+	if containsAny(combined,
 		"pardon our interruption",
+		"client challenge",
+		"verifying the device",
+		"the requested content will be available after verification",
+	) {
+		return "bot_wall_interstitial", true
+	}
+	if containsAny(lowerTitle,
 		"unusual traffic from your computer network",
 		"detected unusual traffic",
 	) || (isChallengeSized && containsAny(lowerText,
-		"pardon our interruption",
 		"unusual traffic from your computer network",
 		"detected unusual traffic",
 	)) {
@@ -519,6 +404,78 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	}
 
 	return "", false
+}
+
+// isBareDataDomeShell detects DataDome challenge/interstitial shells carrying an
+// `x-datadome` header where the page title is empty or a bare brand/domain slug
+// (such as "etsycom" or "etsy.com") paired with thin or low-density content.
+func isBareDataDomeShell(lowerTitle, targetURL, finalURL string, bodyBytes int64, uncappedRunes int) bool {
+	isLowDensity := bodyBytes >= minHTMLTextRatioBodyBytes &&
+		float64(uncappedRunes)/float64(bodyBytes) < minHTMLVisibleTextRatio
+	isThinOrLowDensity := uncappedRunes < maxGenericCaptchaPassRunes || isLowDensity
+
+	if lowerTitle == "" {
+		return isThinOrLowDensity
+	}
+	if strings.ContainsAny(lowerTitle, " \t") {
+		return false
+	}
+
+	// Compare against normalized hostnames from TargetURL and FinalURL.
+	for _, raw := range []string{targetURL, finalURL} {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if host == "" {
+			continue
+		}
+		bareHost := strings.TrimPrefix(host, "www.")
+		strippedHost := strings.ReplaceAll(bareHost, ".", "")
+		strippedFull := strings.ReplaceAll(host, ".", "")
+
+		// Punctuation-stripped brand/domain slugs (e.g. "etsycom") are characteristic
+		// of DataDome interstitial shells rather than real page titles.
+		if strings.Contains(bareHost, ".") && (lowerTitle == strippedHost || lowerTitle == strippedFull) {
+			return true
+		}
+
+		firstLabel := bareHost
+		if dot := strings.IndexByte(bareHost, '.'); dot > 0 {
+			firstLabel = bareHost[:dot]
+		}
+		if (lowerTitle == host || lowerTitle == bareHost || lowerTitle == firstLabel) && isThinOrLowDensity {
+			return true
+		}
+	}
+
+	// Fallback when URLs are absent or redirected: bare domain/concatenated-TLD slug on a thin/low-density shell.
+	if isThinOrLowDensity && len(lowerTitle) <= 32 {
+		if strings.Contains(lowerTitle, ".") {
+			return true
+		}
+		for _, tld := range []string{"com", "org", "net"} {
+			if len(lowerTitle) > len(tld)+2 && strings.HasSuffix(lowerTitle, tld) && isAllLowerAlphaNum(lowerTitle) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func isAllLowerAlphaNum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 func cloudflareReason(status int) string {

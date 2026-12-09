@@ -3,6 +3,7 @@ package verdict
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestClassifyTier1Fixtures(t *testing.T) {
@@ -768,6 +769,238 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantFallback: VerdictBlocked,
 			wantReason:   "waf_kasada_challenge",
 		},
+		{
+			name: "Amazon continue-shopping interstitial is blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+				FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+				HTTPStatus:        200,
+				Title:             "Amazon.com",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         7800,
+				VisibleTextSample: "Click the button below to continue shopping. Continue shopping Conditions of Use Privacy Notice",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_amazon_interstitial",
+		},
+		{
+			name: "Amazon robot-check captcha interstitial is blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+				FinalURL:          "https://www.amazon.com/errors/validateCaptcha",
+				HTTPStatus:        200,
+				Title:             "Amazon.com",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         6400,
+				VisibleTextSample: "Sorry, we just need to make sure you're not a robot. Enter the characters you see below.",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_amazon_interstitial",
+		},
+		{
+			name: "Amazon opfcaptcha image prompt is blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/s?k=laptop",
+				FinalURL:          "https://www.amazon.com/s?k=laptop",
+				HTTPStatus:        200,
+				Title:             "Robot Check",
+				ContentType:       "text/html",
+				BodyBytes:         8200,
+				VisibleTextSample: "Type the characters you see in this image to verify access (opfcaptcha).",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_amazon_interstitial",
+		},
+		{
+			name: "Amazon empty white body shell falls back to blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+				FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+				HTTPStatus:        200,
+				Title:             "Amazon.com",
+				ContentType:       "text/html",
+				BodyBytes:         48000,
+				VisibleTextSample: "",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "Imperva 600-rune Pardon Our Interruption page is blocked not pass",
+			input: Input{
+				TargetURL:   "https://store.example.com/deals",
+				FinalURL:    "https://store.example.com/deals",
+				HTTPStatus:  200,
+				Title:       "Store",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   18500,
+				VisibleTextSample: "Pardon Our Interruption. As you were browsing something about your browser made us think you were a bot. " +
+					strings.Repeat("There are a few reasons this might happen including browser extensions, cookies disabled, or rapid navigation. ", 5),
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "Akamai Client Challenge over 500 runes is blocked",
+			input: Input{
+				TargetURL:         "https://airline.example.com/flights",
+				FinalURL:          "https://airline.example.com/flights",
+				HTTPStatus:        200,
+				Title:             "Client Challenge",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         22000,
+				VisibleTextSample: strings.Repeat("Client Challenge verification is required before viewing flight schedules and fare calendars. ", 7),
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "CarGurus Verifying the device interstitial over 500 runes is blocked",
+			input: Input{
+				TargetURL:   "https://www.cargurus.com/Cars/inventorylisting",
+				FinalURL:    "https://www.cargurus.com/Cars/inventorylisting",
+				HTTPStatus:  200,
+				Title:       "CarGurus",
+				ContentType: "text/html",
+				BodyBytes:   14000,
+				VisibleTextSample: "Verifying the device... Please wait while we check your browser. " +
+					strings.Repeat("Automated session telemetry verification is running before loading vehicle inventory results. ", 6),
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "requested content available after verification over 500 runes is blocked",
+			input: Input{
+				TargetURL:         "https://shop.example.com/products",
+				FinalURL:          "https://shop.example.com/products",
+				HTTPStatus:        200,
+				Title:             "Verification",
+				ContentType:       "text/html",
+				BodyBytes:         19000,
+				VisibleTextSample: strings.Repeat("Please wait for the browser check to complete. ", 12) + "The requested content will be available after verification.",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "DataDome bare brand-slug title trap etsycom is blocked",
+			input: Input{
+				TargetURL:         "https://www.etsy.com/listing/12345",
+				FinalURL:          "https://www.etsy.com/listing/12345",
+				HTTPStatus:        200,
+				Title:             "etsycom",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         9600,
+				VisibleTextSample: strings.Repeat("Browser telemetry initialization placeholder script content without real storefront listings. ", 4),
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "waf_datadome_interstitial",
+		},
+		{
+			name: "DataDome bare host title with thin content is blocked",
+			input: Input{
+				TargetURL:         "https://www.etsy.com/listing/12345",
+				FinalURL:          "https://www.etsy.com/listing/12345",
+				HTTPStatus:        200,
+				Title:             "etsy.com",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         8400,
+				VisibleTextSample: strings.Repeat("Please complete the check to continue browsing this storefront page. ", 4),
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "waf_datadome_interstitial",
+		},
+		{
+			name: "F5 Shape empty JS shell falls back to blocked",
+			input: Input{
+				TargetURL:         "https://retailer.example.com/shoes",
+				FinalURL:          "https://retailer.example.com/shoes",
+				HTTPStatus:        200,
+				Title:             "Retailer",
+				ContentType:       "text/html",
+				BodyBytes:         38000,
+				VisibleTextSample: "Please wait...",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "thin_content_ambiguous under 80 runes falls back to blocked",
+			input: Input{
+				TargetURL:         "https://shell.example.com/",
+				FinalURL:          "https://shell.example.com/",
+				HTTPStatus:        200,
+				Title:             "Storefront",
+				ContentType:       "text/html",
+				BodyBytes:         3200,
+				VisibleTextSample: "Short shell message with sixty five characters of text right here.",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "low_text_ratio_ambiguous with thin 220-rune text falls back to blocked",
+			input: Input{
+				TargetURL:         "https://shell.example.com/",
+				FinalURL:          "https://shell.example.com/",
+				HTTPStatus:        200,
+				Title:             "Shop",
+				ContentType:       "text/html",
+				BodyBytes:         120000,
+				VisibleTextSample: strings.Repeat("Header nav ", 20), // ~220 runes, ratio ~0.0018 < 0.002
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "low_text_ratio_ambiguous",
+		},
+		{
+			name: "small_body_ambiguous with thin text falls back to blocked",
+			input: Input{
+				TargetURL:         "https://tiny.example.com/",
+				FinalURL:          "https://tiny.example.com/",
+				HTTPStatus:        200,
+				Title:             "Tiny",
+				ContentType:       "text/html",
+				BodyBytes:         400,
+				VisibleTextSample: strings.Repeat("x", 210),
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "small_body_ambiguous",
+		},
+		{
+			name: "genuine rich product listing passes Tier 1 without false block",
+			input: Input{
+				TargetURL:   "https://www.example-shop.com/p/ergonomic-chair",
+				FinalURL:    "https://www.example-shop.com/p/ergonomic-chair",
+				HTTPStatus:  200,
+				Title:       "Ergonomic Mesh Office Chair - In Stock | Example Shop",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   68400,
+				VisibleTextSample: "Ergonomic Mesh Office Chair. $349.00. In stock and ready to ship within 24 hours. " +
+					"Adjustable lumbar support, breathable mesh backrest, synchronized tilt mechanism, 5-year warranty. " +
+					"Dimensions: 26 in W x 25 in D x 39-43 in H. Weight capacity: 300 lbs. Free standard shipping and 30-day returns. " +
+					"Customer Reviews (4.8/5 across 312 verified buyers): Comfortable all day for remote engineering work and easy 15-minute assembly.",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
 	}
 
 	for _, tc := range tests {
@@ -821,5 +1054,31 @@ func TestNormalizeHeadersDeterministicAcrossCaseDuplicates(t *testing.T) {
 		if norm["server"] != firstNorm["server"] || norm["cf-mitigated"] != firstNorm["cf-mitigated"] {
 			t.Fatalf("non-deterministic header normalization: got %+v, want %+v", norm, firstNorm)
 		}
+	}
+}
+
+func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.T) {
+	// Place a hard interstitial phrase after rune 650 (beyond the 500-rune DB sample cap,
+	// but well inside the 2000-rune Tier 1 inspection window).
+	prefix := strings.Repeat("Navigation menu header category item link. ", 16) // ~688 runes
+	text := prefix + "Click the button below to continue shopping."
+
+	got := ClassifyTier1(Input{
+		TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+		FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+		HTTPStatus:        200,
+		Title:             "Amazon.com",
+		ContentType:       "text/html",
+		BodyBytes:         14000,
+		VisibleTextSample: text,
+	})
+	if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_amazon_interstitial" {
+		t.Fatalf("got (%q, %q), want (blocked, bot_wall_amazon_interstitial)", got.Outcome, got.Reason)
+	}
+	if n := utf8.RuneCountInString(got.SanitizedVisibleText); n > DefaultVisibleTextMaxRunes {
+		t.Fatalf("SanitizedVisibleText runes = %d, exceeds DefaultVisibleTextMaxRunes=%d", n, DefaultVisibleTextMaxRunes)
+	}
+	if got.UncappedRunes <= DefaultVisibleTextMaxRunes {
+		t.Fatalf("UncappedRunes = %d, want > %d", got.UncappedRunes, DefaultVisibleTextMaxRunes)
 	}
 }

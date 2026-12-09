@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -676,6 +677,11 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 		visibleText = &cleaned
 	}
 
+	evidenceQuality := verdict.EvidenceQuality(strings.TrimSpace(a.EvidenceQuality))
+	if !evidenceQuality.Valid() {
+		evidenceQuality = verdict.EvidenceUnknown
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, false, fmt.Errorf("begin insert attempt tx: %w", err)
@@ -692,7 +698,8 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 			http_status, final_url, title, content_type, body_bytes,
 			timing_ms, peak_memory_mb, memory_scope,
 			error_kind, error_message,
-			screenshot_id, screenshot_expires_at, screenshot_pinned
+			screenshot_id, screenshot_expires_at, screenshot_pinned,
+			evidence_quality
 		) VALUES (
 			$1::uuid, $2, $3, $4,
 			$5, $6, $7, $8,
@@ -700,7 +707,8 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 			$11, $12, $13, $14, $15,
 			$16, $17, $18,
 			$19, $20,
-			$21, $22, $23
+			$21, $22, $23,
+			$24
 		)
 		ON CONFLICT (run_id, contender_slug, COALESCE(target_id, 0), md5(target_url)) DO NOTHING
 		RETURNING id
@@ -728,6 +736,7 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 		a.ScreenshotID,
 		a.ScreenshotExpiresAt,
 		a.ScreenshotPinned,
+		string(evidenceQuality),
 	).Scan(&id)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -780,7 +789,7 @@ func (s *Store) ListAttemptsByRun(ctx context.Context, runID string) ([]Attempt,
 	rows, err := s.pool.Query(ctx, `
 		SELECT
 			id, run_id::text, contender_slug, target_id, target_url,
-			verdict, verdict_source, COALESCE(verdict_reason, ''),
+			verdict, verdict_source, COALESCE(verdict_reason, ''), evidence_quality,
 			judge_model, confidence,
 			http_status, final_url, title, content_type, body_bytes,
 			timing_ms, peak_memory_mb, memory_scope,
@@ -806,6 +815,7 @@ func (s *Store) ListAttemptsByRun(ctx context.Context, runID string) ([]Attempt,
 			&a.Verdict,
 			&a.VerdictSource,
 			&a.VerdictReason,
+			&a.EvidenceQuality,
 			&a.JudgeModel,
 			&a.Confidence,
 			&a.HTTPStatus,
@@ -854,6 +864,7 @@ func (s *Store) ListPublicAttemptsByRun(ctx context.Context, runID string) ([]Pu
 			a.verdict,
 			a.verdict_source,
 			COALESCE(a.verdict_reason, ''),
+			a.evidence_quality,
 			a.judge_model,
 			a.confidence,
 			a.http_status,
@@ -897,6 +908,7 @@ func (s *Store) ListPublicAttemptsByRun(ctx context.Context, runID string) ([]Pu
 			&item.Verdict,
 			&item.VerdictSource,
 			&item.VerdictReason,
+			&item.EvidenceQuality,
 			&item.JudgeModel,
 			&item.Confidence,
 			&item.HTTPStatus,
@@ -944,6 +956,7 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 			a.verdict,
 			COALESCE(a.verdict_reason, ''),
 			a.verdict_source,
+			a.evidence_quality,
 			a.judge_model,
 			a.confidence,
 			a.http_status,
@@ -969,6 +982,7 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 			&item.Verdict,
 			&item.VerdictReason,
 			&item.VerdictSource,
+			&item.EvidenceQuality,
 			&item.JudgeModel,
 			&item.Confidence,
 			&item.HTTPStatus,
@@ -1104,6 +1118,109 @@ func (s *Store) ListRunInstalledVersions(ctx context.Context, runID string) (map
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate run installed versions: %w", err)
+	}
+	return out, nil
+}
+
+// ListEvidenceMismatchesForAdmin returns `pass` attempts whose `evidence_quality`
+// indicates degraded or inconsistent evidence, optionally filtered by runID.
+// Includes internal `visible_text_sample` strictly for authenticated admin review.
+func (s *Store) ListEvidenceMismatchesForAdmin(ctx context.Context, runID string, limit int) ([]AdminEvidenceMismatchItem, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("db store pool is nil")
+	}
+	runID = strings.TrimSpace(runID)
+	if runID != "" && !IsValidUUID(runID) {
+		return nil, fmt.Errorf("%w: invalid run_id", ErrInvalidInput)
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	const selectPrefix = `
+		SELECT
+			a.id,
+			a.run_id::text,
+			a.contender_slug,
+			COALESCE(t.domain, r.normalized_host, '') AS domain,
+			a.target_url,
+			a.verdict,
+			a.verdict_source,
+			a.verdict_reason,
+			a.confidence,
+			a.evidence_quality,
+			a.title,
+			a.visible_text_sample,
+			a.screenshot_id,
+			a.created_at
+		FROM bench.attempts a
+		LEFT JOIN bench.targets t ON t.id = a.target_id
+		LEFT JOIN bench.runs r ON r.id = a.run_id
+		WHERE a.verdict = 'pass'
+		  AND a.evidence_quality IN (
+		      'degraded_blank',
+		      'degraded_empty_body',
+		      'degraded_sparse',
+		      'text_missing',
+		      'decode_error'
+		  )
+	`
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if runID != "" {
+		rows, err = s.pool.Query(ctx, selectPrefix+`
+			  AND a.run_id = $1::uuid
+			ORDER BY a.created_at DESC, a.id DESC
+			LIMIT $2
+		`, runID, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, selectPrefix+`
+			ORDER BY a.created_at DESC, a.id DESC
+			LIMIT $1
+		`, limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list evidence mismatches: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]AdminEvidenceMismatchItem, 0)
+	for rows.Next() {
+		var item AdminEvidenceMismatchItem
+		if err := rows.Scan(
+			&item.AttemptID,
+			&item.RunID,
+			&item.ContenderSlug,
+			&item.Domain,
+			&item.TargetURL,
+			&item.Verdict,
+			&item.VerdictSource,
+			&item.VerdictReason,
+			&item.Confidence,
+			&item.EvidenceQuality,
+			&item.Title,
+			&item.VisibleTextSample,
+			&item.ScreenshotID,
+			&item.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan evidence mismatch item: %w", err)
+		}
+		if item.Domain == "" {
+			if parsed, parseErr := url.Parse(strings.TrimSpace(item.TargetURL)); parseErr == nil {
+				item.Domain = strings.ToLower(parsed.Hostname())
+			}
+		}
+		item.ScreenshotURL = ScreenshotPath(item.ScreenshotID)
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate evidence mismatches: %w", err)
 	}
 	return out, nil
 }

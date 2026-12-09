@@ -566,3 +566,55 @@ func TestJevJudgePruningNeverRestoresExhaustedPastDay(t *testing.T) {
 		t.Fatalf("rollback to pruned Jan 1 error = %v, want ErrDailyBudgetExceeded", err)
 	}
 }
+
+func TestBuildJevRequestExtendedStateAndTightenedCriteria(t *testing.T) {
+	longText := strings.Repeat("alpha beta gamma delta ", 40) // > 500 runes
+	req := buildJevRequest("jev-1.14.0", Input{
+		TargetURL:         "https://shop.example.com/item",
+		FinalURL:          "https://shop.example.com/item",
+		HTTPStatus:        200,
+		Title:             "Shop",
+		ContentType:       "text/html",
+		BodyBytes:         10000,
+		VisibleTextSample: longText,
+		Tier1Reason:       "low_text_ratio_ambiguous",
+		EvidenceQuality:   EvidenceDegradedSparse,
+	}, "")
+
+	if req.State.VisibleTextChars <= DefaultVisibleTextMaxRunes {
+		t.Fatalf("VisibleTextChars = %d, want uncapped count > %d", req.State.VisibleTextChars, DefaultVisibleTextMaxRunes)
+	}
+	if req.State.VisibleTextRatio == nil || *req.State.VisibleTextRatio <= 0 {
+		t.Fatalf("VisibleTextRatio = %v, want positive ratio when body_bytes > 0", req.State.VisibleTextRatio)
+	}
+	if req.State.Tier1Reason != "low_text_ratio_ambiguous" {
+		t.Errorf("Tier1Reason = %q, want low_text_ratio_ambiguous", req.State.Tier1Reason)
+	}
+	if req.State.EvidenceQuality != string(EvidenceDegradedSparse) {
+		t.Errorf("EvidenceQuality = %q, want %q", req.State.EvidenceQuality, EvidenceDegradedSparse)
+	}
+
+	verdictQ := req.Questions["verdict"]
+	blockedCriteria := strings.ToLower(verdictQ.Criteria[string(VerdictBlocked)])
+	for _, want := range []string{"continue shopping", "verify device", "login/consent", "degraded_blank", "degraded_empty_body"} {
+		if !strings.Contains(blockedCriteria, want) {
+			t.Errorf("Jev blocked criteria missing %q: %s", want, verdictQ.Criteria[string(VerdictBlocked)])
+		}
+	}
+
+	// Verify body_bytes == 0 omits visible_text_ratio and empty text sets visible_text_chars == 0.
+	emptyReq := buildJevRequest("jev-1.14.0", Input{
+		TargetURL:  "https://empty.example.com/",
+		HTTPStatus: 200,
+		BodyBytes:  0,
+	}, "")
+	if emptyReq.State.VisibleTextChars != 0 {
+		t.Errorf("empty VisibleTextChars = %d, want 0", emptyReq.State.VisibleTextChars)
+	}
+	if emptyReq.State.VisibleTextRatio != nil {
+		t.Errorf("empty VisibleTextRatio = %v, want nil when body_bytes == 0", emptyReq.State.VisibleTextRatio)
+	}
+	if emptyReq.State.EvidenceQuality != string(EvidenceNoScreenshot) {
+		t.Errorf("empty EvidenceQuality = %q, want %q", emptyReq.State.EvidenceQuality, EvidenceNoScreenshot)
+	}
+}

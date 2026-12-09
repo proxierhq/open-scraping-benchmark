@@ -69,6 +69,7 @@ type fakeBenchStore struct {
 	blocklist          map[string]db.BlocklistDomain
 	flags              map[int64]db.AdminFlagItem
 	nextFlagID         int64
+	evidenceMismatches []db.AdminEvidenceMismatchItem
 	createdJobs        int
 	onAfterFirstList   func()
 	listCalls          int
@@ -376,6 +377,28 @@ func (f *fakeBenchStore) ResolveFlag(_ context.Context, flagID int64, input db.R
 	f.flags[flagID] = item
 	cp := item
 	return &cp, nil
+}
+
+func (f *fakeBenchStore) ListEvidenceMismatchesForAdmin(_ context.Context, runID string, limit int) ([]db.AdminEvidenceMismatchItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if runID != "" && !db.IsValidUUID(runID) {
+		return nil, db.ErrInvalidInput
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	out := make([]db.AdminEvidenceMismatchItem, 0, len(f.evidenceMismatches))
+	for _, item := range f.evidenceMismatches {
+		if runID != "" && item.RunID != runID {
+			continue
+		}
+		out = append(out, item)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeBenchStore) ListContenders(_ context.Context, _ bool) ([]db.Contender, error) {
@@ -1980,5 +2003,164 @@ func TestLeaderboardLiveTestContendersAndAdminToggle(t *testing.T) {
 	liveHandler.ServeHTTP(zeroLiveRec, zeroLiveReq)
 	if zeroLiveRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST /api/v1/live-tests with 0 live contenders status = %d, want 503 (body=%s)", zeroLiveRec.Code, zeroLiveRec.Body.String())
+	}
+}
+
+func TestAdminEvidenceMismatchesEndpointAndPublicEvidenceQuality(t *testing.T) {
+	const secret = "internal-secret-evidence-test"
+	run1 := "11111111-1111-1111-1111-111111111111"
+	run2 := "22222222-2222-2222-2222-222222222222"
+
+	store := newFakeBenchStore()
+	conf := 0.78
+	reason1 := "ok_content_threshold"
+	reason2 := "jev_classified_pass"
+	title1 := "Amazon.com"
+	vis1 := "ADMIN_ONLY_EVIDENCE_SAMPLE"
+	shotURL := "/api/v1/screenshots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	store.evidenceMismatches = []db.AdminEvidenceMismatchItem{
+		{
+			AttemptID:         101,
+			RunID:             run1,
+			ContenderSlug:     "playwright",
+			Domain:            "amazon.com",
+			TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+			Verdict:           "pass",
+			VerdictSource:     "tier1",
+			VerdictReason:     &reason1,
+			Confidence:        nil,
+			EvidenceQuality:   "degraded_empty_body",
+			Title:             &title1,
+			VisibleTextSample: &vis1,
+			ScreenshotURL:     &shotURL,
+			CreatedAt:         now,
+		},
+		{
+			AttemptID:       102,
+			RunID:           run2,
+			ContenderSlug:   "camoufox",
+			Domain:          "cargurus.com",
+			TargetURL:       "https://www.cargurus.com/",
+			Verdict:         "pass",
+			VerdictSource:   "tier2_jev",
+			VerdictReason:   &reason2,
+			Confidence:      &conf,
+			EvidenceQuality: "degraded_sparse",
+			CreatedAt:       now,
+		},
+	}
+
+	store.dailyMatrix = &db.DailyMatrix{
+		RunID:          &run1,
+		RunnerLocation: "EU (London)",
+		JudgeMode:      "jev",
+		Domains: []db.PublicDomain{
+			{Domain: "example.com", URL: "https://example.com/", Category: "general", AntiBot: "none"},
+		},
+		Cells: []db.MatrixCell{
+			{
+				AttemptID:       1,
+				Domain:          "example.com",
+				ContenderSlug:   "playwright",
+				Verdict:         "pass",
+				VerdictSource:   "tier1",
+				VerdictReason:   "ok_content_threshold",
+				EvidenceQuality: "verified",
+				TimingMS:        450,
+				MemoryScope:     "container_cgroup",
+			},
+		},
+	}
+
+	handler := NewHandler(ServerOptions{
+		InternalAPISecret: secret,
+		BenchStore:        store,
+	})
+
+	// 1. Unauthenticated request is rejected with 401.
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/internal/v1/evidence-mismatches", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", unauthRec.Code)
+	}
+
+	// 2. Invalid run_id or limit returns 400.
+	badRunReq := httptest.NewRequest(http.MethodGet, "/internal/v1/evidence-mismatches?run_id=not-a-uuid", nil)
+	badRunReq.Header.Set(InternalTokenHeader, secret)
+	badRunRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRunRec, badRunReq)
+	if badRunRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid run_id status = %d, want 400", badRunRec.Code)
+	}
+
+	badLimitReq := httptest.NewRequest(http.MethodGet, "/internal/v1/evidence-mismatches?limit=999", nil)
+	badLimitReq.Header.Set(InternalTokenHeader, secret)
+	badLimitRec := httptest.NewRecorder()
+	handler.ServeHTTP(badLimitRec, badLimitReq)
+	if badLimitRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid limit status = %d, want 400", badLimitRec.Code)
+	}
+
+	// 3. Authenticated list returns all mismatches with full admin evidence fields.
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/evidence-mismatches", nil)
+	req.Header.Set(InternalTokenHeader, secret)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /internal/v1/evidence-mismatches status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Count      int                            `json:"count"`
+		Mismatches []db.AdminEvidenceMismatchItem `json:"mismatches"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode mismatches response: %v", err)
+	}
+	if payload.Count != 2 || len(payload.Mismatches) != 2 {
+		t.Fatalf("got count=%d len=%d, want 2", payload.Count, len(payload.Mismatches))
+	}
+	if payload.Mismatches[0].AttemptID != 101 || payload.Mismatches[0].EvidenceQuality != "degraded_empty_body" {
+		t.Errorf("unexpected first mismatch: %+v", payload.Mismatches[0])
+	}
+	if payload.Mismatches[0].VisibleTextSample == nil || *payload.Mismatches[0].VisibleTextSample != vis1 {
+		t.Errorf("admin mismatch missing visible_text_sample: %+v", payload.Mismatches[0])
+	}
+	if payload.Mismatches[0].ScreenshotURL == nil || *payload.Mismatches[0].ScreenshotURL != shotURL {
+		t.Errorf("admin mismatch missing screenshot_url: %+v", payload.Mismatches[0])
+	}
+
+	// 4. Filter by run_id and limit.
+	filteredReq := httptest.NewRequest(http.MethodGet, "/internal/v1/evidence-mismatches?run_id="+run2+"&limit=1", nil)
+	filteredReq.Header.Set(InternalTokenHeader, secret)
+	filteredRec := httptest.NewRecorder()
+	handler.ServeHTTP(filteredRec, filteredReq)
+	if filteredRec.Code != http.StatusOK {
+		t.Fatalf("filtered status = %d, want 200", filteredRec.Code)
+	}
+	var filteredPayload struct {
+		Count      int                            `json:"count"`
+		Mismatches []db.AdminEvidenceMismatchItem `json:"mismatches"`
+	}
+	if err := json.Unmarshal(filteredRec.Body.Bytes(), &filteredPayload); err != nil {
+		t.Fatalf("decode filtered response: %v", err)
+	}
+	if filteredPayload.Count != 1 || len(filteredPayload.Mismatches) != 1 || filteredPayload.Mismatches[0].AttemptID != 102 {
+		t.Fatalf("unexpected filtered payload: %+v", filteredPayload)
+	}
+
+	// 5. Public matrix response exposes evidence_quality while never leaking visible_text_sample.
+	matRec := httptest.NewRecorder()
+	handler.ServeHTTP(matRec, httptest.NewRequest(http.MethodGet, "/api/v1/matrix", nil))
+	if matRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/matrix status = %d, want 200", matRec.Code)
+	}
+	body := matRec.Body.String()
+	if !strings.Contains(body, `"evidence_quality":"verified"`) {
+		t.Errorf("GET /api/v1/matrix missing evidence_quality: %s", body)
+	}
+	if strings.Contains(body, "visible_text_sample") {
+		t.Errorf("GET /api/v1/matrix leaked visible_text_sample: %s", body)
 	}
 }

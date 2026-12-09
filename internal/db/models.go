@@ -201,6 +201,7 @@ type Attempt struct {
 	Verdict             string
 	VerdictSource       string
 	VerdictReason       string
+	EvidenceQuality     string
 	VisibleTextSample   string `json:"-"`
 	JudgeModel          *string
 	Confidence          *float64
@@ -223,45 +224,47 @@ type Attempt struct {
 // PublicAttempt is the public-safe projection of a `bench.attempts` row.
 // It intentionally omits `visible_text_sample` and raw HTML.
 type PublicAttempt struct {
-	ID            int64     `json:"attempt_id"`
-	RunID         string    `json:"run_id"`
-	ContenderSlug string    `json:"contender_slug"`
-	ContenderName string    `json:"contender_name,omitempty"`
-	ContenderKind string    `json:"contender_kind,omitempty"`
-	TargetURL     string    `json:"target_url"`
-	Verdict       string    `json:"verdict"`
-	VerdictSource string    `json:"verdict_source"`
-	VerdictReason string    `json:"verdict_reason,omitempty"`
-	JudgeModel    *string   `json:"judge_model,omitempty"`
-	Confidence    *float64  `json:"confidence,omitempty"`
-	HTTPStatus    *int      `json:"http_status,omitempty"`
-	FinalURL      *string   `json:"final_url,omitempty"`
-	Title         *string   `json:"title,omitempty"`
-	ContentType   *string   `json:"content_type,omitempty"`
-	BodyBytes     *int64    `json:"body_bytes,omitempty"`
-	TimingMS      int       `json:"timing_ms"`
-	PeakMemoryMB  *float64  `json:"peak_memory_mb,omitempty"`
-	MemoryScope   string    `json:"memory_scope"`
-	ErrorKind     *string   `json:"error_kind,omitempty"`
-	ScreenshotID  *string   `json:"-"`
-	ScreenshotURL *string   `json:"screenshot_url,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID              int64     `json:"attempt_id"`
+	RunID           string    `json:"run_id"`
+	ContenderSlug   string    `json:"contender_slug"`
+	ContenderName   string    `json:"contender_name,omitempty"`
+	ContenderKind   string    `json:"contender_kind,omitempty"`
+	TargetURL       string    `json:"target_url"`
+	Verdict         string    `json:"verdict"`
+	VerdictSource   string    `json:"verdict_source"`
+	VerdictReason   string    `json:"verdict_reason,omitempty"`
+	EvidenceQuality string    `json:"evidence_quality,omitempty"`
+	JudgeModel      *string   `json:"judge_model,omitempty"`
+	Confidence      *float64  `json:"confidence,omitempty"`
+	HTTPStatus      *int      `json:"http_status,omitempty"`
+	FinalURL        *string   `json:"final_url,omitempty"`
+	Title           *string   `json:"title,omitempty"`
+	ContentType     *string   `json:"content_type,omitempty"`
+	BodyBytes       *int64    `json:"body_bytes,omitempty"`
+	TimingMS        int       `json:"timing_ms"`
+	PeakMemoryMB    *float64  `json:"peak_memory_mb,omitempty"`
+	MemoryScope     string    `json:"memory_scope"`
+	ErrorKind       *string   `json:"error_kind,omitempty"`
+	ScreenshotID    *string   `json:"-"`
+	ScreenshotURL   *string   `json:"screenshot_url,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // SnapshotAttempt is the compact public snapshot projection of a daily run attempt.
 // It intentionally excludes `visible_text_sample`, raw HTML, and error messages.
 type SnapshotAttempt struct {
-	ContenderSlug string   `json:"contender_slug"`
-	Domain        string   `json:"domain"`
-	Verdict       string   `json:"verdict"`
-	VerdictReason string   `json:"verdict_reason,omitempty"`
-	VerdictSource string   `json:"verdict_source"`
-	JudgeModel    *string  `json:"judge_model,omitempty"`
-	Confidence    *float64 `json:"confidence,omitempty"`
-	HTTPStatus    *int     `json:"http_status,omitempty"`
-	TimingMS      int      `json:"timing_ms"`
-	PeakMemoryMB  *float64 `json:"peak_memory_mb,omitempty"`
-	MemoryScope   string   `json:"memory_scope"`
+	ContenderSlug   string   `json:"contender_slug"`
+	Domain          string   `json:"domain"`
+	Verdict         string   `json:"verdict"`
+	VerdictReason   string   `json:"verdict_reason,omitempty"`
+	VerdictSource   string   `json:"verdict_source"`
+	EvidenceQuality string   `json:"evidence_quality,omitempty"`
+	JudgeModel      *string  `json:"judge_model,omitempty"`
+	Confidence      *float64 `json:"confidence,omitempty"`
+	HTTPStatus      *int     `json:"http_status,omitempty"`
+	TimingMS        int      `json:"timing_ms"`
+	PeakMemoryMB    *float64 `json:"peak_memory_mb,omitempty"`
+	MemoryScope     string   `json:"memory_scope"`
 }
 
 // FlaggedVerdict represents a row in `bench.flagged_verdicts`.
@@ -289,6 +292,7 @@ type AdminFlagItem struct {
 	Verdict           string   `json:"verdict"`
 	VerdictSource     string   `json:"verdict_source"`
 	VerdictReason     *string  `json:"verdict_reason,omitempty"`
+	EvidenceQuality   string   `json:"evidence_quality,omitempty"`
 	VisibleTextSample *string  `json:"visible_text_sample,omitempty"`
 	JudgeModel        *string  `json:"judge_model"`
 	Confidence        *float64 `json:"confidence"`
@@ -303,6 +307,26 @@ type AdminFlagItem struct {
 	ScreenshotID      *string  `json:"screenshot_id,omitempty"`
 	ScreenshotURL     *string  `json:"screenshot_url,omitempty"`
 	ScreenshotPinned  bool     `json:"screenshot_pinned"`
+}
+
+// AdminEvidenceMismatchItem represents a `pass` attempt whose `evidence_quality`
+// indicates degraded or inconsistent evidence, strictly for authenticated admin review.
+type AdminEvidenceMismatchItem struct {
+	AttemptID         int64     `json:"attempt_id"`
+	RunID             string    `json:"run_id"`
+	ContenderSlug     string    `json:"contender_slug"`
+	Domain            string    `json:"domain"`
+	TargetURL         string    `json:"target_url"`
+	Verdict           string    `json:"verdict"`
+	VerdictSource     string    `json:"verdict_source"`
+	VerdictReason     *string   `json:"verdict_reason,omitempty"`
+	Confidence        *float64  `json:"confidence"`
+	EvidenceQuality   string    `json:"evidence_quality"`
+	Title             *string   `json:"title,omitempty"`
+	VisibleTextSample *string   `json:"visible_text_sample,omitempty"`
+	ScreenshotID      *string   `json:"-"`
+	ScreenshotURL     *string   `json:"screenshot_url,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // ResolveFlagInput specifies an admin resolution for a flagged verdict.
@@ -349,18 +373,19 @@ type PublicDomainsCatalog struct {
 // MatrixCell is a compact public-safe domain x contender cell for the latest completed daily run.
 // It intentionally omits `visible_text_sample`, raw HTML, credentials, and `error_message`.
 type MatrixCell struct {
-	AttemptID     int64    `json:"attempt_id"`
-	Domain        string   `json:"domain"`
-	ContenderSlug string   `json:"contender_slug"`
-	Verdict       string   `json:"verdict"`
-	VerdictSource string   `json:"verdict_source"`
-	VerdictReason string   `json:"verdict_reason,omitempty"`
-	HTTPStatus    *int     `json:"http_status,omitempty"`
-	TimingMS      int      `json:"timing_ms"`
-	PeakMemoryMB  *float64 `json:"peak_memory_mb,omitempty"`
-	MemoryScope   string   `json:"memory_scope"`
-	ScreenshotID  *string  `json:"-"`
-	ScreenshotURL *string  `json:"screenshot_url,omitempty"`
+	AttemptID       int64    `json:"attempt_id"`
+	Domain          string   `json:"domain"`
+	ContenderSlug   string   `json:"contender_slug"`
+	Verdict         string   `json:"verdict"`
+	VerdictSource   string   `json:"verdict_source"`
+	VerdictReason   string   `json:"verdict_reason,omitempty"`
+	EvidenceQuality string   `json:"evidence_quality,omitempty"`
+	HTTPStatus      *int     `json:"http_status,omitempty"`
+	TimingMS        int      `json:"timing_ms"`
+	PeakMemoryMB    *float64 `json:"peak_memory_mb,omitempty"`
+	MemoryScope     string   `json:"memory_scope"`
+	ScreenshotID    *string  `json:"-"`
+	ScreenshotURL   *string  `json:"screenshot_url,omitempty"`
 }
 
 // ScreenshotPath formats the canonical public API path for a non-empty screenshot ID.
