@@ -101,6 +101,25 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 		}
 	}
 
+	raw0009, err := fs.ReadFile(migrations.FS, "0009_retire_crawlee_python.sql")
+	if err != nil {
+		t.Fatalf("read 0009_retire_crawlee_python.sql: %v", err)
+	}
+	sql0009 := string(raw0009)
+	for _, tok := range []string{
+		"UPDATE bench.contenders",
+		"enabled = FALSE",
+		"live_test_enabled = FALSE",
+		"'crawlee-python'",
+	} {
+		if !strings.Contains(sql0009, tok) {
+			t.Errorf("0009_retire_crawlee_python.sql missing expected token %q", tok)
+		}
+	}
+	if strings.Contains(strings.ToUpper(sql0009), "DELETE") {
+		t.Errorf("0009_retire_crawlee_python.sql must disable crawlee-python without deleting historical rows")
+	}
+
 	for _, name := range files {
 		content, readErr := fs.ReadFile(migrations.FS, name)
 		if readErr != nil {

@@ -48,11 +48,34 @@ jobs:
       - name: Python adapter runtime & version checker tests
         run: |
           python3 -m unittest adapters/_shared/test_py_runtime.py
-          PYTHONPATH=adapters python3 -m unittest adapters/crawlee-python/test_crawlee_python.py
           python3 -m unittest scripts/test_check_contender_versions.py
 
       - name: Node adapter runtime tests
         run: node --test adapters/_shared/test_node_runtime.mjs adapters/firecrawl/test_firecrawl_proxy.mjs adapters/lightpanda/test_lightpanda.mjs
+
+  rust-adapter-test:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native TLS build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev perl pkg-config
+
+      - name: Set up Rust 1.98
+        uses: dtolnay/rust-toolchain@1.98
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: adapters/wreq
+
+      - name: Rust wreq adapter tests
+        run: cargo test --manifest-path adapters/wreq/Cargo.toml --locked
 
   postgres-integration:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

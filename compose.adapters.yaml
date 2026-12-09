@@ -2,7 +2,7 @@ name: proxier-adapters
 
 services:
   # ---------------------------------------------------------------------------
-  # HTTP Adapters (2)
+  # HTTP Adapters (3)
   # ---------------------------------------------------------------------------
   adapter-curl-cffi:
     init: true
@@ -27,6 +27,22 @@ services:
     build:
       context: ./adapters
       dockerfile: scrapy/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+    cpus: "0.5"
+    mem_limit: 256m
+    pids_limit: 64
+    networks:
+      - proxier-adapters-net
+
+  adapter-wreq:
+    init: true
+    image: proxier-adapter-wreq:latest
+    container_name: proxier-adapter-wreq
+    build:
+      context: ./adapters
+      dockerfile: wreq/Dockerfile
     restart: unless-stopped
     environment:
       ADAPTER_BIND_ADDR: ":8090"
@@ -275,24 +291,6 @@ services:
       dockerfile: scrapling/Dockerfile
     restart: unless-stopped
     environment:
-      ADAPTER_BIND_ADDR: ":8090"
-    shm_size: 256m
-    cpus: "1.0"
-    mem_limit: 1536m
-    pids_limit: 256
-    networks:
-      - proxier-adapters-net
-
-  adapter-crawlee-python:
-    init: true
-    image: proxier-adapter-crawlee-python:latest
-    container_name: proxier-adapter-crawlee-python
-    build:
-      context: ./adapters
-      dockerfile: crawlee-python/Dockerfile
-    restart: unless-stopped
-    environment:
-      CRAWLEE_MEMORY_MBYTES: "1800"
       ADAPTER_BIND_ADDR: ":8090"
     shm_size: 256m
     cpus: "1.0"

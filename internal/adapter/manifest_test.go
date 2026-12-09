@@ -291,8 +291,9 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 			// Verify adapter code and dependency manifest exist.
 			hasPy := fileExists(filepath.Join(adapterDir, "app.py")) && fileExists(filepath.Join(adapterDir, "requirements.txt"))
 			hasNode := fileExists(filepath.Join(adapterDir, "app.mjs")) && fileExists(filepath.Join(adapterDir, "package.json"))
-			if !hasPy && !hasNode {
-				t.Errorf("%s must contain either (app.py + requirements.txt) or (app.mjs + package.json)", c.Slug)
+			hasRust := fileExists(filepath.Join(adapterDir, "Cargo.toml")) && fileExists(filepath.Join(adapterDir, "src", "main.rs"))
+			if !hasPy && !hasNode && !hasRust {
+				t.Errorf("%s must contain (app.py + requirements.txt), (app.mjs + package.json), or (Cargo.toml + src/main.rs)", c.Slug)
 			}
 
 			// Verify compose service definition.
@@ -606,7 +607,7 @@ func TestAdapterVersionsManifestIntegrity(t *testing.T) {
 		bySlug[e.Slug] = e
 
 		switch e.Source {
-		case "pypi", "npm":
+		case "pypi", "npm", "crates_io":
 			if strings.TrimSpace(e.Package) == "" {
 				t.Errorf("%s (%s) missing package name", e.Slug, e.Source)
 			}

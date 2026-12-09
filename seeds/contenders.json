@@ -32,6 +32,22 @@
     "live_test_enabled": true
   },
   {
+    "slug": "wreq",
+    "display_name": "wreq",
+    "kind": "http",
+    "language": "rust",
+    "default_mode": "HTTP impersonation (Chrome TLS default)",
+    "headed": false,
+    "supports_screenshots": false,
+    "memory_scope": "container_cgroup",
+    "license": "Apache-2.0",
+    "repo_url": "https://github.com/0x676e67/wreq",
+    "version_pin": null,
+    "notes": null,
+    "enabled": true,
+    "live_test_enabled": true
+  },
+  {
     "slug": "playwright",
     "display_name": "Playwright",
     "kind": "browser",
@@ -96,24 +112,8 @@
     "live_test_enabled": true
   },
   {
-    "slug": "crawlee-python",
-    "display_name": "Crawlee (Python)",
-    "kind": "browser",
-    "language": "python",
-    "default_mode": "PlaywrightCrawler",
-    "headed": false,
-    "supports_screenshots": true,
-    "memory_scope": "container_cgroup",
-    "license": "Apache-2.0",
-    "repo_url": "https://github.com/apify/crawlee-python",
-    "version_pin": null,
-    "notes": null,
-    "enabled": true,
-    "live_test_enabled": true
-  },
-  {
     "slug": "crawlee-js",
-    "display_name": "Crawlee (JS)",
+    "display_name": "Crawlee",
     "kind": "browser",
     "language": "node",
     "default_mode": "PlaywrightCrawler",
