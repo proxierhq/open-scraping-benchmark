@@ -18,7 +18,6 @@ func NewEngine(judge SemanticJudge) *Engine {
 }
 
 const (
-	minJevBlankOverrideConfidence   = 0.85
 	minJevSoftWallConfirmConfidence = 0.55
 )
 
@@ -28,18 +27,19 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	t1 := ClassifyTier1(input)
 	visualQuality, evidenceQuality := resolveEvidenceQualities(input, t1.UncappedRunes)
 
-	// Downgrade Tier 1 pass to ambiguous when visual screenshot sanity detects a
-	// blank canvas or empty-body shell so Tier 2 can review (or fallback blocks).
-	if t1.Outcome == Tier1Pass {
-		switch evidenceQuality {
-		case EvidenceDegradedBlank:
-			t1.Outcome = Tier1Ambiguous
-			t1.FallbackVerdict = VerdictBlocked
-			t1.Reason = "screenshot_blank_ambiguous"
-		case EvidenceDegradedEmptyBody:
-			t1.Outcome = Tier1Ambiguous
-			t1.FallbackVerdict = VerdictBlocked
-			t1.Reason = "screenshot_empty_body_ambiguous"
+	// Downgrade Tier 1 pass or ambiguous fallback to blocked when visual screenshot
+	// sanity detects a blank canvas or empty-body shell so Tier 2 can review (and
+	// fallback or pure Tier 1 mode always blocks).
+	if (t1.Outcome == Tier1Pass || t1.Outcome == Tier1Ambiguous) && evidenceQuality.IsBlankOrEmptyBody() {
+		wasPass := t1.Outcome == Tier1Pass || t1.FallbackVerdict == VerdictPass
+		t1.Outcome = Tier1Ambiguous
+		t1.FallbackVerdict = VerdictBlocked
+		if wasPass {
+			if evidenceQuality == EvidenceDegradedBlank {
+				t1.Reason = "screenshot_blank_ambiguous"
+			} else {
+				t1.Reason = "screenshot_empty_body_ambiguous"
+			}
 		}
 	}
 
@@ -89,15 +89,19 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	}
 
 	// Enforce hard evidence & consistency guards on Tier 2 pass verdicts.
+	hasConf := decision.HasConfidence || decision.Confidence != nil
+	confVal := 0.0
+	if decision.Confidence != nil {
+		confVal = *decision.Confidence
+	}
 	if finalVerdict == VerdictPass {
 		isChallengeFlag := decision.IsBlockedOrChallenge != nil && *decision.IsBlockedOrChallenge
-		lowVisualConf := decision.Confidence == nil || *decision.Confidence < minJevBlankOverrideConfidence
 
 		switch {
-		case evidenceQuality == EvidenceDegradedBlank && (t1.UncappedRunes < minThinFallbackPassRunes || lowVisualConf || isChallengeFlag):
+		case evidenceQuality == EvidenceDegradedBlank:
 			finalVerdict = VerdictBlocked
 			reason = "evidence_blank_downgraded"
-		case evidenceQuality == EvidenceDegradedEmptyBody && (t1.UncappedRunes < minThinFallbackPassRunes || lowVisualConf || isChallengeFlag):
+		case evidenceQuality == EvidenceDegradedEmptyBody:
 			finalVerdict = VerdictBlocked
 			reason = "evidence_empty_body_downgraded"
 		case isChallengeFlag:
@@ -107,7 +111,7 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 			// Empty visible text cannot pass unless the screenshot itself was visually verified.
 			finalVerdict = VerdictBlocked
 			reason = "jev_empty_shell_override"
-		case decision.Confidence != nil && *decision.Confidence > 0 && *decision.Confidence < minJevSoftWallConfirmConfidence && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
+		case hasConf && confVal < minJevSoftWallConfirmConfidence && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
 			finalVerdict = VerdictBlocked
 			reason = "jev_low_confidence_override"
 		}
@@ -122,6 +126,9 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	var confPtr *float64
 	if decision.Confidence != nil {
 		c := *decision.Confidence
+		confPtr = &c
+	} else if decision.HasConfidence {
+		c := 0.0
 		confPtr = &c
 	}
 

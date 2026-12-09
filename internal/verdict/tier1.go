@@ -16,6 +16,8 @@ const (
 	minHTMLTextRatioBodyBytes    = 8192
 	minHTMLVisibleTextRatio      = 0.005 // 0.5% visible text vs raw HTML bytes on large shells
 	maxGenericCaptchaPassRunes   = 500   // rich HTTP 200 articles mentioning CAPTCHA are not interstitials
+	maxInterstitialPhraseRunes   = 600   // tight size cap for generic interstitial/device-verify phrases
+	maxImpervaInterruptionRunes  = 1200  // covers Imperva ~550-800 rune interruption interstitials without hitting long articles
 	tier1InspectTextMaxRunes     = 2000  // wider window for Tier 1 phrase matching (DB stays capped at 500)
 	minThinFallbackPassRunes     = 80    // ambiguous shells under 80 runes must default to blocked
 	minLowRatioFallbackPassRunes = 300   // low-ratio shells with thin text default to blocked
@@ -138,7 +140,7 @@ func ClassifyTier1(input Input) Tier1Result {
 		return makeResult(Tier1Ambiguous, VerdictError, "unexpected_content_type_ambiguous")
 	}
 
-	if input.BodyBytes == 0 && textRunes == 0 {
+	if input.BodyBytes == 0 && uncappedRunes == 0 {
 		return makeResult(Tier1Ambiguous, VerdictBlocked, "empty_body_ambiguous")
 	}
 
@@ -153,10 +155,10 @@ func ClassifyTier1(input Input) Tier1Result {
 			strings.HasPrefix(trimmedStruct, "[") ||
 			strings.HasPrefix(trimmedStruct, "<")
 		if !looksStructured && uncappedRunes < 20 {
-			return makeResult(Tier1Ambiguous, VerdictBlocked, "thin_content_ambiguous")
+			return makeResult(Tier1Ambiguous, VerdictPass, "thin_content_ambiguous")
 		}
 		if !looksStructured && input.IsLiveUnknownDomain && uncappedRunes < minThinFallbackPassRunes && input.BodyBytes > 0 && input.BodyBytes < 256 {
-			return makeResult(Tier1Ambiguous, VerdictBlocked, "live_unknown_borderline_ambiguous")
+			return makeResult(Tier1Ambiguous, VerdictPass, "live_unknown_borderline_ambiguous")
 		}
 		return makeResult(Tier1Pass, VerdictPass, "ok_structured_content")
 	}
@@ -168,9 +170,10 @@ func ClassifyTier1(input Input) Tier1Result {
 	if uncappedRunes < minHTMLPassRunes {
 		fallback := VerdictPass
 		lowRatio := isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && float64(uncappedRunes)/float64(input.BodyBytes) < minHTMLVisibleTextRatio
-		if uncappedRunes < minThinFallbackPassRunes ||
-			(isHTML && !hasTitle && input.BodyBytes > 0 && input.BodyBytes < 1024) ||
-			lowRatio {
+		if uncappedRunes == 0 ||
+			(isHTML && (uncappedRunes < minThinFallbackPassRunes ||
+				(!hasTitle && input.BodyBytes > 0 && input.BodyBytes < 1024) ||
+				lowRatio)) {
 			fallback = VerdictBlocked
 		}
 		return makeResult(Tier1Ambiguous, fallback, "thin_content_ambiguous")
@@ -199,7 +202,7 @@ func ClassifyTier1(input Input) Tier1Result {
 
 	if input.BodyBytes > 0 && input.BodyBytes < minHTMLPassBodyBytes {
 		fallback := VerdictPass
-		if uncappedRunes < 250 || (isHTML && !hasTitle) {
+		if isHTML && (uncappedRunes < 250 || !hasTitle) {
 			fallback = VerdictBlocked
 		}
 		return makeResult(Tier1Ambiguous, fallback, "small_body_ambiguous")
@@ -209,7 +212,7 @@ func ClassifyTier1(input Input) Tier1Result {
 		if uncappedRunes < minLiveUnknownPassRunes || (input.BodyBytes > 0 && input.BodyBytes < minLiveUnknownPassBodyBytes) || (isHTML && !hasTitle) {
 			fallback := VerdictPass
 			lowRatio := isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && float64(uncappedRunes)/float64(input.BodyBytes) < minHTMLVisibleTextRatio
-			if uncappedRunes < minThinFallbackPassRunes || (isHTML && !hasTitle && uncappedRunes < minLiveUnknownPassRunes) || lowRatio {
+			if isHTML && (uncappedRunes < minThinFallbackPassRunes || (!hasTitle && uncappedRunes < minLiveUnknownPassRunes) || lowRatio) {
 				fallback = VerdictBlocked
 			}
 			return makeResult(Tier1Ambiguous, fallback, "live_unknown_borderline_ambiguous")
@@ -274,7 +277,8 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		}
 	}
 	if strings.Contains(combined, "datadome") &&
-		(isNonOKStatus || containsAny(combined, "captcha", "blocked", "verify", "access denied", "interstitial", "human") || uncappedRunes < 250) {
+		(isNonOKStatus || containsAny(combined, "captcha", "blocked", "verify", "access denied", "interstitial", "human") || uncappedRunes < 250 ||
+			isBareDataDomeShell(lowerTitle, input.TargetURL, input.FinalURL, input.BodyBytes, uncappedRunes)) {
 		return "waf_datadome_interstitial", true
 	}
 
@@ -330,9 +334,17 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		return "waf_aws_challenge", true
 	}
 
-	// 9b. Amazon continue-shopping & robot-check interstitials (ungated by challenge size).
+	// 9b. Amazon continue-shopping & robot-check interstitials.
+	// Gate "click the button below to continue shopping" by interstitial size (< 600 runes)
+	// or corroborating Amazon bot/CAPTCHA markers so rich genuine cart pages are not hard-blocked.
+	hasAmazonBotMarker := containsAny(combined,
+		"not a robot",
+		"/errors/validatecaptcha",
+		"opfcaptcha",
+	) || containsAny(lowerFinalURL, "/errors/validatecaptcha", "opfcaptcha") ||
+		containsAny(location, "/errors/validatecaptcha", "opfcaptcha")
+
 	if containsAny(combined,
-		"click the button below to continue shopping",
 		"enter the characters you see below",
 		"type the characters you see in this image",
 		"sorry, we just need to make sure you're not a robot",
@@ -340,7 +352,9 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		"/errors/validatecaptcha",
 		"opfcaptcha",
 	) || containsAny(lowerFinalURL, "/errors/validatecaptcha", "opfcaptcha") ||
-		containsAny(location, "/errors/validatecaptcha", "opfcaptcha") {
+		containsAny(location, "/errors/validatecaptcha", "opfcaptcha") ||
+		(strings.Contains(combined, "click the button below to continue shopping") &&
+			(uncappedRunes < maxInterstitialPhraseRunes || hasAmazonBotMarker)) {
 		return "bot_wall_amazon_interstitial", true
 	}
 
@@ -383,14 +397,19 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		(isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue")) {
 		return "bot_wall_js_cookie_challenge", true
 	}
-	// High-specificity challenge/interstitial signatures must NOT be bypassed by
-	// challenge-size gating (e.g. ~600-rune Imperva/Akamai/device-check pages).
-	if containsAny(combined,
-		"pardon our interruption",
-		"client challenge",
-		"verifying the device",
-		"the requested content will be available after verification",
-	) {
+	// Generic challenge/interstitial signatures gated by title/size/corroboration so
+	// ordinary editorial articles and tutorials mentioning these phrases are never hard-blocked.
+	if lowerTitle == "client challenge" ||
+		(strings.Contains(combined, "client challenge") && (isChallengeSized || uncappedRunes < maxInterstitialPhraseRunes)) {
+		return "bot_wall_interstitial", true
+	}
+	if (isNonOKStatus || uncappedRunes < maxInterstitialPhraseRunes) &&
+		containsAny(combined, "verifying the device", "the requested content will be available after verification") {
+		return "bot_wall_interstitial", true
+	}
+	if strings.Contains(combined, "pardon our interruption") &&
+		(isNonOKStatus || uncappedRunes < maxImpervaInterruptionRunes ||
+			containsAny(combined, "something about your browser", "think you were a bot")) {
 		return "bot_wall_interstitial", true
 	}
 	if containsAny(lowerTitle,
@@ -406,9 +425,10 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	return "", false
 }
 
-// isBareDataDomeShell detects DataDome challenge/interstitial shells carrying an
-// `x-datadome` header where the page title is empty or a bare brand/domain slug
-// (such as "etsycom" or "etsy.com") paired with thin or low-density content.
+// isBareDataDomeShell detects DataDome challenge/interstitial shells where the page
+// title is empty or matches the normalized target/final host (exact host such as
+// "etsy.com" or dot-stripped host such as "etsycom"), avoiding arbitrary dotted strings
+// like "v2.1" release notes.
 func isBareDataDomeShell(lowerTitle, targetURL, finalURL string, bodyBytes int64, uncappedRunes int) bool {
 	isLowDensity := bodyBytes >= minHTMLTextRatioBodyBytes &&
 		float64(uncappedRunes)/float64(bodyBytes) < minHTMLVisibleTextRatio
@@ -421,7 +441,7 @@ func isBareDataDomeShell(lowerTitle, targetURL, finalURL string, bodyBytes int64
 		return false
 	}
 
-	// Compare against normalized hostnames from TargetURL and FinalURL.
+	// Compare strictly against normalized hostnames from TargetURL and FinalURL.
 	for _, raw := range []string{targetURL, finalURL} {
 		u, err := url.Parse(strings.TrimSpace(raw))
 		if err != nil {
@@ -441,41 +461,12 @@ func isBareDataDomeShell(lowerTitle, targetURL, finalURL string, bodyBytes int64
 			return true
 		}
 
-		firstLabel := bareHost
-		if dot := strings.IndexByte(bareHost, '.'); dot > 0 {
-			firstLabel = bareHost[:dot]
-		}
-		if (lowerTitle == host || lowerTitle == bareHost || lowerTitle == firstLabel) && isThinOrLowDensity {
+		if (lowerTitle == host || lowerTitle == bareHost) && isThinOrLowDensity {
 			return true
-		}
-	}
-
-	// Fallback when URLs are absent or redirected: bare domain/concatenated-TLD slug on a thin/low-density shell.
-	if isThinOrLowDensity && len(lowerTitle) <= 32 {
-		if strings.Contains(lowerTitle, ".") {
-			return true
-		}
-		for _, tld := range []string{"com", "org", "net"} {
-			if len(lowerTitle) > len(tld)+2 && strings.HasSuffix(lowerTitle, tld) && isAllLowerAlphaNum(lowerTitle) {
-				return true
-			}
 		}
 	}
 
 	return false
-}
-
-func isAllLowerAlphaNum(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return false
-		}
-	}
-	return true
 }
 
 func cloudflareReason(status int) string {

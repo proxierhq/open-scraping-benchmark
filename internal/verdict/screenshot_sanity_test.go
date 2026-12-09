@@ -210,6 +210,39 @@ func makeRichPopulatedWebP(t *testing.T) []byte {
 	return encodeTestWebP(t, img)
 }
 
+func makeVP8LHeaderOnlyWebP(w, h int) []byte {
+	var bw bitWriter
+	bw.writeBits(0x2f, 8)         // VP8L signature
+	bw.writeBits(uint64(w-1), 14) // width - 1
+	bw.writeBits(uint64(h-1), 14) // height - 1
+	bw.writeBits(0, 1)            // alpha_is_used = 0
+	bw.writeBits(0, 3)            // version = 0
+	vp8l := bw.bytes()            // 5 bytes
+	pad := len(vp8l) & 1
+	chunkLen := 8 + len(vp8l) + pad
+	out := make([]byte, 12+chunkLen)
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(4+chunkLen))
+	copy(out[8:12], "WEBP")
+	copy(out[12:16], "VP8L")
+	binary.LittleEndian.PutUint32(out[16:20], uint32(len(vp8l)))
+	copy(out[20:20+len(vp8l)], vp8l)
+	return out
+}
+
+func makeMinimalistText1280x720WebP(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 1280, 720))
+	fillRect(img, 0, 0, 1280, 720, color.NRGBA{255, 255, 255, 255})
+	ink := color.NRGBA{0, 0, 0, 255}
+	// Four readable dark horizontal lines of text inside the body region (y = 20%..90% -> 144..648):
+	// 4 lines x 580px x 2px = 4,640 dark px out of 921,600 (~0.50% -> dom ~99.5%, std ~18).
+	for _, y := range []int{200, 240, 280, 320} {
+		fillRect(img, 120, y, 700, y+2, ink)
+	}
+	return encodeTestWebP(t, img)
+}
+
 func TestAnalyzeScreenshotFixtures(t *testing.T) {
 	t.Run("no_screenshot on nil or empty bytes", func(t *testing.T) {
 		if got := AnalyzeScreenshot(nil); got.Quality != EvidenceNoScreenshot {
@@ -223,6 +256,30 @@ func TestAnalyzeScreenshotFixtures(t *testing.T) {
 	t.Run("decode_error on corrupt bytes", func(t *testing.T) {
 		if got := AnalyzeScreenshot([]byte("not a webp image")); got.Quality != EvidenceDecodeError {
 			t.Fatalf("Quality = %q, want %q", got.Quality, EvidenceDecodeError)
+		}
+	})
+
+	t.Run("decode_error on oversized WebP headers before full decode", func(t *testing.T) {
+		cases := []struct {
+			name string
+			w, h int
+		}{
+			{"huge 16000x16000 bomb header", 16000, 16000},
+			{"width exceeds 2560", 2561, 720},
+			{"height exceeds 2560", 720, 2561},
+			{"pixels exceed 4M cap (2560x2560)", 2560, 2560},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				hdr := makeVP8LHeaderOnlyWebP(tc.w, tc.h)
+				cfg, err := webp.DecodeConfig(bytes.NewReader(hdr))
+				if err != nil || cfg.Width != tc.w || cfg.Height != tc.h {
+					t.Fatalf("DecodeConfig = (%dx%d, %v), want (%dx%d, nil)", cfg.Width, cfg.Height, err, tc.w, tc.h)
+				}
+				if got := AnalyzeScreenshot(hdr); got.Quality != EvidenceDecodeError {
+					t.Fatalf("AnalyzeScreenshot(%dx%d) = %q, want %q", tc.w, tc.h, got.Quality, EvidenceDecodeError)
+				}
+			})
 		}
 	})
 
@@ -241,7 +298,7 @@ func TestAnalyzeScreenshotFixtures(t *testing.T) {
 		if stats.Quality != EvidenceDegradedEmptyBody {
 			t.Fatalf("Quality = %q, want %q (stats=%+v)", stats.Quality, EvidenceDegradedEmptyBody, stats)
 		}
-		if stats.BodyDominantFrac < 0.95 || stats.BodyEdgeDensity >= 0.015 {
+		if stats.BodyDominantFrac < 0.95 || stats.BodyEdgeDensity >= 0.015 || stats.BodyLuminanceStdDev >= 8.0 {
 			t.Errorf("unexpected empty-body stats: %+v", stats)
 		}
 	})
@@ -253,6 +310,35 @@ func TestAnalyzeScreenshotFixtures(t *testing.T) {
 		}
 		if stats.BodyDominantFrac < 0.92 || stats.BodyEdgeDensity >= 0.022 {
 			t.Errorf("unexpected sparse stats: %+v", stats)
+		}
+	})
+
+	t.Run("verified on minimalist 1280x720 white page with 4 readable dark text lines", func(t *testing.T) {
+		webpBytes := makeMinimalistText1280x720WebP(t)
+		stats := AnalyzeScreenshot(webpBytes)
+		if stats.Quality != EvidenceVerified {
+			t.Fatalf("Quality = %q, want %q (stats=%+v)", stats.Quality, EvidenceVerified, stats)
+		}
+		if stats.LuminanceStdDev < 14.0 || stats.LuminanceStdDev > 24.0 {
+			t.Errorf("LuminanceStdDev = %.2f, expected ~18", stats.LuminanceStdDev)
+		}
+		if stats.DominantBucketFrac < 0.99 || stats.DominantBucketFrac > 0.999 {
+			t.Errorf("DominantBucketFrac = %.4f, expected ~0.995", stats.DominantBucketFrac)
+		}
+
+		// Confirm Engine.Evaluate passes a minimalist rendered text page cleanly on Tier 1.
+		res := NewEngine(nil).Evaluate(context.Background(), Input{
+			TargetURL:         "https://minimal.example.com/status",
+			FinalURL:          "https://minimal.example.com/status",
+			HTTPStatus:        200,
+			Title:             "Minimalist Status Page",
+			ContentType:       "text/html; charset=utf-8",
+			BodyBytes:         2400,
+			VisibleTextSample: strings.Repeat("All API endpoints and background job queues are operational with normal latency across all regions. ", 3),
+			ScreenshotBytes:   webpBytes,
+		})
+		if res.Verdict != VerdictPass || res.EvidenceQuality != EvidenceVerified {
+			t.Fatalf("Engine.Evaluate = (%q, %q, %q), want (pass, verified)", res.Verdict, res.Reason, res.EvidenceQuality)
 		}
 	})
 
@@ -450,6 +536,123 @@ func TestEngineScreenshotSanityAndTier2Guards(t *testing.T) {
 		}
 		if res.Verdict != VerdictBlocked {
 			t.Fatalf("Verdict = %q, want blocked in pure Tier 1 mode", res.Verdict)
+		}
+	})
+
+	t.Run("Tier 1 ambiguous live response with blank WebP forces blocked fallback", func(t *testing.T) {
+		// 320-rune live unknown domain response normally gets Tier1Ambiguous with FallbackVerdict: VerdictPass.
+		// With a blank WebP screenshot, fallback MUST be forced to VerdictBlocked (both pure Tier 1 and Jev error fallback).
+		live320 := strings.Repeat("Navigation header item summary text. ", 9) // ~333 runes (< 350)
+		in := Input{
+			TargetURL:           "https://live-unknown.example.com/page",
+			FinalURL:            "https://live-unknown.example.com/page",
+			HTTPStatus:          200,
+			Title:               "Live Page",
+			ContentType:         "text/html",
+			BodyBytes:           12000,
+			VisibleTextSample:   live320,
+			IsLiveUnknownDomain: true,
+			ScreenshotBytes:     blankWebP,
+		}
+		// Pure Tier 1 mode.
+		pureRes := NewEngine(nil).Evaluate(context.Background(), in)
+		if pureRes.Verdict != VerdictBlocked || pureRes.EvidenceQuality != EvidenceDegradedBlank {
+			t.Fatalf("pure Tier 1 = (%q, %q, %q), want (blocked, degraded_blank)", pureRes.Verdict, pureRes.Reason, pureRes.EvidenceQuality)
+		}
+		// Tier 2 error fallback mode.
+		failingJudge := &spyJudge{err: context.DeadlineExceeded}
+		fbRes := NewEngine(failingJudge).Evaluate(context.Background(), in)
+		if fbRes.Verdict != VerdictBlocked || fbRes.Source != SourceTier1Fallback || fbRes.EvidenceQuality != EvidenceDegradedBlank {
+			t.Fatalf("Tier 2 fallback = (%q, %q, %q), want (blocked, tier1_fallback, degraded_blank)", fbRes.Verdict, fbRes.Source, fbRes.EvidenceQuality)
+		}
+	})
+
+	t.Run("empty-body WebP with long text is downgraded to blocked even when Jev passes at confidence 1.0", func(t *testing.T) {
+		spy := &spyJudge{
+			decision: JudgeDecision{
+				Verdict:              VerdictPass,
+				Confidence:           floatPtr(1.0),
+				HasConfidence:        true,
+				IsBlockedOrChallenge: boolPtr(false),
+				Model:                "jev-1.14.0",
+			},
+		}
+		engine := NewEngine(spy)
+		res := engine.Evaluate(context.Background(), Input{
+			TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+			FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+			HTTPStatus:        200,
+			Title:             "Amazon.com",
+			ContentType:       "text/html",
+			BodyBytes:         52000,
+			VisibleTextSample: strings.Repeat("Header menu account orders cart navigation links accessibility footer. ", 12),
+			ScreenshotBytes:   emptyBodyWebP,
+		})
+		if spy.calls.Load() != 1 {
+			t.Fatalf("expected Tier 2 judge to be invoked once, got %d", spy.calls.Load())
+		}
+		if res.Verdict != VerdictBlocked || res.Reason != "evidence_empty_body_downgraded" || res.EvidenceQuality != EvidenceDegradedEmptyBody {
+			t.Fatalf("got (%q, %q, %q), want (blocked, evidence_empty_body_downgraded, degraded_empty_body)", res.Verdict, res.Reason, res.EvidenceQuality)
+		}
+	})
+
+	t.Run("blank WebP with long text is downgraded to blocked even when Jev passes at confidence 1.0", func(t *testing.T) {
+		spy := &spyJudge{
+			decision: JudgeDecision{
+				Verdict:              VerdictPass,
+				Confidence:           floatPtr(1.0),
+				HasConfidence:        true,
+				IsBlockedOrChallenge: boolPtr(false),
+				Model:                "jev-1.14.0",
+			},
+		}
+		engine := NewEngine(spy)
+		res := engine.Evaluate(context.Background(), Input{
+			TargetURL:         "https://shell.example.com/item",
+			HTTPStatus:        200,
+			Title:             "Store",
+			ContentType:       "text/html",
+			BodyBytes:         32000,
+			VisibleTextSample: richText,
+			ScreenshotBytes:   blankWebP,
+		})
+		if res.Verdict != VerdictBlocked || res.Reason != "evidence_blank_downgraded" || res.EvidenceQuality != EvidenceDegradedBlank {
+			t.Fatalf("got (%q, %q, %q), want (blocked, evidence_blank_downgraded, degraded_blank)", res.Verdict, res.Reason, res.EvidenceQuality)
+		}
+	})
+
+	t.Run("Jev pass with explicit confidence 0.0 on soft-wall probe is overridden to blocked", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "jev-1.14.0",
+				"answers": {
+					"verdict": {"choice": "pass", "confidence": 0.0},
+					"is_blocked_or_challenge": {"noul": false}
+				}
+			}`))
+		}))
+		defer srv.Close()
+
+		judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewJevJudge: %v", err)
+		}
+		engine := NewEngine(judge)
+		res := engine.Evaluate(context.Background(), Input{
+			TargetURL:         "https://news.example.com/story",
+			FinalURL:          "https://news.example.com/story",
+			HTTPStatus:        200,
+			Title:             "Security Check",
+			ContentType:       "text/html",
+			BodyBytes:         8000,
+			VisibleTextSample: "We detected unusual activity from your network. Please enable cookies and refresh to continue reading. " + richText,
+		})
+		if res.Verdict != VerdictBlocked || res.Reason != "jev_low_confidence_override" || res.Source != SourceTier2Jev {
+			t.Fatalf("got (%q, %q, %q), want (blocked, jev_low_confidence_override, tier2_jev)", res.Verdict, res.Reason, res.Source)
+		}
+		if res.Confidence == nil || *res.Confidence != 0.0 {
+			t.Fatalf("Confidence = %v, want explicit 0.0", res.Confidence)
 		}
 	})
 

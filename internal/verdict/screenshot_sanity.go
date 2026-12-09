@@ -62,35 +62,53 @@ func (q EvidenceQuality) IsMismatch() bool {
 const (
 	blankMaxStdDev           = 5.0
 	blankMinDominantFrac     = 0.985
+	blankSoftMaxStdDev       = 8.0
+	blankSoftMinDominantFrac = 0.992
+	blankSoftMaxEdgeDensity  = 0.002
 	emptyBodyMinDominantFrac = 0.95
 	emptyBodyMaxEdgeDensity  = 0.015
+	emptyBodyMaxStdDev       = 8.0
 	sparseMinDominantFrac    = 0.92
 	sparseMaxEdgeDensity     = 0.022
+	sparseMaxEdgeToInk       = 0.35
 	edgeGradientThreshold    = 18
 	lumaBucketCount          = 32 // 256 luminance levels grouped into width-8 buckets (luma >> 3)
-	maxAnalyzeDimension      = 16384
-	maxAnalyzePixels         = 32_000_000
+	maxAnalyzeDimension      = 2560
+	maxAnalyzePixels         = 4_000_000
 )
 
 // ScreenshotStats holds deterministic luminance and body-region edge statistics
 // computed from a decoded WebP screenshot.
 type ScreenshotStats struct {
-	Quality            EvidenceQuality
-	Width              int
-	Height             int
-	LuminanceMean      float64
-	LuminanceStdDev    float64
-	DominantBucketFrac float64
-	BodyDominantFrac   float64
-	BodyEdgeDensity    float64
+	Quality             EvidenceQuality
+	Width               int
+	Height              int
+	LuminanceMean       float64
+	LuminanceStdDev     float64
+	DominantBucketFrac  float64
+	FullEdgeDensity     float64
+	BodyLuminanceStdDev float64
+	BodyDominantFrac    float64
+	BodyEdgeDensity     float64
 }
 
-// AnalyzeScreenshot decodes a WebP screenshot and classifies its visual integrity
-// using full-frame luminance spread/dominance and body-region (y = 20%..90%)
-// dominance and gradient edge density.
+func validAnalyzeDimensions(w, h int) bool {
+	return w > 0 && h > 0 &&
+		w <= maxAnalyzeDimension && h <= maxAnalyzeDimension &&
+		int64(w)*int64(h) <= maxAnalyzePixels
+}
+
+// AnalyzeScreenshot validates WebP header dimensions before decoding and classifies
+// visual integrity using full-frame luminance spread/dominance/edges and body-region
+// (y = 20%..90%) variance, dominance, and gradient edge density.
 func AnalyzeScreenshot(webpBytes []byte) ScreenshotStats {
 	if len(webpBytes) == 0 {
 		return ScreenshotStats{Quality: EvidenceNoScreenshot}
+	}
+
+	cfg, err := webp.DecodeConfig(bytes.NewReader(webpBytes))
+	if err != nil || !validAnalyzeDimensions(cfg.Width, cfg.Height) {
+		return ScreenshotStats{Quality: EvidenceDecodeError}
 	}
 
 	img, err := webp.Decode(bytes.NewReader(webpBytes))
@@ -111,15 +129,46 @@ func analyzeImage(img image.Image) ScreenshotStats {
 
 	totalPixels := len(luma)
 	var (
-		sum     uint64
-		sumSq   uint64
-		buckets [lumaBucketCount]int
+		sum       uint64
+		sumSq     uint64
+		buckets   [lumaBucketCount]int
+		fullEdges int
 	)
-	for _, v := range luma {
-		u := uint64(v)
-		sum += u
-		sumSq += u * u
-		buckets[v>>3]++
+	for y := 0; y < h; y++ {
+		rowStart := y * w
+		hasBelow := y+1 < h
+		for x := 0; x < w; x++ {
+			idx := rowStart + x
+			v := luma[idx]
+			u := uint64(v)
+			sum += u
+			sumSq += u * u
+			buckets[v>>3]++
+
+			p := int(v)
+			isEdge := false
+			if x+1 < w {
+				dx := p - int(luma[idx+1])
+				if dx < 0 {
+					dx = -dx
+				}
+				if dx > edgeGradientThreshold {
+					isEdge = true
+				}
+			}
+			if !isEdge && hasBelow {
+				dy := p - int(luma[idx+w])
+				if dy < 0 {
+					dy = -dy
+				}
+				if dy > edgeGradientThreshold {
+					isEdge = true
+				}
+			}
+			if isEdge {
+				fullEdges++
+			}
+		}
 	}
 
 	maxBucket := 0
@@ -136,6 +185,7 @@ func analyzeImage(img image.Image) ScreenshotStats {
 	}
 	stdDev := math.Sqrt(variance)
 	domFrac := float64(maxBucket) / float64(totalPixels)
+	fullEdgeDensity := float64(fullEdges) / float64(totalPixels)
 
 	yStart := (h * 20) / 100
 	yEnd := (h * 90) / 100
@@ -145,6 +195,8 @@ func analyzeImage(img image.Image) ScreenshotStats {
 	}
 
 	var (
+		bodySum     uint64
+		bodySumSq   uint64
 		bodyBuckets [lumaBucketCount]int
 		bodyPixels  int
 		bodyEdges   int
@@ -154,7 +206,11 @@ func analyzeImage(img image.Image) ScreenshotStats {
 		hasBelow := y+1 < yEnd
 		for x := 0; x < w; x++ {
 			idx := rowStart + x
-			p := int(luma[idx])
+			v := luma[idx]
+			u := uint64(v)
+			bodySum += u
+			bodySumSq += u * u
+			p := int(v)
 			bodyBuckets[p>>3]++
 			bodyPixels++
 
@@ -190,25 +246,47 @@ func analyzeImage(img image.Image) ScreenshotStats {
 		}
 	}
 
+	bodyMean := float64(bodySum) / float64(bodyPixels)
+	bodyVariance := float64(bodySumSq)/float64(bodyPixels) - bodyMean*bodyMean
+	if bodyVariance < 0 {
+		bodyVariance = 0
+	}
+	bodyStdDev := math.Sqrt(bodyVariance)
 	bodyDomFrac := float64(maxBodyBucket) / float64(bodyPixels)
 	bodyEdgeDensity := float64(bodyEdges) / float64(bodyPixels)
-
-	stats := ScreenshotStats{
-		Width:              w,
-		Height:             h,
-		LuminanceMean:      mean,
-		LuminanceStdDev:    stdDev,
-		DominantBucketFrac: domFrac,
-		BodyDominantFrac:   bodyDomFrac,
-		BodyEdgeDensity:    bodyEdgeDensity,
+	bodyNonDomPixels := bodyPixels - maxBodyBucket
+	bodyEdgeToInk := 0.0
+	if bodyNonDomPixels > 0 {
+		bodyEdgeToInk = float64(bodyEdges) / float64(bodyNonDomPixels)
 	}
 
+	stats := ScreenshotStats{
+		Width:               w,
+		Height:              h,
+		LuminanceMean:       mean,
+		LuminanceStdDev:     stdDev,
+		DominantBucketFrac:  domFrac,
+		FullEdgeDensity:     fullEdgeDensity,
+		BodyLuminanceStdDev: bodyStdDev,
+		BodyDominantFrac:    bodyDomFrac,
+		BodyEdgeDensity:     bodyEdgeDensity,
+	}
+
+	isBlank := (stdDev < blankMaxStdDev && domFrac >= blankMinDominantFrac) ||
+		(stdDev < blankSoftMaxStdDev && domFrac >= blankSoftMinDominantFrac && fullEdgeDensity < blankSoftMaxEdgeDensity)
+	isEmptyBody := bodyDomFrac >= emptyBodyMinDominantFrac &&
+		bodyEdgeDensity < emptyBodyMaxEdgeDensity &&
+		bodyStdDev < emptyBodyMaxStdDev
+	isSparse := bodyDomFrac >= sparseMinDominantFrac &&
+		bodyEdgeDensity < sparseMaxEdgeDensity &&
+		bodyEdgeToInk < sparseMaxEdgeToInk
+
 	switch {
-	case stdDev < blankMaxStdDev || domFrac >= blankMinDominantFrac:
+	case isBlank:
 		stats.Quality = EvidenceDegradedBlank
-	case bodyDomFrac >= emptyBodyMinDominantFrac && bodyEdgeDensity < emptyBodyMaxEdgeDensity:
+	case isEmptyBody:
 		stats.Quality = EvidenceDegradedEmptyBody
-	case bodyDomFrac >= sparseMinDominantFrac && bodyEdgeDensity < sparseMaxEdgeDensity:
+	case isSparse:
 		stats.Quality = EvidenceDegradedSparse
 	default:
 		stats.Quality = EvidenceVerified
@@ -221,7 +299,7 @@ func extractLuma(img image.Image) ([]uint8, int, int) {
 	bounds := img.Bounds()
 	w := bounds.Dx()
 	h := bounds.Dy()
-	if w <= 0 || h <= 0 || w > maxAnalyzeDimension || h > maxAnalyzeDimension || int64(w)*int64(h) > maxAnalyzePixels {
+	if !validAnalyzeDimensions(w, h) {
 		return nil, 0, 0
 	}
 

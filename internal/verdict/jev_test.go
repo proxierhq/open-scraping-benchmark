@@ -618,3 +618,53 @@ func TestBuildJevRequestExtendedStateAndTightenedCriteria(t *testing.T) {
 		t.Errorf("empty EvidenceQuality = %q, want %q", emptyReq.State.EvidenceQuality, EvidenceNoScreenshot)
 	}
 }
+
+func TestJevJudgeTracksExplicitZeroConfidence(t *testing.T) {
+	t.Run("explicit confidence 0.0 sets HasConfidence true", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"answers": {
+					"verdict": {"choice": "pass", "confidence": 0.0},
+					"is_blocked_or_challenge": {"noul": false}
+				}
+			}`))
+		}))
+		defer srv.Close()
+
+		judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewJevJudge: %v", err)
+		}
+		decision, err := judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Hello")
+		if err != nil {
+			t.Fatalf("Judge: %v", err)
+		}
+		if !decision.HasConfidence {
+			t.Fatal("HasConfidence = false, want true for explicit confidence 0.0")
+		}
+		if decision.Confidence == nil || *decision.Confidence != 0.0 {
+			t.Fatalf("Confidence = %v, want 0.0", decision.Confidence)
+		}
+	})
+
+	t.Run("omitted confidence leaves HasConfidence false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"verdict":{"choice":"pass"}}}`))
+		}))
+		defer srv.Close()
+
+		judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewJevJudge: %v", err)
+		}
+		decision, err := judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Hello")
+		if err != nil {
+			t.Fatalf("Judge: %v", err)
+		}
+		if decision.HasConfidence || decision.Confidence != nil {
+			t.Fatalf("got (HasConfidence=%v, Confidence=%v), want (false, nil)", decision.HasConfidence, decision.Confidence)
+		}
+	})
+}

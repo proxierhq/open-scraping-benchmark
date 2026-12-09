@@ -870,7 +870,7 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 				ContentType: "text/html",
 				BodyBytes:   14000,
 				VisibleTextSample: "Verifying the device... Please wait while we check your browser. " +
-					strings.Repeat("Automated session telemetry verification is running before loading vehicle inventory results. ", 6),
+					strings.Repeat("Automated session telemetry verification is running before loading vehicle inventory results. ", 5), // ~525 runes (> 500, < 600)
 			},
 			wantOutcome:  Tier1Blocked,
 			wantFallback: VerdictBlocked,
@@ -885,7 +885,7 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 				Title:             "Verification",
 				ContentType:       "text/html",
 				BodyBytes:         19000,
-				VisibleTextSample: strings.Repeat("Please wait for the browser check to complete. ", 12) + "The requested content will be available after verification.",
+				VisibleTextSample: strings.Repeat("Please wait for the browser check to complete. ", 10) + "The requested content will be available after verification.", // ~529 runes (> 500, < 600)
 			},
 			wantOutcome:  Tier1Blocked,
 			wantFallback: VerdictBlocked,
@@ -1001,6 +1001,146 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantFallback: VerdictPass,
 			wantReason:   "ok_content_threshold",
 		},
+		{
+			name: "rich editorial article mentioning client challenge passes without false hard-block",
+			input: Input{
+				TargetURL:   "https://blog.example.com/consulting/client-challenge-case-study",
+				FinalURL:    "https://blog.example.com/consulting/client-challenge-case-study",
+				HTTPStatus:  200,
+				Title:       "Solving Complex Enterprise Problems: A Client Challenge Retrospective",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   42000,
+				VisibleTextSample: "In this retrospective we examine how our engineering team approached a major client challenge during a multi-region database migration. " +
+					strings.Repeat("Detailed architecture notes covering replication lag, schema rollouts, canary traffic shifts, and latency verification across production clusters. ", 6),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "genuine rich shopping cart saying click the button below to continue shopping passes",
+			input: Input{
+				TargetURL:   "https://shop.example.com/cart",
+				FinalURL:    "https://shop.example.com/cart",
+				HTTPStatus:  200,
+				Title:       "Your Shopping Cart - Example Shop",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   54000,
+				VisibleTextSample: "Your shopping cart is currently empty. Click the button below to continue shopping our seasonal catalog and curated member deals. " +
+					strings.Repeat("Recommended categories: laptops, mechanical keyboards, studio monitors, standing desks, and ergonomic seating with free 2-day delivery and 30-day returns. ", 5),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "release notes titled v2.1 under 500 runes with x-datadome header is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://docs.example.com/releases/v2.1",
+				FinalURL:          "https://docs.example.com/releases/v2.1",
+				HTTPStatus:        200,
+				Title:             "v2.1",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         8400,
+				VisibleTextSample: "Release v2.1 introduces streaming query exports, improved connection pooling diagnostics, faster cold-start worker initialization, and updated TLS cipher defaults. Upgrade notes: run schema migrations before restarting worker nodes and check metrics.",
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "long technical tutorial mentioning verifying the device passes without false hard-block",
+			input: Input{
+				TargetURL:   "https://docs.example.com/security/webauthn",
+				FinalURL:    "https://docs.example.com/security/webauthn",
+				HTTPStatus:  200,
+				Title:       "Hardware Security Keys and Device Attestation Guide",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   38000,
+				VisibleTextSample: "When verifying the device attestation signature on your backend, validate the challenge nonce, origin, and authenticator counter. " +
+					strings.Repeat("Step-by-step code examples showing CBOR parsing, certificate chain validation, replay protection, and key rotation workflows for production services. ", 6),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "long news article mentioning pardon our interruption passes without false hard-block",
+			input: Input{
+				TargetURL:   "https://news.example.com/media/broadcast-history",
+				FinalURL:    "https://news.example.com/media/broadcast-history",
+				HTTPStatus:  200,
+				Title:       "The Evolution of Live Broadcast Standards",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   65000,
+				VisibleTextSample: "Classic television anchors often opened emergency updates with the phrase pardon our interruption before reading breaking bulletins. " +
+					strings.Repeat("Broadcast historians trace how satellite feeds, digital encoding, captioning pipelines, and regional studio handoffs evolved over five decades of live reporting. ", 18),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short 2-row CSV on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://data.example.org/export.csv",
+				FinalURL:            "https://data.example.org/export.csv",
+				HTTPStatus:          200,
+				ContentType:         "text/csv; charset=utf-8",
+				BodyBytes:           44,
+				VisibleTextSample:   "id,name,price\n1,Widget,19.99\n2,Gadget,29.99",
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "valid JSON string response on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://api.example.org/v1/health",
+				FinalURL:            "https://api.example.org/v1/health",
+				HTTPStatus:          200,
+				ContentType:         "application/json",
+				BodyBytes:           9,
+				VisibleTextSample:   `"healthy"`,
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "valid longer JSON string response on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://api.example.org/v1/status",
+				FinalURL:            "https://api.example.org/v1/status",
+				HTTPStatus:          200,
+				ContentType:         "application/json",
+				BodyBytes:           25,
+				VisibleTextSample:   `"service_status_ok_v2026"`,
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "live_unknown_borderline_ambiguous",
+		},
+		{
+			name: "short text/plain response on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://status.example.org/healthz.txt",
+				FinalURL:            "https://status.example.org/healthz.txt",
+				HTTPStatus:          200,
+				ContentType:         "text/plain",
+				BodyBytes:           17,
+				VisibleTextSample:   "status=ok\nv=1.2.3",
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "thin_content_ambiguous",
+		},
 	}
 
 	for _, tc := range tests {
@@ -1061,7 +1201,7 @@ func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.
 	// Place a hard interstitial phrase after rune 650 (beyond the 500-rune DB sample cap,
 	// but well inside the 2000-rune Tier 1 inspection window).
 	prefix := strings.Repeat("Navigation menu header category item link. ", 16) // ~688 runes
-	text := prefix + "Click the button below to continue shopping."
+	text := prefix + "Sorry, we just need to make sure you're not a robot."
 
 	got := ClassifyTier1(Input{
 		TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",

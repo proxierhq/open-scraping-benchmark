@@ -41,6 +41,7 @@ var (
 type JudgeDecision struct {
 	Verdict              Verdict
 	Confidence           *float64
+	HasConfidence        bool
 	IsBlockedOrChallenge *bool
 	Model                string
 	Reason               string
@@ -291,6 +292,7 @@ func (j *JevJudge) parseDecision(resp jevResponse) (JudgeDecision, error) {
 	return JudgeDecision{
 		Verdict:              choice,
 		Confidence:           confPtr,
+		HasConfidence:        confPtr != nil,
 		IsBlockedOrChallenge: blockedPtr,
 		Model:                j.model,
 		Reason:               "jev_classified_" + string(choice),
