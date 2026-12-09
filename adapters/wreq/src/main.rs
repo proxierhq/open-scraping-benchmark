@@ -622,12 +622,12 @@ impl NormalizedCollector {
     }
 }
 
-fn find_closing_raw_tag<F: FnMut() -> bool>(
+fn find_closing_raw_tag_span<F: FnMut() -> bool>(
     bytes: &[u8],
     start: usize,
     tag: &str,
     is_expired: &mut F,
-) -> Result<usize, DeadlineExceeded> {
+) -> Result<(usize, usize), DeadlineExceeded> {
     let tag_bytes = tag.as_bytes();
     let mut i = start;
     let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
@@ -659,12 +659,13 @@ fn find_closing_raw_tag<F: FnMut() -> bool>(
                     }
                     end += 1;
                 }
-                return Ok(if end < bytes.len() { end + 1 } else { bytes.len() });
+                let after_close = if end < bytes.len() { end + 1 } else { bytes.len() };
+                return Ok((i, after_close));
             }
         }
         i += 1;
     }
-    Ok(bytes.len())
+    Ok((bytes.len(), bytes.len()))
 }
 
 fn find_tag_end<F: FnMut() -> bool>(
@@ -761,7 +762,6 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
     let mut title = NormalizedCollector::new(MAX_TITLE_CHARS);
     let mut text = NormalizedCollector::new(max_text_chars);
     let mut saw_title = false;
-    let mut in_title = false;
     let mut ignored_depth: usize = 0;
 
     let mut i: usize = 0;
@@ -774,7 +774,7 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             }
             next_deadline_check = i + DEADLINE_CHECK_STRIDE_BYTES;
         }
-        if saw_title && !in_title && text.is_full() {
+        if saw_title && text.is_full() {
             break;
         }
 
@@ -811,11 +811,7 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             // Stray '<' not starting a tag name -> treat as text.
             if name_end == name_start {
                 if ignored_depth == 0 {
-                    if in_title {
-                        title.push_char('<');
-                    } else {
-                        text.push_char('<');
-                    }
+                    text.push_char('<');
                 }
                 i += 1;
                 continue;
@@ -830,22 +826,31 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
 
             if !is_end {
                 if !self_closing && matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
-                    i = find_closing_raw_tag(bytes, tag_end, tag_name, is_expired)?;
+                    let (_, after_close) =
+                        find_closing_raw_tag_span(bytes, tag_end, tag_name, is_expired)?;
+                    i = after_close;
                     continue;
                 }
                 if !self_closing && matches_any_tag(tag_name, IGNORED_NESTED_HTML_TAGS) {
                     ignored_depth += 1;
-                } else if ignored_depth == 0 && !self_closing && tag_name.eq_ignore_ascii_case("title") {
-                    in_title = true;
+                } else if ignored_depth == 0
+                    && !self_closing
+                    && tag_name.eq_ignore_ascii_case("title")
+                {
+                    // Per HTML5 RCDATA rules, <title> contents are literal text + character
+                    // references until </title> (nested tags like <script> are literal text).
+                    let (content_end, after_close) =
+                        find_closing_raw_tag_span(bytes, tag_end, "title", is_expired)?;
+                    title.push_html_text(&html_text[tag_end..content_end], is_expired)?;
                     saw_title = true;
-                } else if ignored_depth == 0 && !in_title {
+                    i = after_close;
+                    continue;
+                } else if ignored_depth == 0 {
                     text.push_space();
                 }
             } else if matches_any_tag(tag_name, IGNORED_NESTED_HTML_TAGS) {
                 ignored_depth = ignored_depth.saturating_sub(1);
-            } else if tag_name.eq_ignore_ascii_case("title") {
-                in_title = false;
-            } else if ignored_depth == 0 && !in_title {
+            } else if ignored_depth == 0 {
                 text.push_space();
             }
 
@@ -856,11 +861,7 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
         let next_lt = find_next_lt(bytes, i, is_expired)?;
         if ignored_depth == 0 {
             let chunk = &html_text[i..next_lt];
-            if in_title {
-                title.push_html_text(chunk, is_expired)?;
-            } else {
-                text.push_html_text(chunk, is_expired)?;
-            }
+            text.push_html_text(chunk, is_expired)?;
         }
         i = next_lt;
     }
@@ -1665,6 +1666,14 @@ mod tests {
         assert!(!text.contains('\0'), "text must not contain NUL: {text:?}");
         assert_eq!(title, "Bad\u{FFFD}Title\u{FFFD}Hex\u{FFFD}");
         assert_eq!(text, "Body\u{FFFD}\u{FFFD}\u{FFFD}Text");
+    }
+
+    #[test]
+    fn test_title_rcdata_preserves_literal_script_tag_and_body_text() {
+        let html = "<!doctype html><html><head><title>Using <script> safely &amp; <!-- literal --></title></head><body><h1>Main Article</h1><p>Visible content preserved.</p></body></html>";
+        let (title, text) = extract_html_metadata(html, 4000);
+        assert_eq!(title, "Using <script> safely & <!-- literal -->");
+        assert_eq!(text, "Main Article Visible content preserved.");
     }
 
     #[test]
