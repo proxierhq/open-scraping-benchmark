@@ -2808,9 +2808,12 @@ if __name__ == "__main__":
         self.assertEqual(res_async.screenshot_bytes, b"ASYNC_PNG")
         self.assertEqual(seen_async_kwargs.get("animations"), "disabled")
 
-        # 2. Crawl4AI reserves capture budget from page_timeout instead of passing full req.timeout_ms.
-        captured_run_cfg: dict[str, Any] = {}
+        # 2. Crawl4AI uses domcontentloaded + bounded post-goto load wait, honors subsecond timeouts,
+        # and computes page_timeout after browser startup.
+        captured_run_cfgs: list[dict[str, Any]] = []
         c4_stub = types.ModuleType("crawl4ai")
+        c4_behavior = {"start_delay_sec": 0.0, "fail_load_wait": False}
+        seen_load_waits: list[tuple[str, Any]] = []
 
         class FakeBrowserConfig:
             def __init__(self, **kwargs: Any) -> None:
@@ -2821,12 +2824,44 @@ if __name__ == "__main__":
 
         class FakeCrawlerRunConfig:
             def __init__(self, **kwargs: Any) -> None:
-                captured_run_cfg.update(kwargs)
+                self.kwargs = kwargs
+                captured_run_cfgs.append(dict(kwargs))
+
+        class FakeStrategy:
+            def __init__(self) -> None:
+                self.hooks: dict[str, Any] = {}
+
+            def set_hook(self, name: str, fn: Any) -> None:
+                self.hooks[name] = fn
+
+        class FakeCrawlPage:
+            url = "https://example.com"
+
+            def __init__(self) -> None:
+                self.main_frame = object()
+                self._listeners: list[Any] = []
+
+            def on(self, ev: str, fn: Any) -> None:
+                if ev == "response":
+                    self._listeners.append(fn)
+
+            async def wait_for_load_state(self, state_name: str, timeout: Any = None) -> None:
+                seen_load_waits.append((state_name, timeout))
+                if state_name == "load" and c4_behavior["fail_load_wait"]:
+                    raise TimeoutError("load event delayed past capture reserve")
+
+            async def evaluate(self, _js: str) -> dict[str, str]:
+                return {
+                    "html": "<html><head><title>Crawl4AI</title></head><body>Hello Crawl4AI</body></html>",
+                    "innerText": "Hello Crawl4AI",
+                    "title": "Crawl4AI",
+                    "url": self.url,
+                }
 
         class FakeResult:
             success = True
             status_code = 200
-            html = "<html><body>Hello Crawl4AI</body></html>"
+            html = "<html><head><title>Crawl4AI</title></head><body>Hello Crawl4AI</body></html>"
             metadata = {"title": "Crawl4AI"}
             url = "https://example.com"
             redirected_url = "https://example.com"
@@ -2835,12 +2870,25 @@ if __name__ == "__main__":
 
         class FakeAsyncWebCrawler:
             def __init__(self, config: Any = None) -> None:
-                self.crawler_strategy = None
+                self.crawler_strategy = FakeStrategy()
 
             async def start(self) -> None:
-                return None
+                delay = float(c4_behavior["start_delay_sec"])
+                if delay > 0:
+                    await asyncio.sleep(delay)
 
             async def arun(self, url: str, config: Any = None) -> Any:
+                page = FakeCrawlPage()
+                if "before_goto" in self.crawler_strategy.hooks:
+                    await self.crawler_strategy.hooks["before_goto"](page, None, url)
+                r = Resp()
+                r.request.frame = page.main_frame  # type: ignore[assignment]
+                for fn in page._listeners:
+                    fn(r)
+                if "after_goto" in self.crawler_strategy.hooks:
+                    await self.crawler_strategy.hooks["after_goto"](page, None, url, r)
+                if "before_return_html" in self.crawler_strategy.hooks:
+                    await self.crawler_strategy.hooks["before_return_html"](page, None)
                 return FakeResult()
 
             async def close(self) -> None:
@@ -2858,15 +2906,49 @@ if __name__ == "__main__":
             c4_mod = importlib.util.module_from_spec(c4_spec)
             c4_spec.loader.exec_module(c4_mod)
 
+            # 2a. Ready DOM with delayed load event still succeeds & captures screenshot within budget.
+            c4_behavior["start_delay_sec"] = 0.0
+            c4_behavior["fail_load_wait"] = True
+            seen_load_waits.clear()
+            captured_run_cfgs.clear()
             res_c4 = asyncio.run(
                 c4_mod._scrape_async(
                     ScrapeRequest(url="https://example.com", timeout_ms=30000, capture_screenshot=True)
                 )
             )
+            self.assertEqual(res_c4.error_kind, "")
             self.assertEqual(res_c4.screenshot_bytes, b"C4_PNG")
-            self.assertIn("page_timeout", captured_run_cfg)
-            self.assertLessEqual(int(captured_run_cfg["page_timeout"]), 26000)
-            self.assertGreaterEqual(int(captured_run_cfg["page_timeout"]), 20000)
+            self.assertEqual(captured_run_cfgs[-1].get("wait_until"), "domcontentloaded")
+            self.assertLessEqual(int(captured_run_cfgs[-1]["page_timeout"]), 26000)
+            self.assertGreaterEqual(int(captured_run_cfgs[-1]["page_timeout"]), 20000)
+            self.assertEqual([w[0] for w in seen_load_waits], ["load"])
+            self.assertLessEqual(int(seen_load_waits[0][1]), 26000)
+
+            # 2b. Subsecond request never inflates page_timeout above caller timeout_ms.
+            c4_behavior["start_delay_sec"] = 0.0
+            c4_behavior["fail_load_wait"] = False
+            captured_run_cfgs.clear()
+            res_sub = asyncio.run(
+                c4_mod._scrape_async(
+                    ScrapeRequest(url="https://example.com", timeout_ms=250, capture_screenshot=True)
+                )
+            )
+            self.assertEqual(res_sub.error_kind, "")
+            self.assertLessEqual(int(captured_run_cfgs[-1]["page_timeout"]), 250)
+            self.assertEqual(captured_run_cfgs[-1]["delay_before_return_html"], 0.0)
+
+            # 2c. Delayed browser startup reduces page_timeout from the remaining budget.
+            c4_behavior["start_delay_sec"] = 0.18
+            c4_behavior["fail_load_wait"] = False
+            captured_run_cfgs.clear()
+            res_slow_start = asyncio.run(
+                c4_mod._scrape_async(
+                    ScrapeRequest(url="https://example.com", timeout_ms=500, capture_screenshot=True)
+                )
+            )
+            self.assertEqual(res_slow_start.error_kind, "")
+            # With ~320ms left after startup, _compute_goto_timeout_ms yields <= ~160ms (< 200ms).
+            self.assertLessEqual(int(captured_run_cfgs[-1]["page_timeout"]), 200)
         finally:
             if prev_c4 is None:
                 sys.modules.pop("crawl4ai", None)

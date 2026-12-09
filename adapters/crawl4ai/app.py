@@ -40,19 +40,10 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     if proxy_cfg:
         browser_kwargs["proxy_config"] = proxy_cfg
 
-    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     deadline = time.monotonic() + timeout_sec
-    nav_timeout_ms = max(1, _compute_goto_timeout_ms(deadline, timeout_sec))
 
     browser_config = BrowserConfig(**browser_kwargs)
-    run_config = CrawlerRunConfig(
-        cache_mode=CacheMode.BYPASS,
-        wait_until="load",
-        page_timeout=nav_timeout_ms,
-        delay_before_return_html=0.5,
-        screenshot=req.capture_screenshot,
-        verbose=False,
-    )
     tracker_holder: dict[str, Any] = {
         "tracker": None,
         "after_goto_snap": None,
@@ -103,8 +94,15 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         state = tracker_holder.get("tracker")
         if state is None:
             return page
+        load_timed_out = False
+        load_budget_ms = _compute_goto_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms > 200 and hasattr(page, "wait_for_load_state"):
+            try:
+                await page.wait_for_load_state("load", timeout=load_budget_ms)
+            except Exception:
+                load_timed_out = True
         rem_ms = int((deadline - time.monotonic()) * 1000)
-        if rem_ms > 1500:
+        if not load_timed_out and rem_ms > 1500 and hasattr(page, "wait_for_load_state"):
             try:
                 await page.wait_for_load_state("networkidle", timeout=min(3000, max(500, rem_ms // 4)))
             except Exception:
@@ -168,10 +166,23 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 pass
 
-        await crawler.start()
-        rem_arun = deadline - time.monotonic()
-        if rem_arun <= 0:
+        rem_start = deadline - time.monotonic()
+        if rem_start <= 0:
             raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
+        await asyncio.wait_for(crawler.start(), timeout=rem_start)
+        rem_arun = deadline - time.monotonic()
+        nav_timeout_ms = _compute_goto_timeout_ms(deadline, timeout_sec)
+        if rem_arun <= 0 or nav_timeout_ms <= 0:
+            raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
+        delay_return_sec = min(0.5, max(0.0, rem_arun * 0.1)) if rem_arun > 1.0 else 0.0
+        run_config = CrawlerRunConfig(
+            cache_mode=CacheMode.BYPASS,
+            wait_until="domcontentloaded",
+            page_timeout=nav_timeout_ms,
+            delay_before_return_html=delay_return_sec,
+            screenshot=req.capture_screenshot,
+            verbose=False,
+        )
         result = await asyncio.wait_for(
             crawler.arun(url=req.url, config=run_config),
             timeout=rem_arun,
