@@ -16,6 +16,7 @@ from scripts.check_contender_versions import (
     is_cooldown_satisfied,
     parse_stable_version_tuple,
     select_latest_chrome_for_testing_release,
+    select_latest_crates_io_release,
     select_latest_github_release,
     select_latest_npm_release,
     select_latest_pypi_release,
@@ -92,6 +93,22 @@ class TestVersionChecker(unittest.TestCase):
         self.assertIsNotNone(cand)
         assert cand is not None
         self.assertEqual(cand.version, "1.65.2")
+
+    def test_crates_io_selector_skips_recent_yanked_and_prerelease(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        payload = {
+            "versions": [
+                {"num": "0.16.5", "created_at": "2026-11-25T00:10:41.000Z", "yanked": False},
+                {"num": "0.16.6", "created_at": "2026-12-07T06:00:00.000Z", "yanked": False},
+                {"num": "0.17.0", "created_at": "2026-11-20T00:00:00.000Z", "yanked": True},
+                {"num": "0.18.0-rc.1", "created_at": "2026-11-15T00:00:00.000Z", "yanked": False},
+            ]
+        }
+        cand = select_latest_crates_io_release("wreq", payload, now=now, cooldown_hours=24)
+        self.assertIsNotNone(cand)
+        assert cand is not None
+        self.assertEqual(cand.version, "0.16.5")
+        self.assertEqual(cand.source_url, "https://crates.io/crates/wreq/0.16.5")
 
     def test_github_release_selector_respects_cooldown_and_skips_draft_prerelease(self) -> None:
         now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
@@ -185,6 +202,13 @@ class TestVersionChecker(unittest.TestCase):
                         "versions": {"1.66.0": {}},
                         "time": {"1.66.0": "2026-12-04T00:00:00.000Z"},
                     }
+                if "crates.io/api/v1/crates/wreq" in url:
+                    return {
+                        "versions": [
+                            {"num": "0.16.6", "created_at": "2026-12-04T00:00:00.000Z", "yanked": False},
+                            {"num": "0.16.7", "created_at": "2026-12-07T08:00:00.000Z", "yanked": False},
+                        ]
+                    }
                 if "repos/h4ckf0r0day/obscura/releases" in url:
                     return [
                         {"tag_name": "v0.3.0", "published_at": "2026-12-04T00:00:00Z", "draft": False, "prerelease": False},
@@ -226,6 +250,7 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(warnings, [])
             bumped_map = {b.slug: b.proposed_version for b in bumps}
             self.assertEqual(bumped_map["curl-cffi"], "0.18.0")
+            self.assertEqual(bumped_map["wreq"], "0.16.6")
             self.assertEqual(bumped_map["playwright"], "1.66.0")
             self.assertEqual(bumped_map["obscura"], "0.3.0")
             self.assertEqual(bumped_map["firecrawl"], "2.12.0")
@@ -234,6 +259,7 @@ class TestVersionChecker(unittest.TestCase):
 
             # Verify exact file edits & CloakBrowser freeze preservation.
             self.assertIn("curl-cffi==0.18.0", (tmp_root / "adapters/curl-cffi/requirements.txt").read_text())
+            self.assertIn('wreq = { version = "=0.16.6",', (tmp_root / "adapters/wreq/Cargo.toml").read_text())
             self.assertIn("cloakbrowser==0.6.5", (tmp_root / "adapters/cloakbrowser/requirements.txt").read_text())
             pw_pkg = json.loads((tmp_root / "adapters/playwright/package.json").read_text())
             cj_pkg = json.loads((tmp_root / "adapters/crawlee-js/package.json").read_text())

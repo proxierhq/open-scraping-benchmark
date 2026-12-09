@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Daily contender version checker with strict >=24-hour release cooldown.
 
-Checks PyPI, npm, and GitHub Releases for all unpinned/non-frozen contenders
+Checks PyPI, npm, crates.io, and GitHub Releases for all unpinned/non-frozen contenders
 listed in `adapters/versions.json`, strictly ignoring:
   - Frozen contenders (e.g., `cloakbrowser==0.6.5`)
   - Draft, prerelease, and yanked versions
@@ -206,6 +206,41 @@ def select_latest_npm_release(
     return best
 
 
+def select_latest_crates_io_release(
+    package: str,
+    payload: dict[str, Any],
+    *,
+    now: datetime,
+    cooldown_hours: float = DEFAULT_COOLDOWN_HOURS,
+) -> CandidateRelease | None:
+    versions = payload.get("versions")
+    if not isinstance(versions, list):
+        return None
+
+    best: CandidateRelease | None = None
+    for meta in versions:
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("yanked", False):
+            continue
+        ver_str = str(meta.get("num") or "").strip()
+        if parse_stable_version_tuple(ver_str) is None:
+            continue
+        published_at = parse_iso_utc(meta.get("created_at"))
+        if not is_cooldown_satisfied(published_at, now=now, cooldown_hours=cooldown_hours):
+            continue
+        assert published_at is not None
+        cand = CandidateRelease(
+            version=ver_str.lstrip("vV"),
+            raw_tag=ver_str,
+            published_at=published_at,
+            source_url=f"https://crates.io/crates/{urllib.parse.quote(package)}/{urllib.parse.quote(ver_str)}",
+        )
+        if best is None or compare_versions(cand.version, best.version) > 0:
+            best = cand
+    return best
+
+
 def select_latest_github_release(
     repo: str,
     releases: list[dict[str, Any]],
@@ -318,6 +353,17 @@ def read_current_pin(repo_root: Path, entry: dict[str, Any]) -> str | None:
         data = json.loads(text)
         raw = (data.get("dependencies") or {}).get(spec["package"])
         return str(raw).strip().lstrip("^~") if raw else None
+    if utype == "cargo_toml_pin":
+        pkg = re.escape(spec["package"])
+        m = re.search(
+            rf'^(?P<pkg>{pkg})\s*=\s*(?:\{{[^}}]*?\bversion\s*=\s*"=?([^"]+)"|"(?P<simple>=?[^"]+)")',
+            text,
+            re.MULTILINE,
+        )
+        if not m:
+            return None
+        ver = (m.group(2) or m.group("simple") or "").strip().lstrip("=^~")
+        return ver or None
     if utype == "dockerfile_arg":
         arg = re.escape(spec["arg"])
         m = re.search(rf"^ARG\s+{arg}=(?P<ver>[^\s]+)", text, re.MULTILINE)
@@ -351,6 +397,21 @@ def apply_update_spec(repo_root: Path, spec: dict[str, Any], new_version: str, t
         if deps[spec["package"]] != new_version:
             deps[spec["package"]] = new_version
             updated = json.dumps(data, indent=2) + "\n"
+    elif utype == "cargo_toml_pin":
+        pkg = re.escape(spec["package"])
+        inline_pat = re.compile(
+            rf'^(?P<head>{pkg}\s*=\s*\{{[^}}]*?\bversion\s*=\s*"=?)(?P<ver>[^"]+)(?P<tail>")',
+            re.MULTILINE,
+        )
+        updated, count = inline_pat.subn(rf"\g<head>{new_version}\g<tail>", original, count=1)
+        if count == 0:
+            simple_pat = re.compile(
+                rf'^(?P<head>{pkg}\s*=\s*"=?)(?P<ver>[^"]+)(?P<tail>")',
+                re.MULTILINE,
+            )
+            updated, count = simple_pat.subn(rf"\g<head>{new_version}\g<tail>", original, count=1)
+        if count == 0:
+            raise ValueError(f"could not locate Cargo.toml pin for {spec['package']} in {spec['file']}")
     elif utype == "dockerfile_arg":
         arg = re.escape(spec["arg"])
         formatted = f"{tag_prefix}{new_version}"
@@ -429,6 +490,10 @@ def check_all_contenders(
                 pkg = entry["package"]
                 payload = fetch_json(f"https://registry.npmjs.org/{urllib.parse.quote(pkg, safe='@/')}", None)
                 candidate = select_latest_npm_release(pkg, payload, now=now_utc, cooldown_hours=cooldown_hours)
+            elif source == "crates_io":
+                pkg = entry["package"]
+                payload = fetch_json(f"https://crates.io/api/v1/crates/{urllib.parse.quote(pkg)}", None)
+                candidate = select_latest_crates_io_release(pkg, payload, now=now_utc, cooldown_hours=cooldown_hours)
             elif source == "github_release":
                 repo = entry["repo"]
                 payload = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=15", gh_headers)
@@ -495,7 +560,7 @@ def format_pr_summary(bumps: list[VersionBump], warnings: list[str], cooldown_ho
     lines = [
         "## Proposed Contender Version Updates",
         "",
-        f"Automated daily check across PyPI, npm, and GitHub Releases enforcing a **>={cooldown_hours:g}-hour release cooldown** (CloakBrowser remains strictly frozen at `0.6.5`).",
+        f"Automated daily check across PyPI, npm, crates.io, and GitHub Releases enforcing a **>={cooldown_hours:g}-hour release cooldown** (CloakBrowser remains strictly frozen at `0.6.5`).",
         "",
         "| Contender | Source | Current | Proposed | Published (UTC) | Age | Release |",
         "| --- | --- | --- | --- | --- | --- | --- |",

@@ -18,6 +18,15 @@
     ]
   },
   {
+    "slug": "wreq",
+    "source": "crates_io",
+    "package": "wreq",
+    "frozen": false,
+    "updates": [
+      { "type": "cargo_toml_pin", "file": "adapters/wreq/Cargo.toml", "package": "wreq" }
+    ]
+  },
+  {
     "slug": "playwright",
     "source": "npm",
     "package": "playwright",
@@ -52,15 +61,6 @@
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/scrapling/requirements.txt", "package": "scrapling" }
-    ]
-  },
-  {
-    "slug": "crawlee-python",
-    "source": "pypi",
-    "package": "crawlee",
-    "frozen": false,
-    "updates": [
-      { "type": "requirements_pin", "file": "adapters/crawlee-python/requirements.txt", "package": "crawlee" }
     ]
   },
   {

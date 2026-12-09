@@ -37,6 +37,23 @@ jobs:
             --apply \
             --summary-file /tmp/version-bump-summary.md
 
+      - name: Check if Rust wreq manifest changed
+        id: wreq_changed
+        run: |
+          if ! git diff --quiet adapters/wreq/Cargo.toml; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust 1.98 for Cargo.lock refresh
+        if: steps.wreq_changed.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@1.98
+
+      - name: Refresh adapters/wreq/Cargo.lock when wreq version bumped
+        if: steps.wreq_changed.outputs.changed == 'true'
+        run: cargo update --manifest-path adapters/wreq/Cargo.toml -p wreq
+
       - name: Open or update review PR if updates found
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

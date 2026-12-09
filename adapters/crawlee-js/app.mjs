@@ -1,5 +1,5 @@
 /**
- * Crawlee (JS) adapter (PlaywrightCrawler headless default).
+ * Crawlee adapter (PlaywrightCrawler headless default).
  */
 
 import { Configuration, PlaywrightCrawler, ProxyConfiguration } from "crawlee";

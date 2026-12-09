@@ -23,6 +23,7 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	noScreenshot := map[string]bool{
 		"curl-cffi":  true,
 		"scrapy":     true,
+		"wreq":       true,
 		"lightpanda": true,
 		"obscura":    true,
 	}
