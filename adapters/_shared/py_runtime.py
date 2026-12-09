@@ -1944,7 +1944,6 @@ def navigate_and_capture_playwright_sync(
                 screenshot_bytes = page.screenshot(
                     type="png",
                     full_page=False,
-                    animations="disabled",
                     timeout=shot_ms,
                 )
                 shot_call_seq_after = int(state.get("nav_seq") or 0)
@@ -2203,7 +2202,6 @@ async def navigate_and_capture_playwright_async(
                 screenshot_bytes = await page.screenshot(
                     type="png",
                     full_page=False,
-                    animations="disabled",
                     timeout=shot_ms,
                 )
                 shot_call_seq_after = int(state.get("nav_seq") or 0)

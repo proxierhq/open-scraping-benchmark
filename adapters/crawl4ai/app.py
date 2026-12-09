@@ -156,9 +156,9 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             tracker_holder["return_hook_nav_seq"] = int(snap.get("nav_seq") or 0)
             tracker_holder["return_hook_url"] = str(snap.get("url") or snap.get("tracker_url") or "")
 
-        # Capture the screenshot inside before_return_html with a bounded timeout and
-        # animations disabled so slow web fonts (document.fonts.ready) can never stall
-        # Crawl4AI's outer arun() timeout and discard an already-captured DOM.
+        # Capture the screenshot inside before_return_html with a bounded timeout so
+        # slow web fonts (document.fonts.ready) can never stall Crawl4AI's outer
+        # arun() timeout and discard an already-captured DOM.
         if req.capture_screenshot and callable(getattr(page, "screenshot", None)):
             tracker_holder["hook_screenshot_attempted"] = True
             rem_ms = int((deadline - time.monotonic()) * 1000)
@@ -171,7 +171,6 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                         page.screenshot(
                             type="png",
                             full_page=False,
-                            animations="disabled",
                             timeout=shot_ms,
                         ),
                         timeout=(shot_ms / 1000.0) + 0.15,

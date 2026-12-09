@@ -1531,7 +1531,6 @@ export async function navigateAndCapturePlaywright(
         screenshotBytes = await page.screenshot({
           type: "png",
           fullPage: false,
-          animations: "disabled",
           timeout: shotMs,
         });
         const shotCallSeqAfter = Number(state.navSeq || 0);
