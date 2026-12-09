@@ -564,9 +564,11 @@ impl NormalizedCollector {
 }
 
 struct MetadataNode {
+    id: usize,
     name: Option<QualName>,
     self_ignored: bool,
     is_html_title: bool,
+    mathml_integration_point: bool,
     inherited_ignored: Cell<bool>,
     parent_ignored: Cell<bool>,
     has_parent: Cell<bool>,
@@ -595,13 +597,15 @@ impl ElemName for MetadataElemName<'_> {
 struct MetadataSinkState {
     title: NormalizedCollector,
     text: NormalizedCollector,
-    saw_title: bool,
+    title_done: bool,
+    last_text_parent_id: Option<usize>,
 }
 
 /// Zero-DOM WHATWG HTML5 streaming TreeSink that collects only `<title>` and
 /// normalized visible text while discarding ignored subtrees (`script`, `style`,
 /// `noscript`, `template`, `svg`, `iframe`, `noembed`, `noframes`).
 struct MetadataSink {
+    next_id: Cell<usize>,
     document: Rc<MetadataNode>,
     state: Rc<RefCell<MetadataSinkState>>,
 }
@@ -609,9 +613,11 @@ struct MetadataSink {
 impl MetadataSink {
     fn new(max_text_chars: usize) -> (Self, Rc<RefCell<MetadataSinkState>>) {
         let document = Rc::new(MetadataNode {
+            id: 0,
             name: None,
             self_ignored: false,
             is_html_title: false,
+            mathml_integration_point: false,
             inherited_ignored: Cell::new(false),
             parent_ignored: Cell::new(false),
             has_parent: Cell::new(false),
@@ -620,10 +626,12 @@ impl MetadataSink {
         let state = Rc::new(RefCell::new(MetadataSinkState {
             title: NormalizedCollector::new(MAX_TITLE_CHARS),
             text: NormalizedCollector::new(max_text_chars),
-            saw_title: false,
+            title_done: false,
+            last_text_parent_id: None,
         }));
         (
             Self {
+                next_id: Cell::new(1),
                 document,
                 state: Rc::clone(&state),
             },
@@ -631,15 +639,27 @@ impl MetadataSink {
         )
     }
 
-    fn record_text(&self, ignored: bool, is_title: bool, chunk: &str) {
+    fn alloc_id(&self) -> usize {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
+    }
+
+    fn record_text(&self, parent_id: Option<usize>, ignored: bool, is_title: bool, chunk: &str) {
         if ignored || chunk.is_empty() {
             return;
         }
         let mut st = self.state.borrow_mut();
         if is_title {
-            st.saw_title = true;
             st.title.push_str(chunk);
+            if st.title.is_full() {
+                st.title_done = true;
+            }
         } else {
+            if st.last_text_parent_id != parent_id {
+                st.text.push_space();
+                st.last_text_parent_id = parent_id;
+            }
             st.text.push_str(chunk);
         }
     }
@@ -680,9 +700,11 @@ impl TreeSink for MetadataSink {
         let is_html_title = is_html_ns && local == "title";
         let template_contents = if flags.template || (is_html_ns && local == "template") {
             Some(Rc::new(MetadataNode {
+                id: self.alloc_id(),
                 name: None,
                 self_ignored: true,
                 is_html_title: false,
+                mathml_integration_point: false,
                 inherited_ignored: Cell::new(true),
                 parent_ignored: Cell::new(true),
                 has_parent: Cell::new(false),
@@ -692,9 +714,11 @@ impl TreeSink for MetadataSink {
             None
         };
         Rc::new(MetadataNode {
+            id: self.alloc_id(),
             name: Some(name),
             self_ignored,
             is_html_title,
+            mathml_integration_point: flags.mathml_annotation_xml_integration_point,
             inherited_ignored: Cell::new(self_ignored),
             parent_ignored: Cell::new(false),
             has_parent: Cell::new(false),
@@ -704,9 +728,11 @@ impl TreeSink for MetadataSink {
 
     fn create_comment(&self, _text: StrTendril) -> Self::Handle {
         Rc::new(MetadataNode {
+            id: self.alloc_id(),
             name: None,
             self_ignored: true,
             is_html_title: false,
+            mathml_integration_point: false,
             inherited_ignored: Cell::new(true),
             parent_ignored: Cell::new(false),
             has_parent: Cell::new(false),
@@ -716,9 +742,11 @@ impl TreeSink for MetadataSink {
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
         Rc::new(MetadataNode {
+            id: self.alloc_id(),
             name: None,
             self_ignored: true,
             is_html_title: false,
+            mathml_integration_point: false,
             inherited_ignored: Cell::new(true),
             parent_ignored: Cell::new(false),
             has_parent: Cell::new(false),
@@ -730,7 +758,7 @@ impl TreeSink for MetadataSink {
         let parent_ignored = parent.is_ignored();
         match child {
             NodeOrText::AppendText(tendril) => {
-                self.record_text(parent_ignored, parent.is_html_title, &tendril);
+                self.record_text(Some(parent.id), parent_ignored, parent.is_html_title, &tendril);
             }
             NodeOrText::AppendNode(node) => {
                 node.has_parent.set(true);
@@ -738,7 +766,9 @@ impl TreeSink for MetadataSink {
                 if parent_ignored {
                     node.inherited_ignored.set(true);
                 } else if !parent.is_html_title && !node.is_ignored() {
-                    self.state.borrow_mut().text.push_space();
+                    let mut st = self.state.borrow_mut();
+                    st.text.push_space();
+                    st.last_text_parent_id = None;
                 }
             }
         }
@@ -766,8 +796,15 @@ impl TreeSink for MetadataSink {
     }
 
     fn pop(&self, node: &Self::Handle) {
-        if !node.is_ignored() && !node.is_html_title {
-            self.state.borrow_mut().text.push_space();
+        if node.is_ignored() {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        if node.is_html_title {
+            st.title_done = true;
+        } else {
+            st.text.push_space();
+            st.last_text_parent_id = None;
         }
     }
 
@@ -788,7 +825,7 @@ impl TreeSink for MetadataSink {
         let parent_ignored = sibling.parent_ignored.get();
         match new_node {
             NodeOrText::AppendText(tendril) => {
-                self.record_text(parent_ignored, false, &tendril);
+                self.record_text(None, parent_ignored, false, &tendril);
             }
             NodeOrText::AppendNode(node) => {
                 node.has_parent.set(true);
@@ -796,7 +833,9 @@ impl TreeSink for MetadataSink {
                 if parent_ignored {
                     node.inherited_ignored.set(true);
                 } else if !node.is_ignored() {
-                    self.state.borrow_mut().text.push_space();
+                    let mut st = self.state.borrow_mut();
+                    st.text.push_space();
+                    st.last_text_parent_id = None;
                 }
             }
         }
@@ -809,6 +848,10 @@ impl TreeSink for MetadataSink {
     }
 
     fn reparent_children(&self, _node: &Self::Handle, _new_parent: &Self::Handle) {}
+
+    fn is_mathml_annotation_xml_integration_point(&self, handle: &Self::Handle) -> bool {
+        handle.mathml_integration_point
+    }
 }
 
 fn next_utf8_chunk_end(s: &str, start: usize, max_bytes: usize) -> usize {
@@ -859,13 +902,15 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
     let mut parser = parse_document(sink, opts);
 
     let mut offset = 0;
+    let mut stopped_early = false;
     while offset < html_text.len() {
         if offset > 0 && is_expired() {
             return Err(DeadlineExceeded);
         }
         {
             let st = shared_state.borrow();
-            if st.saw_title && st.text.is_full() {
+            if st.title_done && st.text.is_full() {
+                stopped_early = true;
                 break;
             }
         }
@@ -878,10 +923,18 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
         return Err(DeadlineExceeded);
     }
 
-    parser.finish();
+    if stopped_early {
+        drop(parser);
+    } else {
+        parser.finish();
+        if is_expired() {
+            return Err(DeadlineExceeded);
+        }
+    }
+
     let final_state = Rc::try_unwrap(shared_state)
         .ok()
-        .expect("MetadataSink must be dropped after parser.finish()")
+        .expect("MetadataSink must be dropped after parser cleanup")
         .into_inner();
     Ok((final_state.title.finish(), final_state.text.finish()))
 }
@@ -1741,6 +1794,45 @@ mod tests {
             "<!doctype html><html><body><svg><desc><![CDATA[Use > and <style/>]]></desc></svg><main>Article</main></body></html>";
         let (_, text_svg_cdata) = extract_html_metadata(html_svg_cdata, 4000);
         assert_eq!(text_svg_cdata, "Article");
+
+        // Paragraph closing boundaries without pop() must still separate sibling text.
+        let (_, text_para) = extract_html_metadata("<p>First</p>Second", 4000);
+        assert_eq!(text_para, "First Second");
+
+        // MathML <annotation-xml encoding="text/html"> is an HTML integration point:
+        // <style> inside it is HTML and must not leak CSS into visible text.
+        let html_mathml = "<!doctype html><html><body><math><annotation-xml encoding=\"text/html\"><style>.x{color:red}</style><p>MathHTML</p></annotation-xml></math><main>Article</main></body></html>";
+        let (_, text_mathml) = extract_html_metadata(html_mathml, 4000);
+        assert!(
+            !text_mathml.contains("color:red"),
+            "MathML HTML integration <style> leaked into text: {text_mathml}"
+        );
+        assert_eq!(text_mathml, "MathHTML Article");
+
+        // A late <title> split across a 4 KiB chunk boundary after body text is full
+        // must not be truncated by early exit before </title> closes.
+        let prefix = format!("<!doctype html><html><body>{}</body>", "x".repeat(4_080));
+        let pad_len = DEADLINE_CHECK_STRIDE_BYTES.saturating_sub(prefix.len() % DEADLINE_CHECK_STRIDE_BYTES);
+        let html_split_title = format!(
+            "{}{}<title>SplitTitleComplete</title></html>",
+            prefix,
+            " ".repeat(pad_len.saturating_sub(8))
+        );
+        let (split_title, _) = extract_html_metadata(&html_split_title, 4000);
+        assert_eq!(split_title, "SplitTitleComplete");
+
+        // Expiry right after parser.finish() must still return DeadlineExceeded.
+        let mut finish_checks = 0usize;
+        let mut expire_after_finish = || {
+            finish_checks += 1;
+            // Entry check (1), post-loop check (2), post-finish check (3 -> expire).
+            finish_checks >= 3
+        };
+        assert_eq!(
+            extract_html_metadata_with_clock("<html><body>Hi</body></html>", 4000, &mut expire_after_finish),
+            Err(DeadlineExceeded)
+        );
+        assert_eq!(finish_checks, 3);
 
         // Custom elements sharing a raw/foreign tag prefix must not trigger <style>/<svg> skipping.
         let html_custom =
