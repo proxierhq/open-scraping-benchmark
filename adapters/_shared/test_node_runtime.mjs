@@ -1402,3 +1402,48 @@ test("drifted or retried screenshot is dropped when post-screenshot refresh fail
     assert.equal(res.final_url, "https://example.com/step2");
   }
 });
+
+test("navigateAndCapturePlaywright passes animations: disabled to page.screenshot", async () => {
+  const { navigateAndCapturePlaywright } = await import("./node_runtime.mjs");
+  const mainFrame = {};
+  const listeners = [];
+  let seenScreenshotOpts = null;
+  const page = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/",
+    on(ev, fn) {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto() {
+      const r = {
+        status: () => 200,
+        url: () => "https://example.com/",
+        headers: () => ({ "content-type": "text/html" }),
+        request: () => ({ resourceType: () => "document", frame: () => mainFrame }),
+      };
+      for (const fn of listeners) fn(r);
+      return r;
+    },
+    async waitForLoadState() {},
+    async evaluate() {
+      return {
+        html: "<html><head><title>OK</title></head><body>OK</body></html>",
+        innerText: "OK",
+        title: "OK",
+        url: "https://example.com/",
+      };
+    },
+    async screenshot(opts) {
+      seenScreenshotOpts = opts;
+      return Buffer.from("NODE_PNG");
+    },
+  };
+
+  const res = await navigateAndCapturePlaywright(
+    page,
+    { url: "https://example.com/", proxy_url: "", timeout_ms: 8000, capture_screenshot: true },
+    { maxChallengeSettleMs: 0 },
+  );
+  assert.deepEqual(res.screenshot_bytes, Buffer.from("NODE_PNG"));
+  assert.equal(seenScreenshotOpts?.animations, "disabled");
+});

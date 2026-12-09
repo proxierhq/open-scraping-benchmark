@@ -13,6 +13,7 @@ from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
     ScrapeRequest,
     ScrapeResult,
+    _compute_goto_timeout_ms,
     attach_main_frame_response_tracker,
     classify_error_kind,
     extract_html_metadata,
@@ -39,18 +40,19 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     if proxy_cfg:
         browser_kwargs["proxy_config"] = proxy_cfg
 
+    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
+    deadline = time.monotonic() + timeout_sec
+    nav_timeout_ms = max(1, _compute_goto_timeout_ms(deadline, timeout_sec))
+
     browser_config = BrowserConfig(**browser_kwargs)
     run_config = CrawlerRunConfig(
         cache_mode=CacheMode.BYPASS,
         wait_until="load",
-        page_timeout=req.timeout_ms,
+        page_timeout=nav_timeout_ms,
         delay_before_return_html=0.5,
         screenshot=req.capture_screenshot,
         verbose=False,
     )
-
-    timeout_sec = max(5.0, req.timeout_ms / 1000.0)
-    deadline = time.monotonic() + timeout_sec
     tracker_holder: dict[str, Any] = {
         "tracker": None,
         "after_goto_snap": None,

@@ -61,9 +61,10 @@ func (s *server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			for _, c := range activeContenders {
 				if c.Enabled && c.LiveTestEnabled {
 					liveRoster = append(liveRoster, LiveTestRosterEntry{
-						Slug:        c.Slug,
-						DisplayName: c.DisplayName,
-						Kind:        c.Kind,
+						Slug:                c.Slug,
+						DisplayName:         c.DisplayName,
+						Kind:                c.Kind,
+						SupportsScreenshots: c.SupportsScreenshots,
 					})
 				}
 			}

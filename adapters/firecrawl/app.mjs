@@ -492,7 +492,7 @@ async function main() {
   serveAdapter({
     adapterSlug: "firecrawl",
     scrapeFn: createFirecrawlScrapeFn({ proxyGateway }),
-    supportsScreenshots: true,
+    supportsScreenshots: false,
     cgroupScope: "stack_cgroup",
     extraCgroupPaths: parseSidecarCgroupPaths(),
     toolVersion: createFirecrawlVersionResolver(),

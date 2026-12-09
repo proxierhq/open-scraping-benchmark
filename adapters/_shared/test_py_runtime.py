@@ -2713,6 +2713,166 @@ if __name__ == "__main__":
             else:
                 sys.modules["botasaurus_driver"] = prev_bota
 
+    def test_playwright_screenshot_disables_animations_and_crawl4ai_reserves_page_timeout(self) -> None:
+        import asyncio
+        from _shared.py_runtime import (
+            ScrapeRequest,
+            navigate_and_capture_playwright_async,
+            navigate_and_capture_playwright_sync,
+        )
+
+        # 1. Sync & async Playwright screenshot capture disable animations so tight deadlines don't stall on spinners.
+        seen_sync_kwargs: dict[str, Any] = {}
+        seen_async_kwargs: dict[str, Any] = {}
+
+        class Resp:
+            status = 200
+            url = "https://example.com"
+            headers = {"content-type": "text/html"}
+
+            class request:
+                resource_type = "document"
+                frame = None
+
+        class SyncPage:
+            url = "https://example.com"
+
+            def __init__(self) -> None:
+                self.main_frame = object()
+                self._listeners: list[Any] = []
+
+            def on(self, ev: str, fn: Any) -> None:
+                if ev == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, _u: str, **_kw: Any) -> Any:
+                r = Resp()
+                r.request.frame = self.main_frame  # type: ignore[assignment]
+                for fn in self._listeners:
+                    fn(r)
+                return r
+
+            def wait_for_load_state(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def evaluate(self, _js: str) -> dict[str, str]:
+                return {"html": "<html><body>Hello</body></html>", "innerText": "Hello", "title": "Hi", "url": self.url}
+
+            def screenshot(self, **kwargs: Any) -> bytes:
+                seen_sync_kwargs.update(kwargs)
+                return b"SYNC_PNG"
+
+        res_sync = navigate_and_capture_playwright_sync(
+            SyncPage(),
+            ScrapeRequest(url="https://example.com", timeout_ms=8000, capture_screenshot=True),
+            max_challenge_settle_sec=0.0,
+        )
+        self.assertEqual(res_sync.screenshot_bytes, b"SYNC_PNG")
+        self.assertEqual(seen_sync_kwargs.get("animations"), "disabled")
+
+        class AsyncPage:
+            url = "https://example.com"
+
+            def __init__(self) -> None:
+                self.main_frame = object()
+                self._listeners: list[Any] = []
+
+            def on(self, ev: str, fn: Any) -> None:
+                if ev == "response":
+                    self._listeners.append(fn)
+
+            async def goto(self, _u: str, **_kw: Any) -> Any:
+                r = Resp()
+                r.request.frame = self.main_frame  # type: ignore[assignment]
+                for fn in self._listeners:
+                    fn(r)
+                return r
+
+            async def wait_for_load_state(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            async def evaluate(self, _js: str) -> dict[str, str]:
+                return {"html": "<html><body>Hello</body></html>", "innerText": "Hello", "title": "Hi", "url": self.url}
+
+            async def screenshot(self, **kwargs: Any) -> bytes:
+                seen_async_kwargs.update(kwargs)
+                return b"ASYNC_PNG"
+
+        res_async = asyncio.run(
+            navigate_and_capture_playwright_async(
+                AsyncPage(),
+                ScrapeRequest(url="https://example.com", timeout_ms=8000, capture_screenshot=True),
+                max_challenge_settle_sec=0.0,
+            )
+        )
+        self.assertEqual(res_async.screenshot_bytes, b"ASYNC_PNG")
+        self.assertEqual(seen_async_kwargs.get("animations"), "disabled")
+
+        # 2. Crawl4AI reserves capture budget from page_timeout instead of passing full req.timeout_ms.
+        captured_run_cfg: dict[str, Any] = {}
+        c4_stub = types.ModuleType("crawl4ai")
+
+        class FakeBrowserConfig:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class FakeCacheMode:
+            BYPASS = "bypass"
+
+        class FakeCrawlerRunConfig:
+            def __init__(self, **kwargs: Any) -> None:
+                captured_run_cfg.update(kwargs)
+
+        class FakeResult:
+            success = True
+            status_code = 200
+            html = "<html><body>Hello Crawl4AI</body></html>"
+            metadata = {"title": "Crawl4AI"}
+            url = "https://example.com"
+            redirected_url = "https://example.com"
+            response_headers = {"content-type": "text/html"}
+            screenshot = base64.b64encode(b"C4_PNG").decode("ascii")
+
+        class FakeAsyncWebCrawler:
+            def __init__(self, config: Any = None) -> None:
+                self.crawler_strategy = None
+
+            async def start(self) -> None:
+                return None
+
+            async def arun(self, url: str, config: Any = None) -> Any:
+                return FakeResult()
+
+            async def close(self) -> None:
+                return None
+
+        c4_stub.AsyncWebCrawler = FakeAsyncWebCrawler  # type: ignore[attr-defined]
+        c4_stub.BrowserConfig = FakeBrowserConfig  # type: ignore[attr-defined]
+        c4_stub.CacheMode = FakeCacheMode  # type: ignore[attr-defined]
+        c4_stub.CrawlerRunConfig = FakeCrawlerRunConfig  # type: ignore[attr-defined]
+        prev_c4 = sys.modules.get("crawl4ai")
+        sys.modules["crawl4ai"] = c4_stub
+        try:
+            c4_spec = importlib.util.spec_from_file_location("_test_crawl4ai_budget", Path(ADAPTERS_DIR) / "crawl4ai" / "app.py")
+            assert c4_spec is not None and c4_spec.loader is not None
+            c4_mod = importlib.util.module_from_spec(c4_spec)
+            c4_spec.loader.exec_module(c4_mod)
+
+            res_c4 = asyncio.run(
+                c4_mod._scrape_async(
+                    ScrapeRequest(url="https://example.com", timeout_ms=30000, capture_screenshot=True)
+                )
+            )
+            self.assertEqual(res_c4.screenshot_bytes, b"C4_PNG")
+            self.assertIn("page_timeout", captured_run_cfg)
+            self.assertLessEqual(int(captured_run_cfg["page_timeout"]), 26000)
+            self.assertGreaterEqual(int(captured_run_cfg["page_timeout"]), 20000)
+        finally:
+            if prev_c4 is None:
+                sys.modules.pop("crawl4ai", None)
+            else:
+                sys.modules["crawl4ai"] = prev_c4
+
 
 if __name__ == "__main__":
     unittest.main()
