@@ -75,8 +75,15 @@ const ALLOWED_HEADERS: &[&str] = &[
 ];
 
 const ALLOWED_HEADER_PREFIXES: &[&str] = &["x-kpsdk-"];
-const IGNORED_RAW_HTML_TAGS: &[&str] = &["script", "style"];
-const IGNORED_NESTED_HTML_TAGS: &[&str] = &["noscript", "template", "svg"];
+const IGNORED_RAW_HTML_TAGS: &[&str] = &[
+    "script",
+    "style",
+    "noscript",
+    "iframe",
+    "noembed",
+    "noframes",
+];
+const IGNORED_NESTED_HTML_TAGS: &[&str] = &["template", "svg"];
 const DEADLINE_CHECK_STRIDE_BYTES: usize = 4_096;
 const DECODE_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -843,6 +850,19 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
                         find_closing_raw_tag_span(bytes, tag_end, "title", is_expired)?;
                     title.push_html_text(&html_text[tag_end..content_end], is_expired)?;
                     saw_title = true;
+                    i = after_close;
+                    continue;
+                } else if !self_closing && tag_name.eq_ignore_ascii_case("textarea") {
+                    // Per HTML5 RCDATA rules, <textarea> contents are literal text + character
+                    // references until </textarea> (e.g. a literal <title> inside <textarea>
+                    // must never hijack title parsing or consume following body content).
+                    let (content_end, after_close) =
+                        find_closing_raw_tag_span(bytes, tag_end, "textarea", is_expired)?;
+                    if ignored_depth == 0 {
+                        text.push_space();
+                        text.push_html_text(&html_text[tag_end..content_end], is_expired)?;
+                        text.push_space();
+                    }
                     i = after_close;
                     continue;
                 } else if ignored_depth == 0 {
@@ -1674,6 +1694,14 @@ mod tests {
         let (title, text) = extract_html_metadata(html, 4000);
         assert_eq!(title, "Using <script> safely & <!-- literal -->");
         assert_eq!(text, "Main Article Visible content preserved.");
+    }
+
+    #[test]
+    fn test_textarea_rcdata_preserves_following_article_and_page_title() {
+        let html = "<!doctype html><html><head><title>Real Page</title></head><body><textarea><title>Draft &amp; <script></textarea><article>Visible content</article></body></html>";
+        let (title, text) = extract_html_metadata(html, 4000);
+        assert_eq!(title, "Real Page");
+        assert_eq!(text, "<title>Draft & <script> Visible content");
     }
 
     #[test]
