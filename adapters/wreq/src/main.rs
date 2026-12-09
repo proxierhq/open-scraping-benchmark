@@ -998,7 +998,17 @@ impl MemorySampler {
         }
         let peak_bytes = self.peak_bytes.load(Ordering::Relaxed);
         let peak_mb = ((peak_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
-        (peak_mb, self.scope)
+        (peak_mb, self.scope.clone())
+    }
+}
+
+impl Drop for MemorySampler {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -1876,6 +1886,32 @@ mod tests {
 
         assert_eq!(scope, DEFAULT_MEMORY_SCOPE);
         assert_eq!(peak_mb, 32.0);
+    }
+
+    #[tokio::test]
+    async fn test_memory_sampler_drop_cancels_background_task() {
+        let sampler = MemorySampler::start(
+            &[PathBuf::from("/nonexistent/cgroup")],
+            Duration::from_millis(5),
+        );
+        let peak_ref = Arc::clone(&sampler.peak_bytes);
+        // sampler + spawned task + peak_ref == 3 strong references.
+        assert_eq!(Arc::strong_count(&peak_ref), 3);
+
+        // Simulate client disconnect dropping the scrape handler before sampler.stop().
+        drop(sampler);
+
+        for _ in 0..50 {
+            if Arc::strong_count(&peak_ref) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&peak_ref),
+            1,
+            "dropping MemorySampler must abort and clean up its background task"
+        );
     }
 
     #[tokio::test]
