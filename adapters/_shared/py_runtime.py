@@ -151,6 +151,7 @@ class ScrapeResult:
     screenshot_bytes: bytes | None = None
     screenshot_webp_b64: str = ""
     html: str = ""
+    visible_text_is_rendered: bool = False
 
 
 def parse_bind_addr(raw: str | None) -> tuple[str, int]:
@@ -578,17 +579,18 @@ def _build_scrape_response(
             screenshot_bytes=raw_result.get("screenshot_bytes"),
             screenshot_webp_b64=str(raw_result.get("screenshot_webp_b64", "") or ""),
             html=str(raw_result.get("html", "") or ""),
+            visible_text_is_rendered=bool(raw_result.get("visible_text_is_rendered", False)),
         )
     else:
         res = ScrapeResult()
 
     title = res.title
     visible_text = res.visible_text_sample
-    if res.html and (not title or not visible_text):
+    if res.html and (not title or (not visible_text and not res.visible_text_is_rendered)):
         extracted_title, extracted_text = extract_html_metadata(res.html)
         if not title:
             title = extracted_title
-        if not visible_text:
+        if not visible_text and not res.visible_text_is_rendered:
             visible_text = extracted_text
 
     title = _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS]
@@ -862,6 +864,16 @@ _CHALLENGE_TITLE_TOKENS = (
     "robot or human",
     "access to this page has been denied",
     "bot verification",
+    "client challenge",
+    "verifying the device",
+)
+_CHALLENGE_INTERSTITIAL_TEXT_TOKENS = (
+    "click the button below to continue shopping",
+    "enter the characters you see below",
+)
+_CHALLENGE_SPINNER_TEXT_TOKENS = (
+    "client challenge",
+    "verifying the device",
 )
 _CHALLENGE_HTML_TOKENS = (
     "/cdn-cgi/challenge-platform",
@@ -883,6 +895,74 @@ _CHALLENGE_HTML_TOKENS = (
     'http-equiv="refresh"',
     "http-equiv='refresh'",
 )
+
+RENDERED_SNAPSHOT_PLAYWRIGHT_JS = f"""() => {{
+  const docEl = document.documentElement;
+  const body = document.body;
+  const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
+  const rawText = hasBodyInnerText ? body.innerText : null;
+  const locHref = (window.location && typeof window.location.href === "string")
+    ? window.location.href
+    : "";
+  return {{
+    html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
+    innerText: rawText === null ? null : rawText.replace(/\\s+/g, " ").trim().slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
+    title: typeof document.title === "string" ? document.title : "",
+    url: locHref,
+  }};
+}}"""
+
+RENDERED_SNAPSHOT_CDP_JS = f"""(() => {{
+  const docEl = document.documentElement;
+  const body = document.body;
+  const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
+  const rawText = hasBodyInnerText ? body.innerText : null;
+  const locHref = (window.location && typeof window.location.href === "string")
+    ? window.location.href
+    : "";
+  return JSON.stringify({{
+    html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
+    innerText: rawText === null ? null : rawText.replace(/\\s+/g, " ").trim().slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
+    title: typeof document.title === "string" ? document.title : "",
+    url: locHref,
+  }});
+}})()"""
+
+
+def parse_rendered_snapshot_payload(
+    raw: Any,
+    *,
+    max_text_chars: int = DEFAULT_VISIBLE_TEXT_CHARS,
+) -> dict[str, Any] | None:
+    """Parse an atomic JS snapshot object (or JSON-encoded string) into normalized fields."""
+    data: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            data = json.loads(stripped)
+        except Exception:
+            return None
+    if not isinstance(data, Mapping):
+        return None
+    limit = max(1, int(max_text_chars))
+    html_val = data.get("html")
+    html_text = html_val if isinstance(html_val, str) else ""
+    raw_inner = data.get("innerText")
+    has_inner_text = isinstance(raw_inner, str)
+    inner_text = _WHITESPACE_RE.sub(" ", raw_inner).strip()[:limit] if has_inner_text else ""
+    raw_title = data.get("title")
+    title = _WHITESPACE_RE.sub(" ", raw_title).strip()[:MAX_TITLE_CHARS] if isinstance(raw_title, str) else ""
+    raw_url = data.get("url")
+    url = raw_url.strip() if isinstance(raw_url, str) else ""
+    return {
+        "html": html_text,
+        "inner_text": inner_text,
+        "has_inner_text": has_inner_text,
+        "title": title,
+        "url": url,
+    }
 
 
 def is_navigation_in_flight_error(exc: BaseException) -> bool:
@@ -908,6 +988,7 @@ def looks_like_challenge(
     headers: Mapping[str, Any] | None,
     title: str,
     html_text: str,
+    rendered_text: str | None = None,
 ) -> bool:
     """Return True when the current document appears to be an active anti-bot
     challenge or interstitial that may auto-reload/redirect after JS completes."""
@@ -932,7 +1013,28 @@ def looks_like_challenge(
         for k in norm_headers
     )
 
-    _, visible = extract_html_metadata(html_text[:65536] if html_text else "", max_text_chars=400)
+    _, html_visible = extract_html_metadata(html_text[:65536] if html_text else "", max_text_chars=2000)
+    if rendered_text is not None:
+        visible = _WHITESPACE_RE.sub(" ", rendered_text).strip()[:2000]
+    else:
+        visible = html_visible
+    lower_visible = visible.lower()
+    lower_html_visible = html_visible.lower()
+
+    if any(
+        tok in lower_visible or tok in lower_html_visible
+        for tok in _CHALLENGE_INTERSTITIAL_TEXT_TOKENS
+    ):
+        if http_status in _CHALLENGE_STATUSES or len(html_text or "") < 120000 or len(lower_visible) < 1500:
+            return True
+
+    if any(
+        tok in lower_visible or tok in lower_html_visible
+        for tok in _CHALLENGE_SPINNER_TEXT_TOKENS
+    ):
+        if http_status in _CHALLENGE_STATUSES or len(html_text or "") < 60000 or len(lower_visible) < 600:
+            return True
+
     if http_status in _CHALLENGE_STATUSES:
         if has_waf_header or len(visible) < 250 or len(html_text or "") < 20000:
             return True
@@ -1310,6 +1412,7 @@ def run_scrape_in_subprocess(
                     screenshot_bytes=shot_bytes,
                     screenshot_webp_b64=str(r.get("screenshot_webp_b64") or ""),
                     html=str(r.get("html") or ""),
+                    visible_text_is_rendered=bool(r.get("visible_text_is_rendered", False)),
                 )
             if isinstance(data, dict) and data.get("ok") is False:
                 err_kind = str(data.get("error_kind") or "scrape_error")
@@ -1380,6 +1483,7 @@ def run_worker_cli(worker_fn: Callable[[ScrapeRequest], ScrapeResult], argv: Seq
                 ),
                 "screenshot_webp_b64": str(res.screenshot_webp_b64 or ""),
                 "html": str(res.html or ""),
+                "visible_text_is_rendered": bool(res.visible_text_is_rendered),
             },
         }
     except Exception as exc:
@@ -1457,6 +1561,228 @@ def _resolve_response_meta(
     return status, dict(headers) if isinstance(headers, Mapping) else {}
 
 
+def _read_page_url_safe(page: Any) -> str:
+    try:
+        raw = getattr(page, "url", "")
+        if callable(raw):
+            raw = raw()
+        return str(raw or "")
+    except Exception:
+        return ""
+
+
+def read_rendered_snapshot_sync(
+    page: Any,
+    *,
+    deadline: float | None = None,
+    retries: int = 3,
+    fallback_html: str = "",
+    allow_content_fallback: bool = True,
+    max_text_chars: int = DEFAULT_VISIBLE_TEXT_CHARS,
+) -> dict[str, Any]:
+    """Capture an atomic post-settle DOM/innerText/title/URL snapshot within deadline."""
+    limit = max(1, int(max_text_chars))
+    max_attempts = max(1, int(retries))
+
+    if hasattr(page, "evaluate") and callable(getattr(page, "evaluate", None)):
+        for attempt in range(max_attempts):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            try:
+                if deadline is not None:
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        break
+                    if hasattr(page, "set_default_timeout"):
+                        try:
+                            page.set_default_timeout(min(5000, rem_ms))
+                        except Exception:
+                            pass
+                raw = page.evaluate(RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
+                parsed = parse_rendered_snapshot_payload(raw, max_text_chars=limit)
+                if parsed is not None:
+                    html_val = parsed["html"]
+                    if not html_val and allow_content_fallback and hasattr(page, "content"):
+                        if deadline is None or time.monotonic() < deadline:
+                            try:
+                                html_val = safe_page_content_sync(page, retries=1, deadline=deadline)
+                            except Exception:
+                                html_val = fallback_html
+                    if not html_val and fallback_html:
+                        html_val = fallback_html
+                    url_val = parsed["url"] or _read_page_url_safe(page)
+                    return {
+                        "html": html_val,
+                        "inner_text": parsed["inner_text"],
+                        "has_inner_text": parsed["has_inner_text"],
+                        "title": parsed["title"],
+                        "url": url_val,
+                        "from_eval": True,
+                    }
+                break
+            except Exception as exc:
+                if (
+                    is_navigation_in_flight_error(exc)
+                    and attempt + 1 < max_attempts
+                    and (deadline is None or time.monotonic() < deadline)
+                ):
+                    load_ms = 2000 if deadline is None else min(2000, int((deadline - time.monotonic()) * 1000))
+                    if load_ms > 0 and hasattr(page, "wait_for_load_state"):
+                        try:
+                            page.wait_for_load_state("load", timeout=load_ms)
+                        except Exception:
+                            pass
+                    sleep_ms = 250 if deadline is None else max(0, min(250, int((deadline - time.monotonic()) * 1000)))
+                    if sleep_ms > 0:
+                        try:
+                            page.wait_for_timeout(sleep_ms)
+                        except Exception:
+                            time.sleep(sleep_ms / 1000.0)
+                    continue
+                break
+
+    if fallback_html and not allow_content_fallback:
+        html_text = fallback_html
+    elif hasattr(page, "content"):
+        try:
+            html_text = safe_page_content_sync(page, retries=retries, deadline=deadline)
+        except Exception:
+            if fallback_html:
+                html_text = fallback_html
+            else:
+                raise
+    else:
+        html_text = fallback_html
+
+    title = ""
+    if hasattr(page, "title"):
+        title_rem_ms = 2000 if deadline is None else int((deadline - time.monotonic()) * 1000)
+        if title_rem_ms > 0:
+            title_budget = min(2000, title_rem_ms)
+            if hasattr(page, "set_default_timeout"):
+                try:
+                    page.set_default_timeout(title_budget)
+                except Exception:
+                    pass
+            try:
+                title = str(page.title() or "")
+            except Exception:
+                title = ""
+
+    return {
+        "html": html_text,
+        "inner_text": "",
+        "has_inner_text": False,
+        "title": _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS],
+        "url": _read_page_url_safe(page),
+        "from_eval": False,
+    }
+
+
+async def read_rendered_snapshot_async(
+    page: Any,
+    *,
+    deadline: float | None = None,
+    retries: int = 3,
+    fallback_html: str = "",
+    allow_content_fallback: bool = True,
+    max_text_chars: int = DEFAULT_VISIBLE_TEXT_CHARS,
+) -> dict[str, Any]:
+    """Async counterpart to read_rendered_snapshot_sync."""
+    import asyncio
+
+    limit = max(1, int(max_text_chars))
+    max_attempts = max(1, int(retries))
+
+    if hasattr(page, "evaluate") and callable(getattr(page, "evaluate", None)):
+        for attempt in range(max_attempts):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            try:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    raw = await asyncio.wait_for(
+                        page.evaluate(RENDERED_SNAPSHOT_PLAYWRIGHT_JS),
+                        timeout=min(5.0, rem),
+                    )
+                else:
+                    raw = await page.evaluate(RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
+                parsed = parse_rendered_snapshot_payload(raw, max_text_chars=limit)
+                if parsed is not None:
+                    html_val = parsed["html"]
+                    if not html_val and allow_content_fallback and hasattr(page, "content"):
+                        if deadline is None or time.monotonic() < deadline:
+                            try:
+                                html_val = await safe_page_content_async(page, retries=1, deadline=deadline)
+                            except Exception:
+                                html_val = fallback_html
+                    if not html_val and fallback_html:
+                        html_val = fallback_html
+                    url_val = parsed["url"] or _read_page_url_safe(page)
+                    return {
+                        "html": html_val,
+                        "inner_text": parsed["inner_text"],
+                        "has_inner_text": parsed["has_inner_text"],
+                        "title": parsed["title"],
+                        "url": url_val,
+                        "from_eval": True,
+                    }
+                break
+            except Exception as exc:
+                if (
+                    is_navigation_in_flight_error(exc)
+                    and attempt + 1 < max_attempts
+                    and (deadline is None or time.monotonic() < deadline)
+                ):
+                    load_ms = 2000 if deadline is None else min(2000, int((deadline - time.monotonic()) * 1000))
+                    if load_ms > 0 and hasattr(page, "wait_for_load_state"):
+                        try:
+                            await page.wait_for_load_state("load", timeout=load_ms)
+                        except Exception:
+                            pass
+                    sleep_ms = 250 if deadline is None else max(0, min(250, int((deadline - time.monotonic()) * 1000)))
+                    if sleep_ms > 0:
+                        try:
+                            await page.wait_for_timeout(sleep_ms)
+                        except Exception:
+                            await asyncio.sleep(sleep_ms / 1000.0)
+                    continue
+                break
+
+    if fallback_html and not allow_content_fallback:
+        html_text = fallback_html
+    elif hasattr(page, "content"):
+        try:
+            html_text = await safe_page_content_async(page, retries=retries, deadline=deadline)
+        except Exception:
+            if fallback_html:
+                html_text = fallback_html
+            else:
+                raise
+    else:
+        html_text = fallback_html
+
+    title = ""
+    if hasattr(page, "title"):
+        title_rem = 2.0 if deadline is None else (deadline - time.monotonic())
+        if title_rem > 0.05:
+            try:
+                title = str(await asyncio.wait_for(page.title(), timeout=min(2.0, title_rem)) or "")
+            except Exception:
+                title = ""
+
+    return {
+        "html": html_text,
+        "inner_text": "",
+        "has_inner_text": False,
+        "title": _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS],
+        "url": _read_page_url_safe(page),
+        "from_eval": False,
+    }
+
+
 def navigate_and_capture_playwright_sync(
     page: Any,
     req: ScrapeRequest,
@@ -1468,7 +1794,8 @@ def navigate_and_capture_playwright_sync(
     max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
 ) -> ScrapeResult:
     """Navigate (unless skip_goto=True), track final main-frame response, wait for
-    load + networkidle + bounded challenge settle, and safely capture HTML & screenshot."""
+    load + networkidle + bounded challenge settle, and safely capture synchronized
+    HTML, rendered innerText, metadata & screenshot."""
     timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     hard_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
@@ -1486,11 +1813,7 @@ def navigate_and_capture_playwright_sync(
             if not is_timeout_error(exc):
                 raise
             nav_timed_out = True
-            cur_url = ""
-            try:
-                cur_url = str(page.url or "")
-            except Exception:
-                cur_url = ""
+            cur_url = _read_page_url_safe(page)
             try:
                 partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
             except Exception:
@@ -1509,29 +1832,68 @@ def navigate_and_capture_playwright_sync(
         except Exception:
             pass
 
-    if nav_timed_out and partial_html:
-        html_text = partial_html
-    else:
-        html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
-    title = ""
-    title_rem_ms = int((hard_deadline - time.monotonic()) * 1000)
-    if title_rem_ms > 0:
-        title_budget = min(2000, title_rem_ms)
-        if hasattr(page, "set_default_timeout"):
-            try:
-                page.set_default_timeout(title_budget)
-            except Exception:
-                pass
-        try:
-            title = str(page.title() or "")
-        except Exception:
-            title = ""
-    http_status, raw_headers = _resolve_response_meta(state, response)
+    def _capture_frame_snapshot(
+        *,
+        retries: int = 3,
+        fallback_html: str = "",
+        allow_content_fallback: bool = True,
+    ) -> dict[str, Any]:
+        seq_before = int(state.get("nav_seq") or 0)
+        status_before, headers_before = _resolve_response_meta(state, response)
+        url_before = str(state.get("url") or "")
+        snap = read_rendered_snapshot_sync(
+            page,
+            deadline=hard_deadline,
+            retries=retries,
+            fallback_html=fallback_html,
+            allow_content_fallback=allow_content_fallback,
+        )
+        seq_after = int(state.get("nav_seq") or 0)
+        http_status, raw_headers, tracker_url = status_before, headers_before, url_before
+        if seq_after != seq_before:
+            if (hard_deadline - time.monotonic()) > 0.15:
+                retry_seq = int(state.get("nav_seq") or 0)
+                retry_status, retry_headers = _resolve_response_meta(state, response)
+                retry_url = str(state.get("url") or "")
+                try:
+                    snap = read_rendered_snapshot_sync(
+                        page,
+                        deadline=hard_deadline,
+                        retries=1,
+                        allow_content_fallback=True,
+                    )
+                    seq_after = int(state.get("nav_seq") or 0)
+                    if seq_after == retry_seq:
+                        http_status, raw_headers, tracker_url = retry_status, retry_headers, retry_url
+                    else:
+                        http_status, raw_headers = _resolve_response_meta(state, response)
+                        tracker_url = str(state.get("url") or "")
+                except Exception:
+                    seq_after = seq_before
+            else:
+                seq_after = seq_before
+        snap["http_status"] = http_status
+        snap["raw_headers"] = raw_headers
+        snap["tracker_url"] = tracker_url
+        snap["nav_seq"] = seq_after
+        return snap
+
+    snapshot = _capture_frame_snapshot(
+        retries=3,
+        fallback_html=partial_html,
+        allow_content_fallback=not (nav_timed_out and bool(partial_html)),
+    )
 
     # Bounded challenge-settle loop (up to max_challenge_settle_sec within hard_deadline).
     reserve_sec = min(2.0, timeout_sec * 0.15)
     settle_deadline = min(hard_deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
-    while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
+    while time.monotonic() < settle_deadline and looks_like_challenge(
+        snapshot["http_status"],
+        snapshot["raw_headers"],
+        snapshot["title"],
+        snapshot["html"],
+        snapshot["inner_text"] if snapshot["has_inner_text"] else None,
+    ):
         prev_seq = int(state.get("nav_seq") or 0)
         step_ms = min(1000, int((settle_deadline - time.monotonic()) * 1000))
         if step_ms <= 0:
@@ -1554,31 +1916,18 @@ def navigate_and_capture_playwright_sync(
                     except Exception:
                         pass
         try:
-            html_text = safe_page_content_sync(page, retries=3, deadline=hard_deadline)
+            snapshot = _capture_frame_snapshot(retries=3)
         except Exception:
             continue
-        title_rem_ms = int((hard_deadline - time.monotonic()) * 1000)
-        if title_rem_ms > 0:
-            title_budget = min(2000, title_rem_ms)
-            if hasattr(page, "set_default_timeout"):
-                try:
-                    page.set_default_timeout(title_budget)
-                except Exception:
-                    pass
-            try:
-                title = str(page.title() or "")
-            except Exception:
-                title = ""
-        http_status, raw_headers = _resolve_response_meta(state, response)
-
-    headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
 
     screenshot_bytes: bytes | None = None
-    if req.capture_screenshot:
+    screenshot_attempted = False
+    if req.capture_screenshot and hasattr(page, "screenshot"):
         for _ in range(2):
             rem_shot = int((hard_deadline - time.monotonic()) * 1000)
             if rem_shot <= 250:
                 break
+            screenshot_attempted = True
             shot_ms = min(5000, rem_shot)
             try:
                 screenshot_bytes = page.screenshot(
@@ -1599,20 +1948,39 @@ def navigate_and_capture_playwright_sync(
                 screenshot_bytes = None
                 break
 
-    final_url = ""
-    try:
-        final_url = str(page.url or "")
-    except Exception:
-        final_url = ""
+    # Synchronize final DOM, rendered innerText, title, URL, status, and headers right
+    # after screenshot capture (or if navigation/URL shifted) so verdict and screenshot
+    # describe the exact same rendered frame.
+    cur_url_now = _read_page_url_safe(page)
+    url_shifted = bool(cur_url_now and cur_url_now != "about:blank" and cur_url_now != snapshot["url"])
+    nav_shifted = int(state.get("nav_seq") or 0) != snapshot["nav_seq"]
+    if (screenshot_attempted or nav_shifted or url_shifted) and (hard_deadline - time.monotonic()) > 0.05:
+        try:
+            post_snapshot = _capture_frame_snapshot(retries=2, allow_content_fallback=True)
+            if post_snapshot["html"] or post_snapshot["from_eval"]:
+                snapshot = post_snapshot
+        except Exception:
+            pass
+
+    headers_subset = filter_headers_subset(snapshot["raw_headers"], req.proxy_url)
+    final_url = snapshot["url"]
     if not final_url or final_url == "about:blank":
-        final_url = str(state.get("url") or req.url)
+        final_url = str(snapshot["tracker_url"] or req.url)
+
+    html_text = snapshot["html"]
+    if snapshot["has_inner_text"]:
+        visible_text_sample = snapshot["inner_text"]
+    else:
+        _, visible_text_sample = extract_html_metadata(html_text)
 
     return ScrapeResult(
-        http_status=http_status,
+        http_status=int(snapshot["http_status"]),
         final_url=final_url,
-        title=title,
+        title=str(snapshot["title"] or ""),
         content_type=headers_subset.get("content-type", ""),
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
+        visible_text_sample=visible_text_sample,
+        visible_text_is_rendered=bool(snapshot["has_inner_text"]),
         headers_subset=headers_subset,
         html=html_text,
         screenshot_bytes=screenshot_bytes,
@@ -1649,11 +2017,7 @@ async def navigate_and_capture_playwright_async(
             if not is_timeout_error(exc):
                 raise
             nav_timed_out = True
-            cur_url = ""
-            try:
-                cur_url = str(page.url or "")
-            except Exception:
-                cur_url = ""
+            cur_url = _read_page_url_safe(page)
             try:
                 partial_html = await safe_page_content_async(page, retries=2, deadline=hard_deadline)
             except Exception:
@@ -1671,22 +2035,67 @@ async def navigate_and_capture_playwright_async(
         except Exception:
             pass
 
-    if nav_timed_out and partial_html:
-        html_text = partial_html
-    else:
-        html_text = await safe_page_content_async(page, retries=3, deadline=hard_deadline)
-    title = ""
-    title_rem = hard_deadline - time.monotonic()
-    if title_rem > 0.05:
-        try:
-            title = str(await asyncio.wait_for(page.title(), timeout=min(3.0, title_rem)) or "")
-        except Exception:
-            title = ""
-    http_status, raw_headers = _resolve_response_meta(state, response)
+    async def _capture_frame_snapshot(
+        *,
+        retries: int = 3,
+        fallback_html: str = "",
+        allow_content_fallback: bool = True,
+    ) -> dict[str, Any]:
+        seq_before = int(state.get("nav_seq") or 0)
+        status_before, headers_before = _resolve_response_meta(state, response)
+        url_before = str(state.get("url") or "")
+        snap = await read_rendered_snapshot_async(
+            page,
+            deadline=hard_deadline,
+            retries=retries,
+            fallback_html=fallback_html,
+            allow_content_fallback=allow_content_fallback,
+        )
+        seq_after = int(state.get("nav_seq") or 0)
+        http_status, raw_headers, tracker_url = status_before, headers_before, url_before
+        if seq_after != seq_before:
+            if (hard_deadline - time.monotonic()) > 0.15:
+                retry_seq = int(state.get("nav_seq") or 0)
+                retry_status, retry_headers = _resolve_response_meta(state, response)
+                retry_url = str(state.get("url") or "")
+                try:
+                    snap = await read_rendered_snapshot_async(
+                        page,
+                        deadline=hard_deadline,
+                        retries=1,
+                        allow_content_fallback=True,
+                    )
+                    seq_after = int(state.get("nav_seq") or 0)
+                    if seq_after == retry_seq:
+                        http_status, raw_headers, tracker_url = retry_status, retry_headers, retry_url
+                    else:
+                        http_status, raw_headers = _resolve_response_meta(state, response)
+                        tracker_url = str(state.get("url") or "")
+                except Exception:
+                    seq_after = seq_before
+            else:
+                seq_after = seq_before
+        snap["http_status"] = http_status
+        snap["raw_headers"] = raw_headers
+        snap["tracker_url"] = tracker_url
+        snap["nav_seq"] = seq_after
+        return snap
+
+    snapshot = await _capture_frame_snapshot(
+        retries=3,
+        fallback_html=partial_html,
+        allow_content_fallback=not (nav_timed_out and bool(partial_html)),
+    )
 
     reserve_sec = min(2.0, timeout_sec * 0.15)
     settle_deadline = min(hard_deadline - reserve_sec, time.monotonic() + max_challenge_settle_sec)
-    while time.monotonic() < settle_deadline and looks_like_challenge(http_status, raw_headers, title, html_text):
+    while time.monotonic() < settle_deadline and looks_like_challenge(
+        snapshot["http_status"],
+        snapshot["raw_headers"],
+        snapshot["title"],
+        snapshot["html"],
+        snapshot["inner_text"] if snapshot["has_inner_text"] else None,
+    ):
         prev_seq = int(state.get("nav_seq") or 0)
         step_ms = min(1000, int((settle_deadline - time.monotonic()) * 1000))
         if step_ms <= 0:
@@ -1709,25 +2118,18 @@ async def navigate_and_capture_playwright_async(
                     except Exception:
                         pass
         try:
-            html_text = await safe_page_content_async(page, retries=3, deadline=hard_deadline)
+            snapshot = await _capture_frame_snapshot(retries=3)
         except Exception:
             continue
-        title_rem = hard_deadline - time.monotonic()
-        if title_rem > 0.05:
-            try:
-                title = str(await asyncio.wait_for(page.title(), timeout=min(2.0, title_rem)) or "")
-            except Exception:
-                title = ""
-        http_status, raw_headers = _resolve_response_meta(state, response)
-
-    headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
 
     screenshot_bytes: bytes | None = None
-    if req.capture_screenshot:
+    screenshot_attempted = False
+    if req.capture_screenshot and hasattr(page, "screenshot"):
         for _ in range(2):
             rem_shot = int((hard_deadline - time.monotonic()) * 1000)
             if rem_shot <= 250:
                 break
+            screenshot_attempted = True
             shot_ms = min(5000, rem_shot)
             try:
                 screenshot_bytes = await page.screenshot(
@@ -1748,20 +2150,36 @@ async def navigate_and_capture_playwright_async(
                 screenshot_bytes = None
                 break
 
-    final_url = ""
-    try:
-        final_url = str(page.url or "")
-    except Exception:
-        final_url = ""
+    cur_url_now = _read_page_url_safe(page)
+    url_shifted = bool(cur_url_now and cur_url_now != "about:blank" and cur_url_now != snapshot["url"])
+    nav_shifted = int(state.get("nav_seq") or 0) != snapshot["nav_seq"]
+    if (screenshot_attempted or nav_shifted or url_shifted) and (hard_deadline - time.monotonic()) > 0.05:
+        try:
+            post_snapshot = await _capture_frame_snapshot(retries=2, allow_content_fallback=True)
+            if post_snapshot["html"] or post_snapshot["from_eval"]:
+                snapshot = post_snapshot
+        except Exception:
+            pass
+
+    headers_subset = filter_headers_subset(snapshot["raw_headers"], req.proxy_url)
+    final_url = snapshot["url"]
     if not final_url or final_url == "about:blank":
-        final_url = str(state.get("url") or req.url)
+        final_url = str(snapshot["tracker_url"] or req.url)
+
+    html_text = snapshot["html"]
+    if snapshot["has_inner_text"]:
+        visible_text_sample = snapshot["inner_text"]
+    else:
+        _, visible_text_sample = extract_html_metadata(html_text)
 
     return ScrapeResult(
-        http_status=http_status,
+        http_status=int(snapshot["http_status"]),
         final_url=final_url,
-        title=title,
+        title=str(snapshot["title"] or ""),
         content_type=headers_subset.get("content-type", ""),
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
+        visible_text_sample=visible_text_sample,
+        visible_text_is_rendered=bool(snapshot["has_inner_text"]),
         headers_subset=headers_subset,
         html=html_text,
         screenshot_bytes=screenshot_bytes,

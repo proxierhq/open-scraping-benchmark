@@ -18,10 +18,13 @@ from urllib.request import urlopen
 
 from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
+    RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    extract_html_metadata,
     filter_headers_subset,
     looks_like_challenge,
+    parse_rendered_snapshot_payload,
     resolve_command_version,
     scrub_proxy_credentials,
     serve_adapter,
@@ -400,6 +403,67 @@ class _ObscuraCDPSession:
             self._handle_event(msg)
 
 
+def _read_obscura_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
+    """Read an atomic DOM/innerText/title/URL snapshot paired with main-frame status/headers."""
+    for attempt in range(2):
+        eval_dl = min(deadline, time.monotonic() + 4.0)
+        if eval_dl <= time.monotonic():
+            raise TimeoutError("obscura snapshot exceeded scrape deadline")
+        nav_seq_before = int(getattr(cdp, "nav_seq", 0) or 0)
+        status_before = int(getattr(cdp, "main_status", 0) or 0)
+        headers_before = dict(getattr(cdp, "main_headers", None) or {})
+        cdp_url_before = str(getattr(cdp, "final_url", "") or "")
+
+        parsed: dict[str, Any] | None = None
+        try:
+            snap_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": RENDERED_SNAPSHOT_CDP_JS, "returnByValue": True},
+                deadline=eval_dl,
+            )
+            parsed = parse_rendered_snapshot_payload((snap_r.get("result") or {}).get("value"))
+        except TimeoutError:
+            raise
+        except Exception:
+            parsed = None
+
+        if parsed is None:
+            html_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
+                deadline=min(deadline, time.monotonic() + 4.0),
+            )
+            title_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.title || ''", "returnByValue": True},
+                deadline=min(deadline, time.monotonic() + 4.0),
+            )
+            url_r = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "window.location.href || ''", "returnByValue": True},
+                deadline=min(deadline, time.monotonic() + 4.0),
+            )
+            parsed = {
+                "html": str((html_r.get("result") or {}).get("value") or ""),
+                "inner_text": "",
+                "has_inner_text": False,
+                "title": str((title_r.get("result") or {}).get("value") or ""),
+                "url": str((url_r.get("result") or {}).get("value") or ""),
+            }
+
+        nav_seq_after = int(getattr(cdp, "nav_seq", 0) or 0)
+        if nav_seq_after != nav_seq_before and attempt == 0 and (deadline - time.monotonic()) > 0.25:
+            continue
+        return {
+            **parsed,
+            "status": status_before,
+            "headers": headers_before,
+            "cdp_url": cdp_url_before,
+            "nav_seq": nav_seq_before,
+        }
+    raise TimeoutError("obscura snapshot exceeded scrape deadline")
+
+
 def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
     """Terminate the entire process group unconditionally so surviving children
     never outlive a group leader that already exited."""
@@ -519,48 +583,27 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         if not cdp.network_idle_fired and idle_end > time.monotonic():
             cdp.drain_until(idle_end, stop_predicate=lambda: cdp.network_idle_fired)
 
-        def _read_dom() -> tuple[str, str, str]:
-            eval_dl = min(deadline, time.monotonic() + 4.0)
-            html_r = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
-                deadline=eval_dl,
-            )
-            title_r = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "document.title || ''", "returnByValue": True},
-                deadline=eval_dl,
-            )
-            url_r = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "window.location.href || ''", "returnByValue": True},
-                deadline=eval_dl,
-            )
-            return (
-                str((html_r.get("result") or {}).get("value") or ""),
-                str((title_r.get("result") or {}).get("value") or ""),
-                str((url_r.get("result") or {}).get("value") or ""),
-            )
-
-        html_text, title, cur_url = _read_dom()
+        snap = _read_obscura_snapshot(cdp, deadline)
 
         # Bounded challenge-settle loop (up to 12s within timeout_ms).
         reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
-            cdp.main_status,
-            cdp.main_headers,
-            title,
-            html_text,
+            snap["status"],
+            snap["headers"],
+            snap["title"],
+            snap["html"],
+            snap["inner_text"] if snap["inner_text"] else None,
         ):
             step_end = min(settle_deadline, time.monotonic() + 1.0)
             cdp.drain_until(step_end)
             try:
-                html_text, title, cur_url = _read_dom()
+                snap = _read_obscura_snapshot(cdp, deadline)
             except Exception:
                 continue
 
-        if cdp.main_status <= 0 and not html_text.strip() and time.monotonic() >= deadline - 0.5:
+        html_text = str(snap["html"] or "")
+        if int(snap["status"]) <= 0 and not html_text.strip() and time.monotonic() >= deadline - 0.5:
             return ScrapeResult(
                 http_status=0,
                 final_url=req.url,
@@ -568,19 +611,32 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 error_message=f"obscura exceeded timeout_ms={req.timeout_ms}",
             )
 
-        headers_subset = filter_headers_subset(cdp.main_headers, req.proxy_url)
+        headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
         content_type = headers_subset.get("content-type", "")
         if not content_type and html_text:
             content_type = "text/html; charset=utf-8"
 
-        final_url = cur_url if cur_url and cur_url != "about:blank" else (cdp.final_url or req.url)
+        cur_url = str(snap["url"] or "")
+        final_url = cur_url if cur_url and cur_url != "about:blank" else (str(snap["cdp_url"] or "") or req.url)
+
+        # Prefer rendered innerText when non-empty; fall back cleanly to HTML extraction
+        # since Obscura is a non-layout headless engine (supports_screenshots = false).
+        rendered_text = str(snap["inner_text"] or "")
+        if rendered_text:
+            visible_text_sample = rendered_text
+            visible_text_is_rendered = True
+        else:
+            visible_text_sample = extract_html_metadata(html_text)[1]
+            visible_text_is_rendered = False
 
         return ScrapeResult(
-            http_status=cdp.main_status,
+            http_status=int(snap["status"]),
             final_url=final_url,
-            title=title,
+            title=str(snap["title"] or ""),
             content_type=content_type,
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
+            visible_text_sample=visible_text_sample,
+            visible_text_is_rendered=visible_text_is_rendered,
             headers_subset=headers_subset,
             html=html_text,
         )

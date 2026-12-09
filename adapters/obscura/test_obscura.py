@@ -8,6 +8,7 @@ from _shared.py_runtime import ScrapeRequest, scrub_proxy_credentials
 from obscura.app import (
     _MinimalWS,
     _ObscuraCDPSession,
+    _read_obscura_snapshot,
     build_fetch_command,
     build_serve_command,
     scrape,
@@ -167,6 +168,56 @@ class TestObscuraProxyGating(unittest.TestCase):
         )
         self.assertEqual(cdp.main_status, 403)
         self.assertEqual(cdp.main_headers, {"server": "cloudflare"})
+
+    def test_read_obscura_snapshot_captures_rendered_inner_text_and_falls_back(self) -> None:
+        import json as _json
+        import time as _time
+
+        class FakeObscuraCDP:
+            def __init__(self, fail_atomic: bool = False) -> None:
+                self.main_status = 200
+                self.main_headers = {"content-type": "text/html"}
+                self.final_url = "https://example.com/page"
+                self.nav_seq = 1
+                self.fail_atomic = fail_atomic
+
+            def call(self, method: str, params: dict | None = None, *, deadline: float) -> dict:
+                assert method == "Runtime.evaluate"
+                expr = str((params or {}).get("expression") or "")
+                if "JSON.stringify" in expr:
+                    if self.fail_atomic:
+                        raise RuntimeError("atomic eval unsupported")
+                    return {
+                        "result": {
+                            "value": _json.dumps(
+                                {
+                                    "html": "<html><body><div style='display:none'>Hidden</div><p>Rendered Obscura Text</p></body></html>",
+                                    "innerText": "Rendered Obscura Text",
+                                    "title": "Obscura Title",
+                                    "url": "https://example.com/page",
+                                }
+                            )
+                        }
+                    }
+                if "outerHTML" in expr:
+                    return {"result": {"value": "<html><head><title>Fallback</title></head><body><p>HTML Body</p></body></html>"}}
+                if "document.title" in expr:
+                    return {"result": {"value": "Fallback"}}
+                if "window.location.href" in expr:
+                    return {"result": {"value": "https://example.com/fallback"}}
+                return {"result": {"value": ""}}
+
+        snap = _read_obscura_snapshot(FakeObscuraCDP(fail_atomic=False), _time.monotonic() + 5.0)
+        self.assertEqual(snap["status"], 200)
+        self.assertEqual(snap["title"], "Obscura Title")
+        self.assertEqual(snap["inner_text"], "Rendered Obscura Text")
+        self.assertTrue(snap["has_inner_text"])
+
+        fallback_snap = _read_obscura_snapshot(FakeObscuraCDP(fail_atomic=True), _time.monotonic() + 5.0)
+        self.assertEqual(fallback_snap["status"], 200)
+        self.assertEqual(fallback_snap["title"], "Fallback")
+        self.assertEqual(fallback_snap["url"], "https://example.com/fallback")
+        self.assertFalse(fallback_snap["has_inner_text"])
 
 
 if __name__ == "__main__":

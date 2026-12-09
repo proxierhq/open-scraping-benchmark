@@ -19,11 +19,15 @@ import websocket
 
 from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
+    RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    extract_html_metadata,
     filter_headers_subset,
+    is_navigation_in_flight_error,
     looks_like_challenge,
     parse_proxy_url,
+    parse_rendered_snapshot_payload,
     resolve_command_version,
     scrub_proxy_credentials,
     serve_adapter,
@@ -219,6 +223,111 @@ class _CDPSession:
         self.drain_events(deadline, stop_predicate=lambda: self.load_fired)
 
 
+def _read_cdp_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
+    """Read an atomic single-eval DOM/innerText/title/URL snapshot paired with
+    main-frame status/headers at the same nav_seq."""
+    for attempt in range(2):
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError("chrome-cdp snapshot exceeded scrape deadline")
+        eval_timeout = min(5.0, max(0.25, rem))
+        nav_seq_before = int(getattr(cdp, "nav_seq", 0) or 0)
+        status_before = int(getattr(cdp, "main_status", 0) or 0)
+        headers_before = dict(getattr(cdp, "main_headers", None) or {})
+        cdp_url_before = str(getattr(cdp, "final_url", "") or "")
+
+        res = cdp.call(
+            "Runtime.evaluate",
+            {"expression": RENDERED_SNAPSHOT_CDP_JS, "returnByValue": True},
+            timeout_sec=eval_timeout,
+        )
+        raw_val = (res.get("result") or {}).get("value")
+        parsed = parse_rendered_snapshot_payload(raw_val)
+        if parsed is None:
+            html_res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
+                timeout_sec=min(5.0, max(0.25, deadline - time.monotonic())),
+            )
+            url_res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "window.location.href", "returnByValue": True},
+                timeout_sec=min(5.0, max(0.25, deadline - time.monotonic())),
+            )
+            title_res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.title", "returnByValue": True},
+                timeout_sec=min(5.0, max(0.25, deadline - time.monotonic())),
+            )
+            parsed = {
+                "html": str((html_res.get("result") or {}).get("value") or ""),
+                "inner_text": "",
+                "has_inner_text": False,
+                "title": str((title_res.get("result") or {}).get("value") or ""),
+                "url": str((url_res.get("result") or {}).get("value") or ""),
+            }
+
+        nav_seq_after = int(getattr(cdp, "nav_seq", 0) or 0)
+        if nav_seq_after != nav_seq_before and attempt == 0 and (deadline - time.monotonic()) > 0.2:
+            continue
+        return {
+            **parsed,
+            "status": status_before,
+            "headers": headers_before,
+            "cdp_url": cdp_url_before,
+            "nav_seq": nav_seq_before,
+        }
+    raise TimeoutError("chrome-cdp snapshot failed to stabilize within scrape deadline")
+
+
+def _capture_cdp_screenshot_and_sync(
+    cdp: Any,
+    req: ScrapeRequest,
+    snap: dict[str, Any],
+    deadline: float,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Capture optional screenshot and re-read an atomic post-screenshot snapshot
+    so screenshot, DOM, innerText, title, URL, status, and headers describe the same frame."""
+    screenshot_bytes: bytes | None = None
+    screenshot_attempted = False
+    if req.capture_screenshot:
+        for attempt in range(2):
+            rem_shot = deadline - time.monotonic()
+            if rem_shot <= 0.25:
+                break
+            screenshot_attempted = True
+            try:
+                shot_res = cdp.call(
+                    "Page.captureScreenshot",
+                    {"format": "png", "fromSurface": True},
+                    timeout_sec=min(5.0, rem_shot),
+                )
+                shot_b64 = shot_res.get("data")
+                if isinstance(shot_b64, str) and shot_b64:
+                    screenshot_bytes = base64.b64decode(shot_b64)
+                break
+            except Exception as exc:
+                if (
+                    attempt == 0
+                    and is_navigation_in_flight_error(exc)
+                    and (deadline - time.monotonic()) > 0.4
+                ):
+                    cdp.drain_events(min(deadline - 0.2, time.monotonic() + 1.0))
+                    continue
+                screenshot_bytes = None
+                break
+
+    nav_shifted = int(getattr(cdp, "nav_seq", 0) or 0) != int(snap.get("nav_seq") or 0)
+    if (screenshot_attempted or nav_shifted) and (deadline - time.monotonic()) > 0.15:
+        try:
+            post_snap = _read_cdp_snapshot(cdp, deadline)
+            if post_snap.get("html") or post_snap.get("has_inner_text"):
+                snap = post_snap
+        except Exception:
+            pass
+    return screenshot_bytes, snap
+
+
 def _terminate_proc_group(proc: subprocess.Popen[Any]) -> None:
     """Terminate the entire process group unconditionally so surviving Chromium
     renderers/GPU children never outlive a leader that already exited."""
@@ -328,70 +437,47 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         if post_load_end > time.monotonic():
             cdp.drain_events(post_load_end)
 
-        def _read_dom() -> tuple[str, str, str]:
-            eval_timeout = min(5.0, max(1.0, deadline - time.monotonic()))
-            html_res = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": True},
-                timeout_sec=eval_timeout,
-            )
-            url_res = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "window.location.href", "returnByValue": True},
-                timeout_sec=eval_timeout,
-            )
-            title_res = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "document.title", "returnByValue": True},
-                timeout_sec=eval_timeout,
-            )
-            return (
-                str((html_res.get("result") or {}).get("value") or ""),
-                str((url_res.get("result") or {}).get("value") or ""),
-                str((title_res.get("result") or {}).get("value") or ""),
-            )
-
-        html_text, final_url, title = _read_dom()
+        snap = _read_cdp_snapshot(cdp, deadline)
 
         # Bounded challenge-settle loop (up to 12s within timeout_ms) while servicing Fetch/Network events.
         reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
-            cdp.main_status,
-            cdp.main_headers,
-            title,
-            html_text,
+            snap["status"],
+            snap["headers"],
+            snap["title"],
+            snap["html"],
+            snap["inner_text"] if snap["has_inner_text"] else None,
         ):
             cdp.drain_events(min(settle_deadline, time.monotonic() + 1.0))
             try:
-                html_text, final_url, title = _read_dom()
+                snap = _read_cdp_snapshot(cdp, deadline)
             except Exception:
                 continue
 
-        screenshot_bytes: bytes | None = None
-        if req.capture_screenshot:
-            try:
-                shot_res = cdp.call(
-                    "Page.captureScreenshot",
-                    {"format": "png", "fromSurface": True},
-                    timeout_sec=5.0,
-                )
-                shot_b64 = shot_res.get("data")
-                if isinstance(shot_b64, str) and shot_b64:
-                    screenshot_bytes = base64.b64decode(shot_b64)
-            except Exception:
-                screenshot_bytes = None
+        screenshot_bytes, snap = _capture_cdp_screenshot_and_sync(cdp, req, snap, deadline)
 
-        headers_subset = filter_headers_subset(cdp.main_headers, req.proxy_url)
+        html_text = str(snap["html"] or "")
+        headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
+        final_url = str(snap["url"] or "")
         if not final_url or final_url == "about:blank":
-            final_url = cdp.final_url or req.url
+            final_url = str(snap["cdp_url"] or req.url)
+
+        has_inner_text = bool(snap["has_inner_text"])
+        visible_text_sample = (
+            str(snap["inner_text"] or "")
+            if has_inner_text
+            else extract_html_metadata(html_text)[1]
+        )
 
         return ScrapeResult(
-            http_status=cdp.main_status,
+            http_status=int(snap["status"]),
             final_url=final_url,
-            title=title,
+            title=str(snap["title"] or ""),
             content_type=headers_subset.get("content-type", ""),
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
+            visible_text_sample=visible_text_sample,
+            visible_text_is_rendered=has_inner_text,
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,

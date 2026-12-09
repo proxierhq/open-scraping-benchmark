@@ -102,3 +102,51 @@ test("lightpanda late-resolving connect after timeout disconnects without issuin
   assert.equal(disconnectCalls, 1);
   assert.equal(contextCalls, 0);
 });
+
+test("lightpanda captures rendered innerText with HTML fallback and settles expanded challenges", async () => {
+  const child = makeFakeChild();
+  let evalCount = 0;
+
+  const scrape = createLightpandaScrapeFn({
+    spawnImpl: () => child,
+    pickFreePortImpl: async () => 19997,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => ({
+          goto: async () => ({ status: () => 200, headers: () => ({ "content-type": "text/html" }) }),
+          evaluate: async () => {
+            evalCount += 1;
+            if (evalCount === 1) {
+              return {
+                html: "<html><head><title>Check</title></head><body><p>Verifying the device</p></body></html>",
+                innerText: "Verifying the device",
+                title: "Check",
+                url: "https://example.com/check",
+              };
+            }
+            return {
+              html: "<html><head><title>Store</title></head><body><div style='display:none'>Hidden Nav</div><main>Rendered Catalog Item with complete product details and availability.</main></body></html>",
+              innerText: "Rendered Catalog Item with complete product details and availability.",
+              title: "Store",
+              url: "https://example.com/store",
+            };
+          },
+          content: async () => "<html><body>fallback</body></html>",
+          title: async () => "Store",
+          url: () => "https://example.com/store",
+        }),
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const res = await scrape({ url: "https://example.com/check", timeout_ms: 4000 });
+  assert.equal(res.http_status, 200);
+  assert.equal(res.title, "Store");
+  assert.equal(res.final_url, "https://example.com/store");
+  assert.equal(res.visible_text_sample, "Rendered Catalog Item with complete product details and availability.");
+  assert.equal(res.visible_text_is_rendered, true);
+  assert.equal(evalCount, 2, `expected exactly one challenge settle re-read, got evalCount=${evalCount}`);
+});

@@ -7,10 +7,13 @@ import net from "node:net";
 import { pathToFileURL } from "node:url";
 import {
   CHALLENGE_SETTLE_MAX_MS,
+  DEFAULT_VISIBLE_TEXT_CHARS,
   attachMainFrameResponseTracker,
+  extractHtmlMetadata,
   filterHeadersSubset,
   isTimeoutError,
   looksLikeChallenge,
+  readRenderedSnapshot,
   resolveCommandVersion,
   safePageContent,
   serveAdapter,
@@ -174,45 +177,84 @@ export function createLightpandaScrapeFn({
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
       }
 
-      let html = await safePageContent(page, 3);
-      let title = await page.title().catch(() => "");
-      let httpStatus = tracker.status || (response ? response.status() : 0);
-      let rawHeaders = Object.keys(tracker.headers).length > 0
-        ? tracker.headers
-        : (response?.headers?.() || {});
+      const readMeta = () => {
+        const status = tracker.status || (response ? response.status() : 0);
+        const headers = Object.keys(tracker.headers).length > 0
+          ? { ...tracker.headers }
+          : { ...(response?.headers?.() || {}) };
+        return { status, headers, url: tracker.url || "" };
+      };
+
+      const readLightpandaSnapshot = async (retries = 3) => {
+        const seqBefore = Number(tracker.navSeq || 0);
+        const metaBefore = readMeta();
+        let snap = await readRenderedSnapshot(page, deadline, { retries });
+        let meta = metaBefore;
+        if (Number(tracker.navSeq || 0) !== seqBefore && deadline - Date.now() > 150) {
+          try {
+            snap = await readRenderedSnapshot(page, deadline, { retries: 1 });
+            meta = readMeta();
+          } catch {
+            // Keep pre-drift snapshot paired with pre-drift metadata.
+          }
+        }
+        return {
+          ...snap,
+          httpStatus: meta.status,
+          rawHeaders: meta.headers,
+          trackerUrl: meta.url,
+          navSeq: Number(tracker.navSeq || 0),
+        };
+      };
+
+      let snapshot = await readLightpandaSnapshot(3);
 
       // Bounded challenge-settle loop within remaining timeout budget.
       const reserveMs = Math.min(1500, Math.floor(timeoutMs * 0.15));
       const settleDeadline = Math.min(deadline - reserveMs, Date.now() + CHALLENGE_SETTLE_MAX_MS);
-      while (!timedOut && Date.now() < settleDeadline && looksLikeChallenge(httpStatus, rawHeaders, title, html)) {
+      while (
+        !timedOut &&
+        Date.now() < settleDeadline &&
+        looksLikeChallenge(
+          snapshot.httpStatus,
+          snapshot.rawHeaders,
+          snapshot.title,
+          snapshot.html,
+          snapshot.innerText || null,
+        )
+      ) {
         const stepMs = Math.max(200, Math.min(1000, settleDeadline - Date.now()));
         await new Promise((r) => setTimeout(r, stepMs));
         if (timedOut) break;
-        html = await safePageContent(page, 2).catch(() => html);
-        title = await page.title().catch(() => title);
-        if (tracker.status > 0) {
-          httpStatus = tracker.status;
-          rawHeaders = tracker.headers;
+        try {
+          snapshot = await readLightpandaSnapshot(2);
+        } catch {
+          // Keep last valid snapshot if page is mid-transition or deadline is tight.
         }
       }
 
-      const headersSubset = filterHeadersSubset(rawHeaders, req.proxy_url);
-      let finalUrl = "";
-      try {
-        finalUrl = String(page.url() || "");
-      } catch {
-        finalUrl = "";
-      }
+      const html = snapshot.html || "";
+      const headersSubset = filterHeadersSubset(snapshot.rawHeaders, req.proxy_url);
+      let finalUrl = snapshot.url || "";
       if (!finalUrl || finalUrl === "about:blank") {
-        finalUrl = tracker.url || req.url;
+        finalUrl = snapshot.trackerUrl || req.url;
       }
 
+      // Prefer rendered innerText when non-empty; fall back cleanly to HTML extraction
+      // since Lightpanda is a non-layout headless engine (supports_screenshots = false).
+      const renderedText = snapshot.innerText || "";
+      const visibleTextSample = renderedText
+        ? renderedText
+        : extractHtmlMetadata(html, DEFAULT_VISIBLE_TEXT_CHARS).visibleTextSample;
+
       return {
-        http_status: httpStatus,
+        http_status: snapshot.httpStatus,
         final_url: finalUrl,
-        title,
+        title: snapshot.title || "",
         content_type: headersSubset["content-type"] || (html ? "text/html; charset=utf-8" : ""),
         body_bytes: Buffer.byteLength(html, "utf8"),
+        visible_text_sample: visibleTextSample,
+        visible_text_is_rendered: Boolean(renderedText),
         headers_subset: headersSubset,
         html,
       };
