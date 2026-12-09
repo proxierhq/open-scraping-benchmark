@@ -11,12 +11,15 @@
 //!   - Zero proxy credential echoing in errors, final_url, or headers_subset
 //!   - HTML <title> + visible text extraction and allowlisted response headers
 
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error as StdError;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +32,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use encoding_rs::Encoding;
 use futures_util::StreamExt;
+use html5ever::interface::{
+    Attribute, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
+};
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::TreeBuilderOpts;
+use html5ever::{LocalName, Namespace, ParseOpts, QualName, ns, parse_document};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -75,10 +84,12 @@ const ALLOWED_HEADERS: &[&str] = &[
 ];
 
 const ALLOWED_HEADER_PREFIXES: &[&str] = &["x-kpsdk-"];
-const IGNORED_RAW_HTML_TAGS: &[&str] = &[
+const IGNORED_HTML_LOCAL_NAMES: &[&str] = &[
     "script",
     "style",
     "noscript",
+    "template",
+    "svg",
     "iframe",
     "noembed",
     "noframes",
@@ -490,58 +501,6 @@ fn decode_body_text_with_deadline(
     Ok(out)
 }
 
-fn decode_html_entity(entity: &str) -> Option<char> {
-    if let Some(hex) = entity
-        .strip_prefix("#x")
-        .or_else(|| entity.strip_prefix("#X"))
-    {
-        let code = u32::from_str_radix(hex, 16).ok()?;
-        return if code == 0 {
-            Some('\u{FFFD}')
-        } else {
-            char::from_u32(code)
-        };
-    }
-    if let Some(dec) = entity.strip_prefix('#') {
-        let code = dec.parse::<u32>().ok()?;
-        return if code == 0 {
-            Some('\u{FFFD}')
-        } else {
-            char::from_u32(code)
-        };
-    }
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "nbsp" => Some(' '),
-        "ndash" => Some('\u{2013}'),
-        "mdash" => Some('\u{2014}'),
-        "lsquo" => Some('\u{2018}'),
-        "rsquo" => Some('\u{2019}'),
-        "ldquo" => Some('\u{201C}'),
-        "rdquo" => Some('\u{201D}'),
-        "hellip" => Some('\u{2026}'),
-        "bull" => Some('\u{2022}'),
-        "middot" => Some('\u{00B7}'),
-        "copy" => Some('\u{00A9}'),
-        "reg" => Some('\u{00AE}'),
-        "trade" => Some('\u{2122}'),
-        "euro" => Some('\u{20AC}'),
-        "pound" => Some('\u{00A3}'),
-        "yen" => Some('\u{00A5}'),
-        "laquo" => Some('\u{00AB}'),
-        "raquo" => Some('\u{00BB}'),
-        "times" => Some('\u{00D7}'),
-        "divide" => Some('\u{00F7}'),
-        "plusmn" => Some('\u{00B1}'),
-        "deg" => Some('\u{00B0}'),
-        _ => None,
-    }
-}
-
 struct NormalizedCollector {
     buf: String,
     char_count: usize,
@@ -590,37 +549,13 @@ impl NormalizedCollector {
         self.char_count += 1;
     }
 
-    fn push_html_text<F: FnMut() -> bool>(
-        &mut self,
-        input: &str,
-        is_expired: &mut F,
-    ) -> Result<(), DeadlineExceeded> {
-        let bytes = input.as_bytes();
-        let mut i = 0;
-        let mut next_check = DEADLINE_CHECK_STRIDE_BYTES;
-        while i < bytes.len() && !self.is_full() {
-            if i >= next_check {
-                if is_expired() {
-                    return Err(DeadlineExceeded);
-                }
-                next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+    fn push_str(&mut self, input: &str) {
+        for ch in input.chars() {
+            if self.is_full() {
+                break;
             }
-            if bytes[i] == b'&' {
-                let max_end = (i + 16).min(bytes.len());
-                if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
-                    let entity = &input[i + 1..i + 1 + rel_semi];
-                    if let Some(ch) = decode_html_entity(entity) {
-                        self.push_char(ch);
-                        i += rel_semi + 2;
-                        continue;
-                    }
-                }
-            }
-            let ch = input[i..].chars().next().unwrap();
             self.push_char(ch);
-            i += ch.len_utf8();
         }
-        Ok(())
     }
 
     fn finish(self) -> String {
@@ -628,208 +563,279 @@ impl NormalizedCollector {
     }
 }
 
-fn find_closing_raw_tag_span<F: FnMut() -> bool>(
-    bytes: &[u8],
-    start: usize,
-    tag: &str,
-    is_expired: &mut F,
-) -> Result<(usize, usize), DeadlineExceeded> {
-    let tag_bytes = tag.as_bytes();
-    let mut i = start;
-    let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
-    while i + 2 + tag_bytes.len() <= bytes.len() {
-        if i >= next_check {
-            if is_expired() {
-                return Err(DeadlineExceeded);
-            }
-            next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
-        }
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
-        {
-            let after = i + 2 + tag_bytes.len();
-            if after == bytes.len()
-                || bytes[after] == b'>'
-                || bytes[after] == b'/'
-                || bytes[after].is_ascii_whitespace()
-            {
-                let mut end = after;
-                let mut end_next_check = after + DEADLINE_CHECK_STRIDE_BYTES;
-                while end < bytes.len() && bytes[end] != b'>' {
-                    if end >= end_next_check {
-                        if is_expired() {
-                            return Err(DeadlineExceeded);
-                        }
-                        end_next_check = end + DEADLINE_CHECK_STRIDE_BYTES;
-                    }
-                    end += 1;
-                }
-                let after_close = if end < bytes.len() { end + 1 } else { bytes.len() };
-                return Ok((i, after_close));
-            }
-        }
-        i += 1;
+struct MetadataNode {
+    name: Option<QualName>,
+    self_ignored: bool,
+    is_html_title: bool,
+    inherited_ignored: Cell<bool>,
+    parent_ignored: Cell<bool>,
+    has_parent: Cell<bool>,
+    template_contents: Option<Rc<MetadataNode>>,
+}
+
+impl MetadataNode {
+    fn is_ignored(&self) -> bool {
+        self.self_ignored || self.inherited_ignored.get()
     }
-    Ok((bytes.len(), bytes.len()))
 }
 
-#[derive(Clone, Copy)]
-enum TagAttrState {
-    BeforeAttrName,
-    AttrName,
-    AfterAttrName,
-    BeforeAttrValue,
-    QuotedAttrValue(u8),
-    UnquotedAttrValue,
-    SelfClosingStart,
-}
+#[derive(Debug)]
+struct MetadataElemName<'a>(&'a QualName);
 
-/// Scans to the closing `>` of a tag using the HTML5 attribute tokenizer state machine,
-/// returning `(next_index, self_closing_flag)`.
-fn find_tag_end<F: FnMut() -> bool>(
-    bytes: &[u8],
-    start: usize,
-    is_expired: &mut F,
-) -> Result<(usize, bool), DeadlineExceeded> {
-    let mut i = start;
-    let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
-    let mut state = TagAttrState::BeforeAttrName;
-    while i < bytes.len() {
-        if i >= next_check {
-            if is_expired() {
-                return Err(DeadlineExceeded);
-            }
-            next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
-        }
-        let b = bytes[i];
-        match state {
-            TagAttrState::BeforeAttrName => match b {
-                b if b.is_ascii_whitespace() => {}
-                b'/' => state = TagAttrState::SelfClosingStart,
-                b'>' => return Ok((i + 1, false)),
-                _ => state = TagAttrState::AttrName,
-            },
-            TagAttrState::AttrName => match b {
-                b if b.is_ascii_whitespace() => state = TagAttrState::AfterAttrName,
-                b'=' => state = TagAttrState::BeforeAttrValue,
-                b'/' => state = TagAttrState::SelfClosingStart,
-                b'>' => return Ok((i + 1, false)),
-                _ => {}
-            },
-            TagAttrState::AfterAttrName => match b {
-                b if b.is_ascii_whitespace() => {}
-                b'=' => state = TagAttrState::BeforeAttrValue,
-                b'/' => state = TagAttrState::SelfClosingStart,
-                b'>' => return Ok((i + 1, false)),
-                _ => state = TagAttrState::AttrName,
-            },
-            TagAttrState::BeforeAttrValue => match b {
-                b if b.is_ascii_whitespace() => {}
-                b'"' | b'\'' => state = TagAttrState::QuotedAttrValue(b),
-                b'>' => return Ok((i + 1, false)),
-                _ => state = TagAttrState::UnquotedAttrValue,
-            },
-            TagAttrState::QuotedAttrValue(q) => {
-                if b == q {
-                    state = TagAttrState::BeforeAttrName;
-                }
-            }
-            TagAttrState::UnquotedAttrValue => match b {
-                b if b.is_ascii_whitespace() => state = TagAttrState::BeforeAttrName,
-                b'>' => return Ok((i + 1, false)),
-                _ => {}
-            },
-            TagAttrState::SelfClosingStart => {
-                if b == b'>' {
-                    return Ok((i + 1, true));
-                }
-                // Reconsume current byte in BeforeAttrName state.
-                state = TagAttrState::BeforeAttrName;
-                continue;
-            }
-        }
-        i += 1;
+impl ElemName for MetadataElemName<'_> {
+    fn ns(&self) -> &Namespace {
+        &self.0.ns
     }
-    Ok((bytes.len(), false))
-}
 
-fn find_comment_end<F: FnMut() -> bool>(
-    bytes: &[u8],
-    start: usize,
-    is_expired: &mut F,
-) -> Result<usize, DeadlineExceeded> {
-    let mut i = start;
-    let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
-    while i + 2 < bytes.len() {
-        if i >= next_check {
-            if is_expired() {
-                return Err(DeadlineExceeded);
-            }
-            next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
-        }
-        if bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2] == b'>' {
-            return Ok(i + 3);
-        }
-        i += 1;
+    fn local_name(&self) -> &LocalName {
+        &self.0.local
     }
-    Ok(bytes.len())
 }
 
-fn find_next_lt<F: FnMut() -> bool>(
-    bytes: &[u8],
-    start: usize,
-    is_expired: &mut F,
-) -> Result<usize, DeadlineExceeded> {
-    let mut pos = start;
-    while pos < bytes.len() {
-        let end = (pos + DEADLINE_CHECK_STRIDE_BYTES).min(bytes.len());
-        if let Some(rel) = bytes[pos..end].iter().position(|&b| b == b'<') {
-            return Ok(pos + rel);
+struct MetadataSinkState {
+    title: NormalizedCollector,
+    text: NormalizedCollector,
+    saw_title: bool,
+}
+
+/// Zero-DOM WHATWG HTML5 streaming TreeSink that collects only `<title>` and
+/// normalized visible text while discarding ignored subtrees (`script`, `style`,
+/// `noscript`, `template`, `svg`, `iframe`, `noembed`, `noframes`).
+struct MetadataSink {
+    document: Rc<MetadataNode>,
+    state: Rc<RefCell<MetadataSinkState>>,
+}
+
+impl MetadataSink {
+    fn new(max_text_chars: usize) -> (Self, Rc<RefCell<MetadataSinkState>>) {
+        let document = Rc::new(MetadataNode {
+            name: None,
+            self_ignored: false,
+            is_html_title: false,
+            inherited_ignored: Cell::new(false),
+            parent_ignored: Cell::new(false),
+            has_parent: Cell::new(false),
+            template_contents: None,
+        });
+        let state = Rc::new(RefCell::new(MetadataSinkState {
+            title: NormalizedCollector::new(MAX_TITLE_CHARS),
+            text: NormalizedCollector::new(max_text_chars),
+            saw_title: false,
+        }));
+        (
+            Self {
+                document,
+                state: Rc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    fn record_text(&self, ignored: bool, is_title: bool, chunk: &str) {
+        if ignored || chunk.is_empty() {
+            return;
         }
-        pos = end;
-        if pos < bytes.len() && is_expired() {
-            return Err(DeadlineExceeded);
+        let mut st = self.state.borrow_mut();
+        if is_title {
+            st.saw_title = true;
+            st.title.push_str(chunk);
+        } else {
+            st.text.push_str(chunk);
         }
     }
-    Ok(bytes.len())
 }
 
-fn matches_any_tag(tag_name: &str, tags: &[&str]) -> bool {
-    tags.iter().any(|&tag| tag_name.eq_ignore_ascii_case(tag))
-}
+impl TreeSink for MetadataSink {
+    type Handle = Rc<MetadataNode>;
+    type Output = ();
+    type ElemName<'a> = MetadataElemName<'a>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SvgIntegrationTag {
-    ForeignObject,
-    Desc,
-    Title,
-}
+    fn finish(self) -> Self::Output {}
 
-impl SvgIntegrationTag {
-    fn from_tag_name(tag_name: &str) -> Option<Self> {
-        if tag_name.eq_ignore_ascii_case("foreignobject") {
-            Some(Self::ForeignObject)
-        } else if tag_name.eq_ignore_ascii_case("desc") {
-            Some(Self::Desc)
-        } else if tag_name.eq_ignore_ascii_case("title") {
-            Some(Self::Title)
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&self) -> Self::Handle {
+        Rc::clone(&self.document)
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        MetadataElemName(
+            target
+                .name
+                .as_ref()
+                .expect("elem_name called on non-element node"),
+        )
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        _attrs: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> Self::Handle {
+        let is_svg_ns = name.ns == ns!(svg);
+        let is_html_ns = name.ns == ns!(html);
+        let local = name.local.as_ref();
+        let self_ignored = is_svg_ns || (is_html_ns && IGNORED_HTML_LOCAL_NAMES.contains(&local));
+        let is_html_title = is_html_ns && local == "title";
+        let template_contents = if flags.template || (is_html_ns && local == "template") {
+            Some(Rc::new(MetadataNode {
+                name: None,
+                self_ignored: true,
+                is_html_title: false,
+                inherited_ignored: Cell::new(true),
+                parent_ignored: Cell::new(true),
+                has_parent: Cell::new(false),
+                template_contents: None,
+            }))
         } else {
             None
+        };
+        Rc::new(MetadataNode {
+            name: Some(name),
+            self_ignored,
+            is_html_title,
+            inherited_ignored: Cell::new(self_ignored),
+            parent_ignored: Cell::new(false),
+            has_parent: Cell::new(false),
+            template_contents,
+        })
+    }
+
+    fn create_comment(&self, _text: StrTendril) -> Self::Handle {
+        Rc::new(MetadataNode {
+            name: None,
+            self_ignored: true,
+            is_html_title: false,
+            inherited_ignored: Cell::new(true),
+            parent_ignored: Cell::new(false),
+            has_parent: Cell::new(false),
+            template_contents: None,
+        })
+    }
+
+    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+        Rc::new(MetadataNode {
+            name: None,
+            self_ignored: true,
+            is_html_title: false,
+            inherited_ignored: Cell::new(true),
+            parent_ignored: Cell::new(false),
+            has_parent: Cell::new(false),
+            template_contents: None,
+        })
+    }
+
+    fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        let parent_ignored = parent.is_ignored();
+        match child {
+            NodeOrText::AppendText(tendril) => {
+                self.record_text(parent_ignored, parent.is_html_title, &tendril);
+            }
+            NodeOrText::AppendNode(node) => {
+                node.has_parent.set(true);
+                node.parent_ignored.set(parent_ignored);
+                if parent_ignored {
+                    node.inherited_ignored.set(true);
+                } else if !parent.is_html_title && !node.is_ignored() {
+                    self.state.borrow_mut().text.push_space();
+                }
+            }
         }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        if element.has_parent.get() {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn pop(&self, node: &Self::Handle) {
+        if !node.is_ignored() && !node.is_html_title {
+            self.state.borrow_mut().text.push_space();
+        }
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        target
+            .template_contents
+            .clone()
+            .expect("get_template_contents called on non-template node")
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        Rc::ptr_eq(x, y)
+    }
+
+    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+    fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        let parent_ignored = sibling.parent_ignored.get();
+        match new_node {
+            NodeOrText::AppendText(tendril) => {
+                self.record_text(parent_ignored, false, &tendril);
+            }
+            NodeOrText::AppendNode(node) => {
+                node.has_parent.set(true);
+                node.parent_ignored.set(parent_ignored);
+                if parent_ignored {
+                    node.inherited_ignored.set(true);
+                } else if !node.is_ignored() {
+                    self.state.borrow_mut().text.push_space();
+                }
+            }
+        }
+    }
+
+    fn add_attrs_if_missing(&self, _target: &Self::Handle, _attrs: Vec<Attribute>) {}
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        target.has_parent.set(false);
+    }
+
+    fn reparent_children(&self, _node: &Self::Handle, _new_parent: &Self::Handle) {}
+}
+
+fn next_utf8_chunk_end(s: &str, start: usize, max_bytes: usize) -> usize {
+    let target = (start + max_bytes).min(s.len());
+    if target >= s.len() {
+        return s.len();
+    }
+    let mut end = target;
+    while end > start && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start {
+        // Single multibyte char larger than max_bytes (cannot happen for 4 KiB).
+        s[start..]
+            .chars()
+            .next()
+            .map(|c| start + c.len_utf8())
+            .unwrap_or(s.len())
+    } else {
+        end
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IgnoredContext {
-    Svg,
-    SvgIntegration(SvgIntegrationTag),
-    Template,
-}
-
-/// Streaming, O(1)-call-stack, deadline-checked HTML `<title>` and visible text extractor.
-/// Runs synchronously on the attempt's own task so parsing can NEVER outlive the
-/// scrape deadline or overlap with the next request after returning.
+/// Streaming, WHATWG HTML5 spec-compliant, deadline-checked `<title>` and visible
+/// text extractor powered by `html5ever`. Feeds fixed 4 KiB UTF-8 chunks directly on
+/// the attempt's own task so parsing can NEVER outlive the scrape deadline or overlap
+/// with the next request.
 fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
     html_text: &str,
     max_text_chars: usize,
@@ -842,188 +848,42 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
         return Ok((String::new(), String::new()));
     }
 
-    let bytes = html_text.as_bytes();
-    let len = bytes.len();
+    let (sink, shared_state) = MetadataSink::new(max_text_chars);
+    let opts = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut parser = parse_document(sink, opts);
 
-    let mut title = NormalizedCollector::new(MAX_TITLE_CHARS);
-    let mut text = NormalizedCollector::new(max_text_chars);
-    let mut saw_title = false;
-    let mut ignored_stack: Vec<IgnoredContext> = Vec::new();
-
-    let mut i: usize = 0;
-    let mut next_deadline_check: usize = DEADLINE_CHECK_STRIDE_BYTES;
-
-    while i < len {
-        if i >= next_deadline_check {
-            if is_expired() {
-                return Err(DeadlineExceeded);
-            }
-            next_deadline_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+    let mut offset = 0;
+    while offset < html_text.len() {
+        if offset > 0 && is_expired() {
+            return Err(DeadlineExceeded);
         }
-        if saw_title && text.is_full() {
-            break;
+        {
+            let st = shared_state.borrow();
+            if st.saw_title && st.text.is_full() {
+                break;
+            }
         }
-
-        let in_ignored = !ignored_stack.is_empty();
-        let in_foreign_svg = matches!(ignored_stack.last(), Some(IgnoredContext::Svg));
-
-        if bytes[i] == b'<' {
-            // HTML comment: <!-- ... -->
-            if bytes[i..].starts_with(b"<!--") {
-                i = find_comment_end(bytes, i + 4, is_expired)?;
-                continue;
-            }
-            // Declaration or processing instruction: <!...> or <?...>
-            if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
-                let (next_i, _) = find_tag_end(bytes, i + 2, is_expired)?;
-                i = next_i;
-                continue;
-            }
-
-            let is_end = i + 1 < len && bytes[i + 1] == b'/';
-            let name_start = if is_end { i + 2 } else { i + 1 };
-            let mut name_end = name_start;
-            // Per HTML5 tag-open / tag-name states, a tag name starts with an ASCII
-            // letter and continues until ASCII whitespace, '/', or '>' (so custom
-            // elements like <style_theme-banner> or <svg_icon-panel> are never
-            // truncated to <style> or <svg>).
-            if name_start < len && bytes[name_start].is_ascii_alphabetic() {
-                name_end += 1;
-                let mut name_next_check = name_start + DEADLINE_CHECK_STRIDE_BYTES;
-                while name_end < len
-                    && !bytes[name_end].is_ascii_whitespace()
-                    && bytes[name_end] != b'/'
-                    && bytes[name_end] != b'>'
-                {
-                    if name_end >= name_next_check {
-                        if is_expired() {
-                            return Err(DeadlineExceeded);
-                        }
-                        name_next_check = name_end + DEADLINE_CHECK_STRIDE_BYTES;
-                    }
-                    name_end += 1;
-                }
-            }
-
-            // Stray '<' not starting a tag name -> treat as text.
-            if name_end == name_start {
-                if !in_ignored {
-                    text.push_char('<');
-                }
-                i += 1;
-                continue;
-            }
-
-            let tag_name = &html_text[name_start..name_end];
-            let (tag_end, tag_self_closing) = find_tag_end(bytes, name_end, is_expired)?;
-
-            // Inside foreign <svg> content, child tags (<title/>, <style/>, <script/>,
-            // etc.) are SVG elements rather than HTML RAWTEXT/RCDATA elements; SVG HTML
-            // integration points (<foreignObject>, <desc>, <title>) switch back to HTML
-            // parsing while staying inside the ignored SVG subtree.
-            if in_foreign_svg {
-                if tag_name.eq_ignore_ascii_case("svg") {
-                    if is_end {
-                        ignored_stack.pop();
-                    } else if !tag_self_closing {
-                        ignored_stack.push(IgnoredContext::Svg);
-                    }
-                } else if !is_end && !tag_self_closing {
-                    if let Some(integration) = SvgIntegrationTag::from_tag_name(tag_name) {
-                        ignored_stack.push(IgnoredContext::SvgIntegration(integration));
-                    }
-                }
-                i = tag_end;
-                continue;
-            }
-
-            if !is_end {
-                if tag_name.eq_ignore_ascii_case("svg") {
-                    if !tag_self_closing {
-                        ignored_stack.push(IgnoredContext::Svg);
-                    }
-                } else if tag_name.eq_ignore_ascii_case("template") {
-                    ignored_stack.push(IgnoredContext::Template);
-                } else if matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
-                    let (_, after_close) =
-                        find_closing_raw_tag_span(bytes, tag_end, tag_name, is_expired)?;
-                    i = after_close;
-                    continue;
-                } else if tag_name.eq_ignore_ascii_case("title") {
-                    // Per HTML5 RCDATA rules, HTML <title> contents are literal text +
-                    // character references until </title> (output suppressed in ignored scopes).
-                    let (content_end, after_close) =
-                        find_closing_raw_tag_span(bytes, tag_end, "title", is_expired)?;
-                    if !in_ignored {
-                        title.push_html_text(&html_text[tag_end..content_end], is_expired)?;
-                        saw_title = true;
-                    }
-                    i = after_close;
-                    continue;
-                } else if tag_name.eq_ignore_ascii_case("textarea") {
-                    // Per HTML5 RCDATA rules, HTML <textarea> contents are literal text +
-                    // character references until </textarea>.
-                    let (content_end, after_close) =
-                        find_closing_raw_tag_span(bytes, tag_end, "textarea", is_expired)?;
-                    if !in_ignored {
-                        text.push_space();
-                        text.push_html_text(&html_text[tag_end..content_end], is_expired)?;
-                        text.push_space();
-                    }
-                    i = after_close;
-                    continue;
-                } else if !in_ignored {
-                    text.push_space();
-                }
-            } else if tag_name.eq_ignore_ascii_case("template") {
-                if matches!(ignored_stack.last(), Some(IgnoredContext::Template)) {
-                    ignored_stack.pop();
-                }
-            } else if let Some(integration) = SvgIntegrationTag::from_tag_name(tag_name) {
-                if matches!(
-                    ignored_stack.last(),
-                    Some(IgnoredContext::SvgIntegration(top)) if *top == integration
-                ) {
-                    ignored_stack.pop();
-                }
-            } else if tag_name.eq_ignore_ascii_case("svg") {
-                // Closing </svg> inside an unclosed SVG HTML integration point pops back
-                // through the enclosing <svg> (without crossing a <template> boundary).
-                if matches!(
-                    ignored_stack.last(),
-                    Some(IgnoredContext::SvgIntegration(_))
-                ) {
-                    while matches!(
-                        ignored_stack.last(),
-                        Some(IgnoredContext::SvgIntegration(_))
-                    ) {
-                        ignored_stack.pop();
-                    }
-                    if matches!(ignored_stack.last(), Some(IgnoredContext::Svg)) {
-                        ignored_stack.pop();
-                    }
-                }
-            } else if !in_ignored {
-                text.push_space();
-            }
-
-            i = tag_end;
-            continue;
-        }
-
-        let next_lt = find_next_lt(bytes, i, is_expired)?;
-        if !in_ignored {
-            let chunk = &html_text[i..next_lt];
-            text.push_html_text(chunk, is_expired)?;
-        }
-        i = next_lt;
+        let end = next_utf8_chunk_end(html_text, offset, DEADLINE_CHECK_STRIDE_BYTES);
+        parser.process(StrTendril::from(&html_text[offset..end]));
+        offset = end;
     }
 
     if is_expired() {
         return Err(DeadlineExceeded);
     }
 
-    Ok((title.finish(), text.finish()))
+    parser.finish();
+    let final_state = Rc::try_unwrap(shared_state)
+        .ok()
+        .expect("MetadataSink must be dropped after parser.finish()")
+        .into_inner();
+    Ok((final_state.title.finish(), final_state.text.finish()))
 }
 
 fn extract_html_metadata_with_deadline(
@@ -1818,7 +1678,8 @@ mod tests {
         assert!(!title.contains('\0'), "title must not contain NUL: {title:?}");
         assert!(!text.contains('\0'), "text must not contain NUL: {text:?}");
         assert_eq!(title, "Bad\u{FFFD}Title\u{FFFD}Hex\u{FFFD}");
-        assert_eq!(text, "Body\u{FFFD}\u{FFFD}\u{FFFD}Text");
+        // Per WHATWG HTML5 "in body", literal NUL is dropped while &#0;/&#x00; decode to U+FFFD.
+        assert_eq!(text, "Body\u{FFFD}\u{FFFD}Text");
     }
 
     #[test]
@@ -1874,6 +1735,13 @@ mod tests {
         let (_, text_svg_fo) = extract_html_metadata(html_svg_foreign_object, 4000);
         assert_eq!(text_svg_fo, "Article");
 
+        // SVG <desc> CDATA containing '>' and '<style/>' must be consumed by WHATWG SVG
+        // CDATA rules without hiding following page content.
+        let html_svg_cdata =
+            "<!doctype html><html><body><svg><desc><![CDATA[Use > and <style/>]]></desc></svg><main>Article</main></body></html>";
+        let (_, text_svg_cdata) = extract_html_metadata(html_svg_cdata, 4000);
+        assert_eq!(text_svg_cdata, "Article");
+
         // Custom elements sharing a raw/foreign tag prefix must not trigger <style>/<svg> skipping.
         let html_custom =
             "<!doctype html><html><body><style_theme-banner>Banner</style_theme-banner><svg_icon-panel>Icon</svg_icon-panel><main>Article</main></body></html>";
@@ -1883,12 +1751,12 @@ mod tests {
 
     #[test]
     fn test_mid_scan_deadline_expiry_aborts_every_inner_loop() {
-        // Each input is a single construct starting at byte 0 with no trailing nodes,
-        // so without an inner-loop check the outer loop + entry + final check can make
-        // at most 2 clock calls total. Requiring >= 4 calls to expire therefore proves
-        // the targeted inner loop itself triggered expiry mid-scan.
+        // Each 32 KiB input spans 8 streaming 4 KiB chunks. Requiring >= 4 clock calls
+        // to expire proves the streaming chunk loop aborts mid-parse (chunk 3 of 8)
+        // rather than scanning the entire document before checking the deadline.
         let cases: Vec<(&str, String)> = vec![
             ("plain-text-run", "a".repeat(32_768)),
+            ("whitespace-run", " ".repeat(32_768)),
             ("long-tag-name", format!("<{}>", "a".repeat(32_768))),
             (
                 "long-attribute",
@@ -1903,6 +1771,10 @@ mod tests {
                 format!("<script>x</script{}>", " ".repeat(32_768)),
             ),
             ("long-comment", format!("<!--{}-->", "x".repeat(32_768))),
+            (
+                "long-svg-cdata",
+                format!("<svg><desc><![CDATA[{}]]></desc></svg>", "x".repeat(32_768)),
+            ),
         ];
 
         for (label, html) in cases {
@@ -1922,21 +1794,6 @@ mod tests {
                 "case {label} should stop immediately on the 4th check"
             );
         }
-
-        // Isolate NormalizedCollector::push_html_text directly with 32 KiB of whitespace
-        // (which never fills char_count) so only its internal stride check can expire.
-        let ws = " ".repeat(32_768);
-        let mut collector = NormalizedCollector::new(4000);
-        let mut ws_checks = 0usize;
-        let mut ws_expired = || {
-            ws_checks += 1;
-            ws_checks >= 4
-        };
-        assert_eq!(
-            collector.push_html_text(&ws, &mut ws_expired),
-            Err(DeadlineExceeded)
-        );
-        assert_eq!(ws_checks, 4);
     }
 
     #[test]

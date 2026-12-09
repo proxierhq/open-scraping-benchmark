@@ -11,6 +11,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 bytes = "1.11.1"
 encoding_rs = "0.8.44"
 futures-util = "0.3.34"
+html5ever = "0.40.1"
 mime = "0.3.18"
 percent-encoding = "2.3.2"
 regex = "1.12.2"
