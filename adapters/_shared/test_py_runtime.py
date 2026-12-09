@@ -2594,6 +2594,125 @@ if __name__ == "__main__":
             else:
                 sys.modules["scrapling.fetchers"] = prev_fetchers
 
+    def test_mid_screenshot_nav_and_spa_route_change_drop_screenshot(self) -> None:
+        from _shared.py_runtime import navigate_and_capture_playwright_sync, read_rendered_snapshot_sync
+
+        # 1. Sync Playwright: same-document SPA route change during post-screenshot read drops screenshot.
+        main_frame = object()
+
+        class SPARouteChangeSyncPage:
+            def __init__(self) -> None:
+                self._listeners: list[Any] = []
+                self._url = "https://example.com/step1"
+                self._evals = 0
+
+            def main_frame(self) -> object:
+                return main_frame
+
+            @property
+            def url(self) -> str:
+                return self._url
+
+            def on(self, event: str, fn: Any) -> None:
+                if event == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, url: str, **_kwargs: Any) -> Any:
+                resp = types.SimpleNamespace(
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    url=url,
+                    frame=main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in self._listeners:
+                    fn(resp)
+                return resp
+
+            def wait_for_load_state(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            def evaluate(self, _expr: str) -> dict[str, str]:
+                self._evals += 1
+                if self._evals >= 2:
+                    self._url = "https://example.com/step2"
+                    return {
+                        "html": "<html><head><title>Step 2</title></head><body>Step 2</body></html>",
+                        "innerText": "Step 2",
+                        "title": "Step 2",
+                        "url": "https://example.com/step2",
+                    }
+                return {
+                    "html": "<html><head><title>Step 1</title></head><body>Step 1</body></html>",
+                    "innerText": "Step 1",
+                    "title": "Step 1",
+                    "url": "https://example.com/step1",
+                }
+
+            def screenshot(self, **_kwargs: Any) -> bytes:
+                return b"STEP1_PNG"
+
+        res_spa = navigate_and_capture_playwright_sync(
+            SPARouteChangeSyncPage(),
+            ScrapeRequest(url="https://example.com/step1", timeout_ms=8000, capture_screenshot=True),
+            max_challenge_settle_sec=0.0,
+        )
+        self.assertIsNone(res_spa.screenshot_bytes)
+        self.assertEqual(res_spa.final_url, "https://example.com/step2")
+
+        # 2. Sync Playwright: 60ms remaining budget skips unbounded page.evaluate().
+        eval_count = {"n": 0}
+
+        class SlowEvalPage:
+            url = "https://example.com/slow"
+
+            def evaluate(self, _expr: str) -> dict[str, str]:
+                eval_count["n"] += 1
+                time.sleep(0.2)
+                return {"html": "<html></html>", "innerText": "slow", "title": "", "url": self.url}
+
+        snap = read_rendered_snapshot_sync(
+            SlowEvalPage(),
+            deadline=time.monotonic() + 0.06,
+            retries=1,
+            allow_content_fallback=False,
+        )
+        self.assertEqual(eval_count["n"], 0)
+        self.assertFalse(snap["from_eval"])
+
+        # 3. Botasaurus prefers bounded run_js(timeout=...) over unbounded run_cdp_command.
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = object  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_spec = importlib.util.spec_from_file_location("_test_bota_pref", Path(ADAPTERS_DIR) / "botasaurus" / "app.py")
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            seen = {"cdp": 0, "js_timeout": None}
+
+            class DualBotaDriver:
+                def run_cdp_command(self, _cmd: object) -> object:
+                    seen["cdp"] += 1
+                    return None
+
+                def run_js(self, _script: str, timeout: float | None = None) -> dict[str, str]:
+                    seen["js_timeout"] = timeout
+                    return {"html": "<html>ok</html>", "innerText": "ok", "title": "OK", "url": "https://example.com"}
+
+            res_eval = bota_mod._eval_botasaurus_snapshot_js(DualBotaDriver(), 1.2)
+            self.assertEqual(seen["cdp"], 0)
+            self.assertIsNotNone(seen["js_timeout"])
+            self.assertAlmostEqual(float(seen["js_timeout"]), 1.2, places=2)
+            self.assertEqual(res_eval["innerText"], "ok")
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
 
 if __name__ == "__main__":
     unittest.main()

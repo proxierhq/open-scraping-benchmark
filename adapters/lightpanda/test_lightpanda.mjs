@@ -60,9 +60,15 @@ test("lightpanda preserves positive caller timeouts below 5000ms", async () => {
   const res = await scrape({ url: "https://example.com/", timeout_ms: 500 });
   assert.equal(res.http_status, 200);
   assert.equal(seenConnectOpts.protocolTimeout, 500);
-  assert.equal(seenGotoOpts.timeout, 500);
+  assert.ok(seenGotoOpts.timeout > 0 && seenGotoOpts.timeout <= 500, `expected bounded goto timeout <= 500, got ${seenGotoOpts.timeout}`);
   assert.equal(disconnected, true);
   assert.ok(child.signals.includes("SIGTERM"));
+
+  // Verify sub-500ms timeout (e.g. 100ms) is never inflated to a 500ms floor.
+  seenGotoOpts = null;
+  const res100 = await scrape({ url: "https://example.com/", timeout_ms: 100 });
+  assert.equal(res100.http_status, 200);
+  assert.ok(seenGotoOpts.timeout > 0 && seenGotoOpts.timeout <= 100, `expected bounded goto timeout <= 100, got ${seenGotoOpts.timeout}`);
 });
 
 test("lightpanda late-resolving connect after timeout disconnects without issuing page commands", async () => {

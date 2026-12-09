@@ -37,6 +37,29 @@ def _eval_botasaurus_snapshot_js(driver: Any, rem_sec: float) -> Any:
     if budget_sec <= 0.05:
         raise TimeoutError("botasaurus snapshot exceeded scrape deadline")
 
+    # Prefer driver.run_js(..., timeout=budget_sec) when supported so both JS execution
+    # and the underlying CDP transport wait stay strictly bounded within budget_sec.
+    # (Botasaurus 4.0.101's run_cdp_command leaves the transport wait on its 200s default.)
+    run_js = getattr(driver, "run_js", None)
+    script = f"return {RENDERED_SNAPSHOT_CDP_JS};"
+    if callable(run_js):
+        accepts_timeout = False
+        try:
+            sig = inspect.signature(run_js)
+            params = sig.parameters
+            accepts_timeout = "timeout" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            try:
+                return run_js(script, timeout=budget_sec)
+            except TypeError:
+                pass
+        else:
+            return run_js(script)
+
     if hasattr(driver, "run_cdp_command") and callable(getattr(driver, "run_cdp_command", None)):
         try:
             from botasaurus_driver import cdp as b_cdp  # type: ignore
@@ -68,25 +91,7 @@ def _eval_botasaurus_snapshot_js(driver: Any, rem_sec: float) -> Any:
             if is_navigation_in_flight_error(exc) or is_timeout_error(exc):
                 raise
 
-    run_js = getattr(driver, "run_js", None)
-    if not callable(run_js):
-        return None
-    script = f"return {RENDERED_SNAPSHOT_CDP_JS};"
-    accepts_timeout = False
-    try:
-        sig = inspect.signature(run_js)
-        params = sig.parameters
-        accepts_timeout = "timeout" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-    except (TypeError, ValueError):
-        accepts_timeout = False
-    if accepts_timeout:
-        try:
-            return run_js(script, timeout=budget_sec)
-        except TypeError:
-            pass
-    return run_js(script)
+    return None
 
 
 def _read_botasaurus_snapshot(
@@ -250,6 +255,7 @@ def _capture_botasaurus_screenshot_and_sync(
     )
     shot_drifted = nav_shifted or url_shifted or screenshot_retried
     post_sync_ok = False
+    url_changed_during_refresh = False
 
     if (screenshot_attempted or nav_shifted or url_shifted) and (deadline - time.monotonic()) > 0.15:
         refresh_seq_before = int(captured.get("nav_seq") or 0)
@@ -280,7 +286,7 @@ def _capture_botasaurus_screenshot_and_sync(
             post_sync_ok = False
 
     if screenshot_bytes is not None:
-        if shot_drifted and not post_sync_ok:
+        if url_changed_during_refresh or (shot_drifted and not post_sync_ok):
             screenshot_bytes = None
         elif int(snap.get("nav_seq") or 0) != seq_after_shot:
             screenshot_bytes = None
@@ -347,7 +353,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 pass
 
-        nav_timeout = max(5, int(deadline - time.monotonic()))
+        nav_timeout = deadline - time.monotonic()
+        if nav_timeout <= 0:
+            raise TimeoutError("botasaurus scrape exceeded timeout_ms before navigation")
         try:
             driver.get(req.url, timeout=nav_timeout)
         except Exception as exc:

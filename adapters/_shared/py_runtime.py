@@ -1584,7 +1584,7 @@ def read_rendered_snapshot_sync(
 
     # Sync Playwright page.evaluate() ignores set_default_timeout, so strictly check
     # remaining budget against a safe floor before initiating each read or retry.
-    min_sync_budget_ms = 50
+    min_sync_budget_ms = 250
 
     if hasattr(page, "evaluate") and callable(getattr(page, "evaluate", None)):
         for attempt in range(max_attempts):
@@ -1938,12 +1938,25 @@ def navigate_and_capture_playwright_sync(
                 break
             screenshot_attempted = True
             shot_ms = min(5000, rem_shot)
+            shot_call_seq_before = int(state.get("nav_seq") or 0)
+            shot_call_url_before = _read_page_url_safe(page)
             try:
                 screenshot_bytes = page.screenshot(
                     type="png",
                     full_page=False,
                     timeout=shot_ms,
                 )
+                shot_call_seq_after = int(state.get("nav_seq") or 0)
+                shot_call_url_after = _read_page_url_safe(page)
+                shot_call_url_changed = bool(
+                    shot_call_url_before
+                    and shot_call_url_before != "about:blank"
+                    and shot_call_url_after
+                    and shot_call_url_after != "about:blank"
+                    and shot_call_url_after != shot_call_url_before
+                )
+                if shot_call_seq_after != shot_call_seq_before or shot_call_url_changed:
+                    screenshot_bytes = None
                 break
             except Exception as exc:
                 if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
@@ -1962,14 +1975,15 @@ def navigate_and_capture_playwright_sync(
     # after screenshot capture (or if navigation/URL shifted) so verdict and screenshot
     # describe the exact same rendered frame. If navigation occurred before/during
     # screenshot capture and post-screenshot refresh fails, is skipped due to budget,
-    # or crosses yet another navigation, drop the screenshot so stale page metadata
-    # is never paired with a different page's screenshot.
+    # or crosses yet another navigation or route change, drop the screenshot so stale
+    # page metadata is never paired with a different page's screenshot.
     seq_after_shot = int(state.get("nav_seq") or 0)
     url_after_shot = _read_page_url_safe(page)
     url_shifted = bool(url_after_shot and url_after_shot != "about:blank" and url_after_shot != pre_shot_url)
     nav_shifted = seq_after_shot != pre_shot_nav_seq
     shot_drifted = nav_shifted or url_shifted or screenshot_retried
     post_sync_ok = False
+    url_changed_during_refresh = False
 
     if (screenshot_attempted or nav_shifted or url_shifted) and (hard_deadline - time.monotonic()) > 0.05:
         refresh_seq_before = int(state.get("nav_seq") or 0)
@@ -2000,7 +2014,7 @@ def navigate_and_capture_playwright_sync(
             post_sync_ok = False
 
     if screenshot_bytes is not None:
-        if shot_drifted and not post_sync_ok:
+        if url_changed_during_refresh or (shot_drifted and not post_sync_ok):
             screenshot_bytes = None
         elif int(snapshot.get("nav_seq") or 0) != seq_after_shot:
             screenshot_bytes = None
@@ -2182,12 +2196,25 @@ async def navigate_and_capture_playwright_async(
                 break
             screenshot_attempted = True
             shot_ms = min(5000, rem_shot)
+            shot_call_seq_before = int(state.get("nav_seq") or 0)
+            shot_call_url_before = _read_page_url_safe(page)
             try:
                 screenshot_bytes = await page.screenshot(
                     type="png",
                     full_page=False,
                     timeout=shot_ms,
                 )
+                shot_call_seq_after = int(state.get("nav_seq") or 0)
+                shot_call_url_after = _read_page_url_safe(page)
+                shot_call_url_changed = bool(
+                    shot_call_url_before
+                    and shot_call_url_before != "about:blank"
+                    and shot_call_url_after
+                    and shot_call_url_after != "about:blank"
+                    and shot_call_url_after != shot_call_url_before
+                )
+                if shot_call_seq_after != shot_call_seq_before or shot_call_url_changed:
+                    screenshot_bytes = None
                 break
             except Exception as exc:
                 if is_navigation_in_flight_error(exc) and time.monotonic() < hard_deadline:
@@ -2208,6 +2235,7 @@ async def navigate_and_capture_playwright_async(
     nav_shifted = seq_after_shot != pre_shot_nav_seq
     shot_drifted = nav_shifted or url_shifted or screenshot_retried
     post_sync_ok = False
+    url_changed_during_refresh = False
 
     if (screenshot_attempted or nav_shifted or url_shifted) and (hard_deadline - time.monotonic()) > 0.05:
         refresh_seq_before = int(state.get("nav_seq") or 0)
@@ -2238,7 +2266,7 @@ async def navigate_and_capture_playwright_async(
             post_sync_ok = False
 
     if screenshot_bytes is not None:
-        if shot_drifted and not post_sync_ok:
+        if url_changed_during_refresh or (shot_drifted and not post_sync_ok):
             screenshot_bytes = None
         elif int(snapshot.get("nav_seq") or 0) != seq_after_shot:
             screenshot_bytes = None

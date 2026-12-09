@@ -478,8 +478,12 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         if proxy_auth is not None:
             cdp.call("Fetch.enable", {"handleAuthRequests": True}, timeout_sec=5.0)
 
-        nav_deadline = max(time.monotonic() + 2.0, deadline - min(2.0, timeout_sec * 0.15))
-        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=max(2.0, nav_deadline - time.monotonic()))
+        reserve_sec = min(2.0, timeout_sec * 0.15)
+        nav_deadline = min(deadline, max(time.monotonic(), deadline - reserve_sec))
+        nav_budget = nav_deadline - time.monotonic()
+        if nav_budget <= 0:
+            raise TimeoutError("chrome-cdp scrape exceeded timeout_ms before navigation")
+        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=nav_budget)
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
             return ScrapeResult(

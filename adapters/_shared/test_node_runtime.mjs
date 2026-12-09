@@ -1305,4 +1305,100 @@ test("drifted or retried screenshot is dropped when post-screenshot refresh fail
     assert.equal(shotAttempts, 2);
     assert.equal(res.screenshot_bytes, null);
   }
+
+  // Case 4: Page A 403 -> screenshot retry captures Page B while tracker advances to Page C
+  // BEFORE screenshot() returns -> drop screenshot so Page B pixels never pair with Page C DOM.
+  {
+    const listeners = [];
+    let stage = "pageA";
+    let shotAttempts = 0;
+    const page = {
+      mainFrame: () => mainFrame,
+      url: () => (stage === "pageA" ? "https://example.com/a" : stage === "pageB" ? "https://example.com/b" : "https://example.com/c"),
+      on: (ev, fn) => { if (ev === "response") listeners.push(fn); },
+      async goto(url) {
+        const r = makeResp(403, { "content-type": "text/html" }, url);
+        for (const fn of listeners) fn(r);
+        return r;
+      },
+      async waitForLoadState() {},
+      async evaluate() {
+        return {
+          html: `<html><head><title>${stage}</title></head><body>${stage}</body></html>`,
+          innerText: stage,
+          title: stage,
+          url: `https://example.com/${stage}`,
+        };
+      },
+      async screenshot() {
+        shotAttempts += 1;
+        if (shotAttempts === 1) {
+          stage = "pageB";
+          const rB = makeResp(200, { "content-type": "text/html" }, "https://example.com/b");
+          for (const fn of listeners) fn(rB);
+          throw new Error("Page.screenshot: execution context was destroyed because the page is navigating");
+        }
+        // Tracker advances to Page C while Page B screenshot call is in flight!
+        stage = "pageC";
+        const rC = makeResp(200, { "content-type": "text/html" }, "https://example.com/c");
+        for (const fn of listeners) fn(rC);
+        return Buffer.from("PAGE_B_PIXELS");
+      },
+    };
+    const res = await navigateAndCapturePlaywright(
+      page,
+      { url: "https://example.com/a", proxy_url: "", timeout_ms: 8000, capture_screenshot: true },
+      { maxChallengeSettleMs: 0 },
+    );
+    assert.equal(shotAttempts, 2);
+    assert.equal(res.screenshot_bytes, null);
+    assert.equal(res.final_url, "https://example.com/pageC");
+  }
+
+  // Case 5: Same-document SPA route change during post-screenshot refresh (navSeq unchanged)
+  // -> drop screenshot so /step1 pixels never pair with /step2 DOM.
+  {
+    const listeners = [];
+    let currentUrl = "https://example.com/step1";
+    let evalCalls = 0;
+    const page = {
+      mainFrame: () => mainFrame,
+      url: () => currentUrl,
+      on: (ev, fn) => { if (ev === "response") listeners.push(fn); },
+      async goto(url) {
+        const r = makeResp(200, { "content-type": "text/html" }, url);
+        for (const fn of listeners) fn(r);
+        return r;
+      },
+      async waitForLoadState() {},
+      async evaluate() {
+        evalCalls += 1;
+        if (evalCalls >= 2) {
+          currentUrl = "https://example.com/step2";
+          return {
+            html: "<html><head><title>Step 2</title></head><body>Step 2</body></html>",
+            innerText: "Step 2",
+            title: "Step 2",
+            url: "https://example.com/step2",
+          };
+        }
+        return {
+          html: "<html><head><title>Step 1</title></head><body>Step 1</body></html>",
+          innerText: "Step 1",
+          title: "Step 1",
+          url: "https://example.com/step1",
+        };
+      },
+      async screenshot() {
+        return Buffer.from("STEP1_PNG");
+      },
+    };
+    const res = await navigateAndCapturePlaywright(
+      page,
+      { url: "https://example.com/step1", proxy_url: "", timeout_ms: 8000, capture_screenshot: true },
+      { maxChallengeSettleMs: 0 },
+    );
+    assert.equal(res.screenshot_bytes, null);
+    assert.equal(res.final_url, "https://example.com/step2");
+  }
 });

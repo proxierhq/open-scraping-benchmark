@@ -375,7 +375,9 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
 
         page.add_handler(cdp.network.ResponseReceived, _on_response)
 
-        nav_timeout = max(2.0, deadline - time.monotonic())
+        nav_timeout = deadline - time.monotonic()
+        if nav_timeout <= 0:
+            raise asyncio.TimeoutError("zendriver scrape exceeded timeout_ms before navigation")
         try:
             await asyncio.wait_for(page.get(req.url), timeout=nav_timeout)
         except asyncio.TimeoutError:

@@ -167,10 +167,15 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 pass
 
         await crawler.start()
+        rem_arun = deadline - time.monotonic()
+        if rem_arun <= 0:
+            raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
         result = await asyncio.wait_for(
             crawler.arun(url=req.url, config=run_config),
-            timeout=timeout_sec + 10.0,
+            timeout=rem_arun,
         )
+        if time.monotonic() > deadline:
+            raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
     finally:
         try:
             await crawler.close()

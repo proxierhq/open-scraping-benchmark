@@ -158,7 +158,10 @@ export function createLightpandaScrapeFn({
 
       const tracker = attachMainFrameResponseTracker(page);
       let response = null;
-      const gotoBudget = Math.max(500, deadline - Date.now());
+      const gotoBudget = deadline - Date.now();
+      if (gotoBudget <= 0) {
+        throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
+      }
       try {
         response = await page.goto(req.url, {
           waitUntil: "load",

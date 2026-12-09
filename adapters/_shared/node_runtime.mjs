@@ -1525,12 +1525,26 @@ export async function navigateAndCapturePlaywright(
       }
       screenshotAttempted = true;
       const shotMs = Math.min(5000, remShot);
+      const shotCallSeqBefore = Number(state.navSeq || 0);
+      const shotCallUrlBefore = readPageUrlSafe(page);
       try {
         screenshotBytes = await page.screenshot({
           type: "png",
           fullPage: false,
           timeout: shotMs,
         });
+        const shotCallSeqAfter = Number(state.navSeq || 0);
+        const shotCallUrlAfter = readPageUrlSafe(page);
+        const shotCallUrlChanged = Boolean(
+          shotCallUrlBefore && shotCallUrlBefore !== "about:blank" &&
+          shotCallUrlAfter && shotCallUrlAfter !== "about:blank" &&
+          shotCallUrlAfter !== shotCallUrlBefore
+        );
+        if (shotCallSeqAfter !== shotCallSeqBefore || shotCallUrlChanged) {
+          // A navigation committed while page.screenshot() was in flight, so the
+          // captured pixels may belong to the prior document rather than the new one.
+          screenshotBytes = null;
+        }
         break;
       } catch (err) {
         if (isNavigationInFlightError(err) && Date.now() < deadline && typeof page.waitForLoadState === "function") {
@@ -1551,14 +1565,15 @@ export async function navigateAndCapturePlaywright(
   // screenshot capture (or whenever navigation/URL shifted) so verdict and screenshot
   // always describe the exact same rendered frame. If navigation occurred before/during
   // screenshot capture and the post-screenshot refresh fails, is skipped due to budget,
-  // or crosses yet another navigation, drop the screenshot so stale page metadata is
-  // never paired with a different page's screenshot.
+  // or crosses yet another navigation or route change, drop the screenshot so stale
+  // page metadata is never paired with a different page's screenshot.
   const seqAfterShot = Number(state.navSeq || 0);
   const urlAfterShot = readPageUrlSafe(page);
   const urlShifted = Boolean(urlAfterShot && urlAfterShot !== "about:blank" && urlAfterShot !== preShotUrl);
   const navShifted = seqAfterShot !== preShotNavSeq;
   const shotDrifted = navShifted || urlShifted || screenshotRetried;
   let postSyncOk = false;
+  let urlChangedDuringRefresh = false;
 
   if ((screenshotAttempted || navShifted || urlShifted) && deadline - Date.now() > 50) {
     const refreshSeqBefore = Number(state.navSeq || 0);
@@ -1577,7 +1592,7 @@ export async function navigateAndCapturePlaywright(
       if (hasContent && !crossedNavDuringRefresh) {
         snapshot = postSnapshot;
         const postUrl = String(postSnapshot.url || "");
-        const urlChangedDuringRefresh = Boolean(
+        urlChangedDuringRefresh = Boolean(
           urlAfterShot && urlAfterShot !== "about:blank" &&
           postUrl && postUrl !== "about:blank" &&
           postUrl !== urlAfterShot
@@ -1594,7 +1609,7 @@ export async function navigateAndCapturePlaywright(
   }
 
   if (screenshotBytes !== null) {
-    if (shotDrifted && !postSyncOk) {
+    if (urlChangedDuringRefresh || (shotDrifted && !postSyncOk)) {
       screenshotBytes = null;
     } else if (Number(snapshot.navSeq || 0) !== seqAfterShot) {
       screenshotBytes = null;
