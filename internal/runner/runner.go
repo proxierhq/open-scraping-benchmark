@@ -912,14 +912,16 @@ func (r *Runner) executeAttempt(
 		return nil, false, fmt.Errorf("runner: persist attempt for %s: %w", contender.Slug, err)
 	}
 
+	supportsScreenshots := contender.SupportsScreenshots
 	// Build strictly public-safe event payload (NEVER includes VisibleTextSample or raw HTML).
 	pubAtt := db.PublicAttempt{
-		ID:              attemptID,
-		RunID:           run.ID,
-		ContenderSlug:   contender.Slug,
-		ContenderName:   contender.DisplayName,
-		ContenderKind:   contender.Kind,
-		TargetURL:       att.TargetURL,
+		ID:                  attemptID,
+		RunID:               run.ID,
+		ContenderSlug:       contender.Slug,
+		ContenderName:       contender.DisplayName,
+		ContenderKind:       contender.Kind,
+		SupportsScreenshots: &supportsScreenshots,
+		TargetURL:           att.TargetURL,
 		Verdict:         att.Verdict,
 		VerdictSource:   att.VerdictSource,
 		VerdictReason:   att.VerdictReason,

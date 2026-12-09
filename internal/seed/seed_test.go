@@ -26,6 +26,7 @@ func TestLoadRepositorySeeds(t *testing.T) {
 		"wreq":       true,
 		"lightpanda": true,
 		"obscura":    true,
+		"firecrawl":  true,
 	}
 
 	foundCloak := false

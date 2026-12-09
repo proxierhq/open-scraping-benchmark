@@ -226,10 +226,11 @@ type Attempt struct {
 type PublicAttempt struct {
 	ID              int64     `json:"attempt_id"`
 	RunID           string    `json:"run_id"`
-	ContenderSlug   string    `json:"contender_slug"`
-	ContenderName   string    `json:"contender_name,omitempty"`
-	ContenderKind   string    `json:"contender_kind,omitempty"`
-	TargetURL       string    `json:"target_url"`
+	ContenderSlug       string    `json:"contender_slug"`
+	ContenderName       string    `json:"contender_name,omitempty"`
+	ContenderKind       string    `json:"contender_kind,omitempty"`
+	SupportsScreenshots *bool     `json:"supports_screenshots,omitempty"`
+	TargetURL           string    `json:"target_url"`
 	Verdict         string    `json:"verdict"`
 	VerdictSource   string    `json:"verdict_source"`
 	VerdictReason   string    `json:"verdict_reason,omitempty"`

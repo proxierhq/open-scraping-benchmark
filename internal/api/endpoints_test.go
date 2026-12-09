@@ -1907,11 +1907,12 @@ func TestAdminTargetWritesRejectEmbeddedCredentials(t *testing.T) {
 func TestLeaderboardLiveTestContendersAndAdminToggle(t *testing.T) {
 	store := newFakeBenchStore()
 	store.contenders["playwright"] = db.Contender{
-		Slug:            "playwright",
-		DisplayName:     "Playwright",
-		Kind:            "browser",
-		Enabled:         true,
-		LiveTestEnabled: true,
+		Slug:                "playwright",
+		DisplayName:         "Playwright",
+		Kind:                "browser",
+		SupportsScreenshots: true,
+		Enabled:             true,
+		LiveTestEnabled:     true,
 	}
 	store.contenders["cloakbrowser"] = db.Contender{
 		Slug:            "cloakbrowser",
@@ -1944,8 +1945,8 @@ func TestLeaderboardLiveTestContendersAndAdminToggle(t *testing.T) {
 	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode leaderboard response: %v", err)
 	}
-	if resp.LiveTestContenders == nil || len(*resp.LiveTestContenders) != 1 || (*resp.LiveTestContenders)[0].Slug != "playwright" {
-		t.Fatalf("live_test_contenders = %+v, want strictly [playwright]", resp.LiveTestContenders)
+	if resp.LiveTestContenders == nil || len(*resp.LiveTestContenders) != 1 || (*resp.LiveTestContenders)[0].Slug != "playwright" || !(*resp.LiveTestContenders)[0].SupportsScreenshots {
+		t.Fatalf("live_test_contenders = %+v, want strictly [playwright supports_screenshots=true]", resp.LiveTestContenders)
 	}
 
 	// 2. Admin PATCH toggles live_test_enabled independently of enabled.

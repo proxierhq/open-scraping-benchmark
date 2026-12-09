@@ -43,9 +43,10 @@ type LeaderboardEntry struct {
 
 // LiveTestRosterEntry is the minimal public contender projection for on-demand Live Tests.
 type LiveTestRosterEntry struct {
-	Slug        string `json:"slug"`
-	DisplayName string `json:"display_name"`
-	Kind        string `json:"kind"`
+	Slug                string `json:"slug"`
+	DisplayName         string `json:"display_name"`
+	Kind                string `json:"kind"`
+	SupportsScreenshots bool   `json:"supports_screenshots"`
 }
 
 // LeaderboardSnapshot holds the latest completed daily run rollups returned by a store.

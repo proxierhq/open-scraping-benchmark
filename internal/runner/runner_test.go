@@ -2629,13 +2629,15 @@ func TestRunnerEvaluatesScreenshotSanityAndPersistsEvidenceQuality(t *testing.T)
 			a.Verdict, a.VerdictReason, a.EvidenceQuality, a.ScreenshotID)
 	}
 
-	// Verify SSE events also carry evidence_quality.
+	// Verify SSE events also carry evidence_quality and supports_screenshots.
 	seenEQ := make(map[string]string)
+	seenSS := make(map[string]*bool)
 	for {
 		select {
 		case ev := <-evCh:
 			if ev.Type == EventTypeAttempt && ev.Attempt != nil {
 				seenEQ[ev.Attempt.ContenderSlug] = ev.Attempt.EvidenceQuality
+				seenSS[ev.Attempt.ContenderSlug] = ev.Attempt.SupportsScreenshots
 			}
 			if ev.Type == EventTypeDone {
 				goto done
@@ -2650,5 +2652,11 @@ done:
 	}
 	if seenEQ["playwright"] != string(verdict.EvidenceDegradedBlank) {
 		t.Errorf("SSE playwright evidence_quality = %q, want degraded_blank", seenEQ["playwright"])
+	}
+	if seenSS["curl-cffi"] == nil || *seenSS["curl-cffi"] {
+		t.Errorf("SSE curl-cffi supports_screenshots = %v, want false", seenSS["curl-cffi"])
+	}
+	if seenSS["playwright"] == nil || !*seenSS["playwright"] {
+		t.Errorf("SSE playwright supports_screenshots = %v, want true", seenSS["playwright"])
 	}
 }
