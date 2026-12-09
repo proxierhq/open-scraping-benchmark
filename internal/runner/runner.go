@@ -562,17 +562,18 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 	snapAtts := make([]snapshot.AttemptRecord, 0, len(snapDBAttempts))
 	for _, a := range snapDBAttempts {
 		snapAtts = append(snapAtts, snapshot.AttemptRecord{
-			ContenderSlug: a.ContenderSlug,
-			Domain:        a.Domain,
-			Verdict:       a.Verdict,
-			VerdictReason: a.VerdictReason,
-			VerdictSource: a.VerdictSource,
-			JudgeModel:    a.JudgeModel,
-			Confidence:    a.Confidence,
-			HTTPStatus:    a.HTTPStatus,
-			TimingMS:      a.TimingMS,
-			PeakMemoryMB:  a.PeakMemoryMB,
-			MemoryScope:   a.MemoryScope,
+			ContenderSlug:   a.ContenderSlug,
+			Domain:          a.Domain,
+			Verdict:         a.Verdict,
+			VerdictReason:   a.VerdictReason,
+			VerdictSource:   a.VerdictSource,
+			EvidenceQuality: a.EvidenceQuality,
+			JudgeModel:      a.JudgeModel,
+			Confidence:      a.Confidence,
+			HTTPStatus:      a.HTTPStatus,
+			TimingMS:        a.TimingMS,
+			PeakMemoryMB:    a.PeakMemoryMB,
+			MemoryScope:     a.MemoryScope,
 		})
 	}
 
@@ -810,6 +811,22 @@ func (r *Runner) executeAttempt(
 		memScope = adapter.DefaultMemoryScope
 	}
 
+	var (
+		screenshotBytes    []byte
+		preEvidenceQuality verdict.EvidenceQuality
+	)
+	if contender.SupportsScreenshots && strings.TrimSpace(resp.ScreenshotWebPB64) != "" {
+		decoded, decErr := decodeBase64WebP(resp.ScreenshotWebPB64)
+		if decErr == nil {
+			screenshotBytes = decoded
+		} else {
+			preEvidenceQuality = verdict.EvidenceDecodeError
+			if r.logger != nil {
+				r.logger.Printf("runner: decode screenshot base64 failed for %s: %v", contender.Slug, decErr)
+			}
+		}
+	}
+
 	vRes := r.verdictEngine.Evaluate(ctx, verdict.Input{
 		TargetURL:           dispatchURL,
 		FinalURL:            resp.FinalURL,
@@ -822,6 +839,8 @@ func (r *Runner) executeAttempt(
 		ErrorKind:           resp.ErrorKind,
 		ErrorMessage:        resp.ErrorMessage,
 		IsLiveUnknownDomain: run.RunType == "live",
+		ScreenshotBytes:     screenshotBytes,
+		EvidenceQuality:     preEvidenceQuality,
 	})
 
 	now := r.now().UTC()
@@ -832,24 +851,20 @@ func (r *Runner) executeAttempt(
 	if r.blobs != nil &&
 		contender.SupportsScreenshots &&
 		(vRes.Verdict == verdict.VerdictPass || vRes.Verdict == verdict.VerdictBlocked) &&
-		strings.TrimSpace(resp.ScreenshotWebPB64) != "" {
-		if decoded, decErr := decodeBase64WebP(resp.ScreenshotWebPB64); decErr == nil {
-			if blobID, putErr := r.blobs.PutWebP(ctx, decoded); putErr == nil {
-				// Durably stage blobID in bench.pending_screenshot_deletions BEFORE
-				// InsertAttempt so a crash or DB error between PutWebP and InsertAttempt
-				// is automatically recovered by the janitor with zero orphaned blobs.
-				if stageErr := r.store.StagePendingScreenshotDeletion(ctx, blobID); stageErr != nil {
-					_ = r.blobs.Delete(context.Background(), blobID)
-					return nil, false, fmt.Errorf("runner: stage screenshot deletion for %s: %w", contender.Slug, stageErr)
-				}
-				exp := blobstore.ScreenshotExpiresAt(now, run.RunType)
-				screenshotID = &blobID
-				screenshotExpiresAt = &exp
-			} else if r.logger != nil {
-				r.logger.Printf("runner: discard invalid screenshot for %s on %s: %v", contender.Slug, target.Domain, putErr)
+		len(screenshotBytes) > 0 {
+		if blobID, putErr := r.blobs.PutWebP(ctx, screenshotBytes); putErr == nil {
+			// Durably stage blobID in bench.pending_screenshot_deletions BEFORE
+			// InsertAttempt so a crash or DB error between PutWebP and InsertAttempt
+			// is automatically recovered by the janitor with zero orphaned blobs.
+			if stageErr := r.store.StagePendingScreenshotDeletion(ctx, blobID); stageErr != nil {
+				_ = r.blobs.Delete(context.Background(), blobID)
+				return nil, false, fmt.Errorf("runner: stage screenshot deletion for %s: %w", contender.Slug, stageErr)
 			}
+			exp := blobstore.ScreenshotExpiresAt(now, run.RunType)
+			screenshotID = &blobID
+			screenshotExpiresAt = &exp
 		} else if r.logger != nil {
-			r.logger.Printf("runner: decode screenshot base64 failed for %s: %v", contender.Slug, decErr)
+			r.logger.Printf("runner: discard invalid screenshot for %s on %s: %v", contender.Slug, target.Domain, putErr)
 		}
 	}
 
@@ -873,6 +888,7 @@ func (r *Runner) executeAttempt(
 		Verdict:             string(vRes.Verdict),
 		VerdictSource:       string(vRes.Source),
 		VerdictReason:       vRes.Reason,
+		EvidenceQuality:     string(vRes.EvidenceQuality),
 		VisibleTextSample:   vRes.SanitizedVisibleText,
 		JudgeModel:          vRes.JudgeModel,
 		Confidence:          vRes.Confidence,
@@ -898,29 +914,30 @@ func (r *Runner) executeAttempt(
 
 	// Build strictly public-safe event payload (NEVER includes VisibleTextSample or raw HTML).
 	pubAtt := db.PublicAttempt{
-		ID:            attemptID,
-		RunID:         run.ID,
-		ContenderSlug: contender.Slug,
-		ContenderName: contender.DisplayName,
-		ContenderKind: contender.Kind,
-		TargetURL:     att.TargetURL,
-		Verdict:       att.Verdict,
-		VerdictSource: att.VerdictSource,
-		VerdictReason: att.VerdictReason,
-		JudgeModel:    att.JudgeModel,
-		Confidence:    att.Confidence,
-		HTTPStatus:    att.HTTPStatus,
-		FinalURL:      att.FinalURL,
-		Title:         att.Title,
-		ContentType:   att.ContentType,
-		BodyBytes:     att.BodyBytes,
-		TimingMS:      att.TimingMS,
-		PeakMemoryMB:  att.PeakMemoryMB,
-		MemoryScope:   att.MemoryScope,
-		ErrorKind:     att.ErrorKind,
-		ScreenshotID:  att.ScreenshotID,
-		ScreenshotURL: db.ScreenshotPath(att.ScreenshotID),
-		CreatedAt:     now,
+		ID:              attemptID,
+		RunID:           run.ID,
+		ContenderSlug:   contender.Slug,
+		ContenderName:   contender.DisplayName,
+		ContenderKind:   contender.Kind,
+		TargetURL:       att.TargetURL,
+		Verdict:         att.Verdict,
+		VerdictSource:   att.VerdictSource,
+		VerdictReason:   att.VerdictReason,
+		EvidenceQuality: att.EvidenceQuality,
+		JudgeModel:      att.JudgeModel,
+		Confidence:      att.Confidence,
+		HTTPStatus:      att.HTTPStatus,
+		FinalURL:        att.FinalURL,
+		Title:           att.Title,
+		ContentType:     att.ContentType,
+		BodyBytes:       att.BodyBytes,
+		TimingMS:        att.TimingMS,
+		PeakMemoryMB:    att.PeakMemoryMB,
+		MemoryScope:     att.MemoryScope,
+		ErrorKind:       att.ErrorKind,
+		ScreenshotID:    att.ScreenshotID,
+		ScreenshotURL:   db.ScreenshotPath(att.ScreenshotID),
+		CreatedAt:       now,
 	}
 	if run.RunType == "live" {
 		normHost := ""

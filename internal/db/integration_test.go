@@ -1682,3 +1682,357 @@ func TestMigration0010PurgeCrawleePython(t *testing.T) {
 		t.Errorf("pending screenshot deletions = %v, want [%s]", pending, cpScreenshot)
 	}
 }
+
+func TestMigration0011AndListEvidenceMismatches(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+
+	// 1. Apply migrations including 0011_attempt_evidence_quality.sql and verify full idempotency.
+	applied1, err := db.Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("db.Migrate #1: %v", err)
+	}
+	if applied1 < 11 {
+		t.Fatalf("applied migrations = %d, want >= 11", applied1)
+	}
+	applied2, err := db.Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("db.Migrate #2: %v", err)
+	}
+	if applied2 != 0 {
+		t.Fatalf("second Migrate applied = %d, want 0", applied2)
+	}
+	sql0011, err := fs.ReadFile(migrations.FS, "0011_attempt_evidence_quality.sql")
+	if err != nil {
+		t.Fatalf("read 0011_attempt_evidence_quality.sql: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sql0011)); err != nil {
+		t.Fatalf("re-execute 0011_attempt_evidence_quality.sql: %v", err)
+	}
+
+	// 2. Seed contenders and targets, then create two distinct runs.
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	targets, err := seed.LoadTargetsFile("../../seeds/targets.json")
+	if err != nil {
+		t.Fatalf("LoadTargetsFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, targets); err != nil {
+		t.Fatalf("seed.UpsertAll: %v", err)
+	}
+	if len(contenders) < 5 || len(targets) < 2 {
+		t.Fatalf("expected at least 5 contenders and 2 targets, got %d and %d", len(contenders), len(targets))
+	}
+
+	store := db.NewStore(pool)
+	listedTargets, err := store.ListTargets(ctx, true)
+	if err != nil || len(listedTargets) < 2 {
+		t.Fatalf("ListTargets = (%d, %v), want >= 2", len(listedTargets), err)
+	}
+
+	runA, err := store.CreateRun(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "running",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun(runA): %v", err)
+	}
+	runB, err := store.CreateRun(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "running",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun(runB): %v", err)
+	}
+
+	status200 := 200
+	strPtr := func(s string) *string { return &s }
+	shotBlank := "11111111111111111111111111111111"
+	shotEmpty := "22222222222222222222222222222222"
+	shotSparse := "33333333333333333333333333333333"
+	shotTextMissing := "44444444444444444444444444444444"
+	shotDecodeErr := "55555555555555555555555555555555"
+
+	insertOne := func(a db.Attempt) int64 {
+		t.Helper()
+		id, inserted, insertErr := store.InsertAttemptIdempotent(ctx, a)
+		if insertErr != nil || !inserted {
+			t.Fatalf("InsertAttemptIdempotent(%+v) = (%d, %v, %v), want inserted=true", a, id, inserted, insertErr)
+		}
+		return id
+	}
+
+	// Non-mismatch rows that MUST NOT appear in ListEvidenceMismatchesForAdmin:
+	verifiedID := insertOne(db.Attempt{
+		RunID:           runA.ID,
+		ContenderSlug:   contenders[0].Slug,
+		TargetID:        &listedTargets[0].ID,
+		TargetURL:       listedTargets[0].URL,
+		Verdict:         "pass",
+		VerdictSource:   "tier1",
+		VerdictReason:   "ok_content_threshold",
+		EvidenceQuality: "verified",
+		HTTPStatus:      &status200,
+		TimingMS:        120,
+	})
+	noShotID := insertOne(db.Attempt{
+		RunID:           runA.ID,
+		ContenderSlug:   contenders[1].Slug,
+		TargetID:        &listedTargets[0].ID,
+		TargetURL:       listedTargets[0].URL,
+		Verdict:         "pass",
+		VerdictSource:   "tier1",
+		VerdictReason:   "ok_content_threshold",
+		EvidenceQuality: "no_screenshot",
+		HTTPStatus:      &status200,
+		TimingMS:        130,
+	})
+	defaultUnknownID := insertOne(db.Attempt{
+		RunID:         runA.ID,
+		ContenderSlug: contenders[2].Slug,
+		TargetID:      &listedTargets[0].ID,
+		TargetURL:     listedTargets[0].URL,
+		Verdict:       "pass",
+		VerdictSource: "tier1",
+		VerdictReason: "ok_content_threshold",
+		// Empty EvidenceQuality must default to "unknown".
+		HTTPStatus: &status200,
+		TimingMS:   140,
+	})
+	blockedDegradedID := insertOne(db.Attempt{
+		RunID:           runA.ID,
+		ContenderSlug:   contenders[3].Slug,
+		TargetID:        &listedTargets[0].ID,
+		TargetURL:       listedTargets[0].URL,
+		Verdict:         "blocked",
+		VerdictSource:   "tier1",
+		VerdictReason:   "screenshot_blank_ambiguous",
+		EvidenceQuality: "degraded_blank",
+		HTTPStatus:      &status200,
+		TimingMS:        150,
+	})
+	errorDecodeID := insertOne(db.Attempt{
+		RunID:           runA.ID,
+		ContenderSlug:   contenders[4].Slug,
+		TargetID:        &listedTargets[0].ID,
+		TargetURL:       listedTargets[0].URL,
+		Verdict:         "error",
+		VerdictSource:   "tier1",
+		VerdictReason:   "transport_timeout",
+		EvidenceQuality: "decode_error",
+		TimingMS:        160,
+	})
+
+	// Verify InsertAttemptIdempotent persisted evidence_quality accurately (including default 'unknown').
+	for _, check := range []struct {
+		id   int64
+		want string
+	}{
+		{verifiedID, "verified"},
+		{noShotID, "no_screenshot"},
+		{defaultUnknownID, "unknown"},
+		{blockedDegradedID, "degraded_blank"},
+		{errorDecodeID, "decode_error"},
+	} {
+		var got string
+		if err := pool.QueryRow(ctx, `SELECT evidence_quality FROM bench.attempts WHERE id = $1`, check.id).Scan(&got); err != nil {
+			t.Fatalf("query evidence_quality for attempt %d: %v", check.id, err)
+		}
+		if got != check.want {
+			t.Errorf("attempt %d evidence_quality = %q, want %q", check.id, got, check.want)
+		}
+	}
+
+	// Mismatch rows (verdict = 'pass' + mismatch evidence_quality) across runA and runB:
+	m1 := insertOne(db.Attempt{
+		RunID:             runA.ID,
+		ContenderSlug:     contenders[0].Slug,
+		TargetID:          &listedTargets[1].ID,
+		TargetURL:         listedTargets[1].URL,
+		Verdict:           "pass",
+		VerdictSource:     "tier2_jev",
+		VerdictReason:     "jev_classified_pass",
+		EvidenceQuality:   "degraded_blank",
+		Title:             strPtr("Blank Shell"),
+		VisibleTextSample: "nav footer",
+		HTTPStatus:        &status200,
+		TimingMS:          210,
+		ScreenshotID:      &shotBlank,
+	})
+	m2 := insertOne(db.Attempt{
+		RunID:             runA.ID,
+		ContenderSlug:     contenders[1].Slug,
+		TargetID:          &listedTargets[1].ID,
+		TargetURL:         listedTargets[1].URL,
+		Verdict:           "pass",
+		VerdictSource:     "tier2_jev",
+		VerdictReason:     "jev_classified_pass",
+		EvidenceQuality:   "degraded_empty_body",
+		Title:             strPtr("Empty Body Shell"),
+		VisibleTextSample: "header menu",
+		HTTPStatus:        &status200,
+		TimingMS:          220,
+		ScreenshotID:      &shotEmpty,
+	})
+	m3 := insertOne(db.Attempt{
+		RunID:             runA.ID,
+		ContenderSlug:     contenders[2].Slug,
+		TargetID:          &listedTargets[1].ID,
+		TargetURL:         listedTargets[1].URL,
+		Verdict:           "pass",
+		VerdictSource:     "tier1",
+		VerdictReason:     "ok_content_threshold",
+		EvidenceQuality:   "degraded_sparse",
+		Title:             strPtr("Sparse Interstitial"),
+		VisibleTextSample: "sparse body content",
+		HTTPStatus:        &status200,
+		TimingMS:          230,
+		ScreenshotID:      &shotSparse,
+	})
+	m4 := insertOne(db.Attempt{
+		RunID:             runB.ID,
+		ContenderSlug:     contenders[0].Slug,
+		TargetID:          &listedTargets[1].ID,
+		TargetURL:         listedTargets[1].URL,
+		Verdict:           "pass",
+		VerdictSource:     "tier2_jev",
+		VerdictReason:     "jev_classified_pass",
+		EvidenceQuality:   "text_missing",
+		Title:             strPtr("No Text SPA"),
+		VisibleTextSample: "",
+		HTTPStatus:        &status200,
+		TimingMS:          240,
+		ScreenshotID:      &shotTextMissing,
+	})
+	m5 := insertOne(db.Attempt{
+		RunID:             runB.ID,
+		ContenderSlug:     contenders[1].Slug,
+		TargetID:          &listedTargets[1].ID,
+		TargetURL:         listedTargets[1].URL,
+		Verdict:           "pass",
+		VerdictSource:     "tier1",
+		VerdictReason:     "ok_content_threshold",
+		EvidenceQuality:   "decode_error",
+		Title:             strPtr("Corrupt Shot"),
+		VisibleTextSample: "corrupt screenshot page",
+		HTTPStatus:        &status200,
+		TimingMS:          250,
+		ScreenshotID:      &shotDecodeErr,
+	})
+
+	// Duplicate insert must remain idempotent and not create a second mismatch row.
+	dupID, dupInserted, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
+		RunID:           runA.ID,
+		ContenderSlug:   contenders[0].Slug,
+		TargetID:        &listedTargets[1].ID,
+		TargetURL:       listedTargets[1].URL,
+		Verdict:         "pass",
+		VerdictSource:   "tier1",
+		EvidenceQuality: "verified",
+		TimingMS:        999,
+	})
+	if err != nil || dupInserted || dupID != m1 {
+		t.Fatalf("duplicate InsertAttemptIdempotent = (%d, %v, %v), want (%d, false, nil)", dupID, dupInserted, err, m1)
+	}
+
+	// Set explicit timestamps (with m2 and m3 sharing the exact same created_at) so
+	// ORDER BY created_at DESC, id DESC (m5 > m4 > m3 > m2 > m1) is strictly verified.
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, ts := range []struct {
+		id int64
+		at time.Time
+	}{
+		{m1, baseTime.Add(1 * time.Minute)},
+		{m2, baseTime.Add(2 * time.Minute)},
+		{m3, baseTime.Add(2 * time.Minute)}, // ties m2 on created_at; higher id (m3 > m2) must come first
+		{m4, baseTime.Add(3 * time.Minute)},
+		{m5, baseTime.Add(4 * time.Minute)},
+	} {
+		if _, err := pool.Exec(ctx, `UPDATE bench.attempts SET created_at = $1 WHERE id = $2`, ts.at, ts.id); err != nil {
+			t.Fatalf("update created_at for attempt %d: %v", ts.id, err)
+		}
+	}
+
+	// 3. Unfiltered ListEvidenceMismatchesForAdmin: only the 5 pass mismatches in DESC order.
+	allMismatches, err := store.ListEvidenceMismatchesForAdmin(ctx, "", 50)
+	if err != nil {
+		t.Fatalf("ListEvidenceMismatchesForAdmin(all): %v", err)
+	}
+	wantAllIDs := []int64{m5, m4, m3, m2, m1}
+	gotAllIDs := make([]int64, 0, len(allMismatches))
+	for _, item := range allMismatches {
+		gotAllIDs = append(gotAllIDs, item.AttemptID)
+		if item.Verdict != "pass" {
+			t.Errorf("mismatch attempt %d verdict = %q, want pass", item.AttemptID, item.Verdict)
+		}
+		if item.Domain != listedTargets[1].Domain {
+			t.Errorf("mismatch attempt %d domain = %q, want %q", item.AttemptID, item.Domain, listedTargets[1].Domain)
+		}
+	}
+	if !slices.Equal(gotAllIDs, wantAllIDs) {
+		t.Fatalf("all mismatch IDs = %v, want %v", gotAllIDs, wantAllIDs)
+	}
+	if allMismatches[0].EvidenceQuality != "decode_error" ||
+		allMismatches[0].ScreenshotURL == nil || !strings.HasSuffix(*allMismatches[0].ScreenshotURL, shotDecodeErr+".webp") {
+		t.Errorf("newest mismatch item unexpected: %+v", allMismatches[0])
+	}
+
+	// 4. Filter by run_id.
+	runAMismatches, err := store.ListEvidenceMismatchesForAdmin(ctx, runA.ID, 50)
+	if err != nil {
+		t.Fatalf("ListEvidenceMismatchesForAdmin(runA): %v", err)
+	}
+	gotRunAIDs := make([]int64, 0, len(runAMismatches))
+	for _, item := range runAMismatches {
+		gotRunAIDs = append(gotRunAIDs, item.AttemptID)
+		if item.RunID != runA.ID {
+			t.Errorf("runA filter returned item with run_id=%s", item.RunID)
+		}
+	}
+	if !slices.Equal(gotRunAIDs, []int64{m3, m2, m1}) {
+		t.Fatalf("runA mismatch IDs = %v, want %v", gotRunAIDs, []int64{m3, m2, m1})
+	}
+
+	runBMismatches, err := store.ListEvidenceMismatchesForAdmin(ctx, runB.ID, 50)
+	if err != nil {
+		t.Fatalf("ListEvidenceMismatchesForAdmin(runB): %v", err)
+	}
+	gotRunBIDs := make([]int64, 0, len(runBMismatches))
+	for _, item := range runBMismatches {
+		gotRunBIDs = append(gotRunBIDs, item.AttemptID)
+	}
+	if !slices.Equal(gotRunBIDs, []int64{m5, m4}) {
+		t.Fatalf("runB mismatch IDs = %v, want %v", gotRunBIDs, []int64{m5, m4})
+	}
+
+	// Invalid run_id must be rejected cleanly with ErrInvalidInput.
+	if _, err := store.ListEvidenceMismatchesForAdmin(ctx, "not-a-uuid", 10); !errors.Is(err, db.ErrInvalidInput) {
+		t.Fatalf("ListEvidenceMismatchesForAdmin(invalid run_id) = %v, want ErrInvalidInput", err)
+	}
+
+	// 5. Limit cap.
+	limited, err := store.ListEvidenceMismatchesForAdmin(ctx, "", 2)
+	if err != nil {
+		t.Fatalf("ListEvidenceMismatchesForAdmin(limit=2): %v", err)
+	}
+	gotLimitedIDs := make([]int64, 0, len(limited))
+	for _, item := range limited {
+		gotLimitedIDs = append(gotLimitedIDs, item.AttemptID)
+	}
+	if !slices.Equal(gotLimitedIDs, []int64{m5, m4}) {
+		t.Fatalf("limit=2 mismatch IDs = %v, want %v", gotLimitedIDs, []int64{m5, m4})
+	}
+}

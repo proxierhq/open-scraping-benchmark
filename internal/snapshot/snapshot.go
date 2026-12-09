@@ -36,17 +36,18 @@ type ContenderSummary struct {
 // AttemptRecord is a compact per-attempt summary embedded in a daily snapshot.
 // It intentionally excludes raw HTML, visible_text_sample, error_message, and credentials.
 type AttemptRecord struct {
-	ContenderSlug string   `json:"contender_slug"`
-	Domain        string   `json:"domain"`
-	Verdict       string   `json:"verdict"`
-	VerdictReason string   `json:"verdict_reason,omitempty"`
-	VerdictSource string   `json:"verdict_source"`
-	JudgeModel    *string  `json:"judge_model,omitempty"`
-	Confidence    *float64 `json:"confidence,omitempty"`
-	HTTPStatus    *int     `json:"http_status,omitempty"`
-	TimingMS      int      `json:"timing_ms"`
-	PeakMemoryMB  *float64 `json:"peak_memory_mb,omitempty"`
-	MemoryScope   string   `json:"memory_scope"`
+	ContenderSlug   string   `json:"contender_slug"`
+	Domain          string   `json:"domain"`
+	Verdict         string   `json:"verdict"`
+	VerdictReason   string   `json:"verdict_reason,omitempty"`
+	VerdictSource   string   `json:"verdict_source"`
+	EvidenceQuality string   `json:"evidence_quality,omitempty"`
+	JudgeModel      *string  `json:"judge_model,omitempty"`
+	Confidence      *float64 `json:"confidence,omitempty"`
+	HTTPStatus      *int     `json:"http_status,omitempty"`
+	TimingMS        int      `json:"timing_ms"`
+	PeakMemoryMB    *float64 `json:"peak_memory_mb,omitempty"`
+	MemoryScope     string   `json:"memory_scope"`
 }
 
 // DailySnapshot is the canonical compact JSON format written to results/daily/YYYY-MM-DD.json.

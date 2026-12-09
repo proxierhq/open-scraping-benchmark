@@ -3,6 +3,7 @@ package verdict
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestClassifyTier1Fixtures(t *testing.T) {
@@ -768,6 +769,454 @@ func TestClassifyTier1Fixtures(t *testing.T) {
 			wantFallback: VerdictBlocked,
 			wantReason:   "waf_kasada_challenge",
 		},
+		{
+			name: "Amazon continue-shopping interstitial is blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+				FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+				HTTPStatus:        200,
+				Title:             "Amazon.com",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         7800,
+				VisibleTextSample: "Click the button below to continue shopping. Continue shopping Conditions of Use Privacy Notice",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_amazon_interstitial",
+		},
+		{
+			name: "Amazon robot-check captcha interstitial is blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+				FinalURL:          "https://www.amazon.com/errors/validateCaptcha",
+				HTTPStatus:        200,
+				Title:             "Amazon.com",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         6400,
+				VisibleTextSample: "Sorry, we just need to make sure you're not a robot. Enter the characters you see below.",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_amazon_interstitial",
+		},
+		{
+			name: "Amazon opfcaptcha image prompt is blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/s?k=laptop",
+				FinalURL:          "https://www.amazon.com/s?k=laptop",
+				HTTPStatus:        200,
+				Title:             "Robot Check",
+				ContentType:       "text/html",
+				BodyBytes:         8200,
+				VisibleTextSample: "Type the characters you see in this image to verify access (opfcaptcha).",
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_amazon_interstitial",
+		},
+		{
+			name: "Amazon empty white body shell falls back to blocked",
+			input: Input{
+				TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+				FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+				HTTPStatus:        200,
+				Title:             "Amazon.com",
+				ContentType:       "text/html",
+				BodyBytes:         48000,
+				VisibleTextSample: "",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "Imperva 600-rune Pardon Our Interruption page is blocked not pass",
+			input: Input{
+				TargetURL:   "https://store.example.com/deals",
+				FinalURL:    "https://store.example.com/deals",
+				HTTPStatus:  200,
+				Title:       "Store",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   18500,
+				VisibleTextSample: "Pardon Our Interruption. As you were browsing something about your browser made us think you were a bot. " +
+					strings.Repeat("There are a few reasons this might happen including browser extensions, cookies disabled, or rapid navigation. ", 5),
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "Akamai Client Challenge over 500 runes is blocked",
+			input: Input{
+				TargetURL:         "https://airline.example.com/flights",
+				FinalURL:          "https://airline.example.com/flights",
+				HTTPStatus:        200,
+				Title:             "Client Challenge",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         22000,
+				VisibleTextSample: strings.Repeat("Client Challenge verification is required before viewing flight schedules and fare calendars. ", 7),
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "CarGurus Verifying the device interstitial over 500 runes is blocked",
+			input: Input{
+				TargetURL:   "https://www.cargurus.com/Cars/inventorylisting",
+				FinalURL:    "https://www.cargurus.com/Cars/inventorylisting",
+				HTTPStatus:  200,
+				Title:       "CarGurus",
+				ContentType: "text/html",
+				BodyBytes:   14000,
+				VisibleTextSample: "Verifying the device... Please wait while we check your browser. " +
+					strings.Repeat("Automated session telemetry verification is running before loading vehicle inventory results. ", 5), // ~525 runes (> 500, < 600)
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "requested content available after verification over 500 runes is blocked",
+			input: Input{
+				TargetURL:         "https://shop.example.com/products",
+				FinalURL:          "https://shop.example.com/products",
+				HTTPStatus:        200,
+				Title:             "Verification",
+				ContentType:       "text/html",
+				BodyBytes:         19000,
+				VisibleTextSample: strings.Repeat("Please wait for the browser check to complete. ", 10) + "The requested content will be available after verification.", // ~529 runes (> 500, < 600)
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "bot_wall_interstitial",
+		},
+		{
+			name: "DataDome bare brand-slug title trap etsycom is blocked",
+			input: Input{
+				TargetURL:         "https://www.etsy.com/listing/12345",
+				FinalURL:          "https://www.etsy.com/listing/12345",
+				HTTPStatus:        200,
+				Title:             "etsycom",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         9600,
+				VisibleTextSample: strings.Repeat("Browser telemetry initialization placeholder script content without real storefront listings. ", 4),
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "waf_datadome_interstitial",
+		},
+		{
+			name: "DataDome bare host title with thin content is blocked",
+			input: Input{
+				TargetURL:         "https://www.etsy.com/listing/12345",
+				FinalURL:          "https://www.etsy.com/listing/12345",
+				HTTPStatus:        200,
+				Title:             "etsy.com",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         8400,
+				VisibleTextSample: strings.Repeat("Please complete the check to continue browsing this storefront page. ", 4),
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Blocked,
+			wantFallback: VerdictBlocked,
+			wantReason:   "waf_datadome_interstitial",
+		},
+		{
+			name: "F5 Shape empty JS shell falls back to blocked",
+			input: Input{
+				TargetURL:         "https://retailer.example.com/shoes",
+				FinalURL:          "https://retailer.example.com/shoes",
+				HTTPStatus:        200,
+				Title:             "Retailer",
+				ContentType:       "text/html",
+				BodyBytes:         38000,
+				VisibleTextSample: "Please wait...",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "thin_content_ambiguous under 80 runes falls back to blocked",
+			input: Input{
+				TargetURL:         "https://shell.example.com/",
+				FinalURL:          "https://shell.example.com/",
+				HTTPStatus:        200,
+				Title:             "Storefront",
+				ContentType:       "text/html",
+				BodyBytes:         3200,
+				VisibleTextSample: "Short shell message with sixty five characters of text right here.",
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "low_text_ratio_ambiguous with thin 220-rune text falls back to blocked",
+			input: Input{
+				TargetURL:         "https://shell.example.com/",
+				FinalURL:          "https://shell.example.com/",
+				HTTPStatus:        200,
+				Title:             "Shop",
+				ContentType:       "text/html",
+				BodyBytes:         120000,
+				VisibleTextSample: strings.Repeat("Header nav ", 20), // ~220 runes, ratio ~0.0018 < 0.002
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "low_text_ratio_ambiguous",
+		},
+		{
+			name: "small_body_ambiguous with thin text falls back to blocked",
+			input: Input{
+				TargetURL:         "https://tiny.example.com/",
+				FinalURL:          "https://tiny.example.com/",
+				HTTPStatus:        200,
+				Title:             "Tiny",
+				ContentType:       "text/html",
+				BodyBytes:         400,
+				VisibleTextSample: strings.Repeat("x", 210),
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "small_body_ambiguous",
+		},
+		{
+			name: "genuine rich product listing passes Tier 1 without false block",
+			input: Input{
+				TargetURL:   "https://www.example-shop.com/p/ergonomic-chair",
+				FinalURL:    "https://www.example-shop.com/p/ergonomic-chair",
+				HTTPStatus:  200,
+				Title:       "Ergonomic Mesh Office Chair - In Stock | Example Shop",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   68400,
+				VisibleTextSample: "Ergonomic Mesh Office Chair. $349.00. In stock and ready to ship within 24 hours. " +
+					"Adjustable lumbar support, breathable mesh backrest, synchronized tilt mechanism, 5-year warranty. " +
+					"Dimensions: 26 in W x 25 in D x 39-43 in H. Weight capacity: 300 lbs. Free standard shipping and 30-day returns. " +
+					"Customer Reviews (4.8/5 across 312 verified buyers): Comfortable all day for remote engineering work and easy 15-minute assembly.",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "rich editorial article mentioning client challenge passes without false hard-block",
+			input: Input{
+				TargetURL:   "https://blog.example.com/consulting/client-challenge-case-study",
+				FinalURL:    "https://blog.example.com/consulting/client-challenge-case-study",
+				HTTPStatus:  200,
+				Title:       "Solving Complex Enterprise Problems: A Client Challenge Retrospective",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   42000,
+				VisibleTextSample: "In this retrospective we examine how our engineering team approached a major client challenge during a multi-region database migration. " +
+					strings.Repeat("Detailed architecture notes covering replication lag, schema rollouts, canary traffic shifts, and latency verification across production clusters. ", 6),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "genuine rich shopping cart saying click the button below to continue shopping passes",
+			input: Input{
+				TargetURL:   "https://shop.example.com/cart",
+				FinalURL:    "https://shop.example.com/cart",
+				HTTPStatus:  200,
+				Title:       "Your Shopping Cart - Example Shop",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   54000,
+				VisibleTextSample: "Your shopping cart is currently empty. Click the button below to continue shopping our seasonal catalog and curated member deals. " +
+					strings.Repeat("Recommended categories: laptops, mechanical keyboards, studio monitors, standing desks, and ergonomic seating with free 2-day delivery and 30-day returns. ", 5),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "release notes titled v2.1 under 500 runes with x-datadome header is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://docs.example.com/releases/v2.1",
+				FinalURL:          "https://docs.example.com/releases/v2.1",
+				HTTPStatus:        200,
+				Title:             "v2.1",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         8400,
+				VisibleTextSample: "Release v2.1 introduces streaming query exports, improved connection pooling diagnostics, faster cold-start worker initialization, and updated TLS cipher defaults. Upgrade notes: run schema migrations before restarting worker nodes and check metrics.",
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short unrelated shop cart saying click the button below to continue shopping is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://boutique.example.com/cart",
+				FinalURL:          "https://boutique.example.com/cart",
+				HTTPStatus:        200,
+				Title:             "Shopping Bag | Boutique",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         6400,
+				VisibleTextSample: "Your shopping bag is currently empty. Click the button below to continue shopping our ceramic mugs, linen aprons, and handmade tableware. Free local pickup is available Tuesday through Saturday from 10am to 6pm at our studio storefront.",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short editorial page mentioning client challenge is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://studio.example.com/notes/client-challenge",
+				FinalURL:          "https://studio.example.com/notes/client-challenge",
+				HTTPStatus:        200,
+				Title:             "Quarterly Consulting Notes",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         5200,
+				VisibleTextSample: "Last month we helped a regional logistics firm work through a tricky client challenge involving warehouse routing, pallet scheduling, and seasonal staffing forecasts across four distribution depots in northern Europe.",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short editorial page mentioning verifying the device is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://handbook.example.com/hardware-checklist",
+				FinalURL:          "https://handbook.example.com/hardware-checklist",
+				HTTPStatus:        200,
+				Title:             "Lab Hardware Onboarding Checklist",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         5200,
+				VisibleTextSample: "Before issuing a bench laptop to a new engineer, complete the serial inventory log and finish verifying the device firmware version, battery cycle count, and disk encryption status in the asset register.",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short editorial page mentioning pardon our interruption is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://blog.example.com/community-update",
+				FinalURL:          "https://blog.example.com/community-update",
+				HTTPStatus:        200,
+				Title:             "Scheduled Forum Theme Update",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         5200,
+				VisibleTextSample: "Pardon our interruption during last night's forum typography update. All community threads, search indexes, and bookmark folders are back online with improved keyboard navigation and dark theme contrast.",
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short 80-rune v2.1 release note with x-datadome header is not hard-blocked",
+			input: Input{
+				TargetURL:         "https://docs.example.com/releases/v2.1",
+				FinalURL:          "https://docs.example.com/releases/v2.1",
+				HTTPStatus:        200,
+				Title:             "v2.1",
+				ContentType:       "text/html; charset=utf-8",
+				BodyBytes:         2400,
+				VisibleTextSample: "Release v2.1 adds streaming CSV export, fixes timeout accounting, and cuts RAM.",
+				HeadersSubset:     map[string]string{"x-datadome": "protected"},
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictBlocked,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "long technical tutorial mentioning verifying the device passes without false hard-block",
+			input: Input{
+				TargetURL:   "https://docs.example.com/security/webauthn",
+				FinalURL:    "https://docs.example.com/security/webauthn",
+				HTTPStatus:  200,
+				Title:       "Hardware Security Keys and Device Attestation Guide",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   38000,
+				VisibleTextSample: "When verifying the device attestation signature on your backend, validate the challenge nonce, origin, and authenticator counter. " +
+					strings.Repeat("Step-by-step code examples showing CBOR parsing, certificate chain validation, replay protection, and key rotation workflows for production services. ", 6),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "long news article mentioning pardon our interruption passes without false hard-block",
+			input: Input{
+				TargetURL:   "https://news.example.com/media/broadcast-history",
+				FinalURL:    "https://news.example.com/media/broadcast-history",
+				HTTPStatus:  200,
+				Title:       "The Evolution of Live Broadcast Standards",
+				ContentType: "text/html; charset=utf-8",
+				BodyBytes:   65000,
+				VisibleTextSample: "Classic television anchors often opened emergency updates with the phrase pardon our interruption before reading breaking bulletins. " +
+					strings.Repeat("Broadcast historians trace how satellite feeds, digital encoding, captioning pipelines, and regional studio handoffs evolved over five decades of live reporting. ", 18),
+			},
+			wantOutcome:  Tier1Pass,
+			wantFallback: VerdictPass,
+			wantReason:   "ok_content_threshold",
+		},
+		{
+			name: "short 2-row CSV on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://data.example.org/export.csv",
+				FinalURL:            "https://data.example.org/export.csv",
+				HTTPStatus:          200,
+				ContentType:         "text/csv; charset=utf-8",
+				BodyBytes:           44,
+				VisibleTextSample:   "id,name,price\n1,Widget,19.99\n2,Gadget,29.99",
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "valid JSON string response on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://api.example.org/v1/health",
+				FinalURL:            "https://api.example.org/v1/health",
+				HTTPStatus:          200,
+				ContentType:         "application/json",
+				BodyBytes:           9,
+				VisibleTextSample:   `"healthy"`,
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "thin_content_ambiguous",
+		},
+		{
+			name: "valid longer JSON string response on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://api.example.org/v1/status",
+				FinalURL:            "https://api.example.org/v1/status",
+				HTTPStatus:          200,
+				ContentType:         "application/json",
+				BodyBytes:           25,
+				VisibleTextSample:   `"service_status_ok_v2026"`,
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "live_unknown_borderline_ambiguous",
+		},
+		{
+			name: "short text/plain response on live test preserves pass fallback",
+			input: Input{
+				TargetURL:           "https://status.example.org/healthz.txt",
+				FinalURL:            "https://status.example.org/healthz.txt",
+				HTTPStatus:          200,
+				ContentType:         "text/plain",
+				BodyBytes:           17,
+				VisibleTextSample:   "status=ok\nv=1.2.3",
+				IsLiveUnknownDomain: true,
+			},
+			wantOutcome:  Tier1Ambiguous,
+			wantFallback: VerdictPass,
+			wantReason:   "thin_content_ambiguous",
+		},
 	}
 
 	for _, tc := range tests {
@@ -821,5 +1270,31 @@ func TestNormalizeHeadersDeterministicAcrossCaseDuplicates(t *testing.T) {
 		if norm["server"] != firstNorm["server"] || norm["cf-mitigated"] != firstNorm["cf-mitigated"] {
 			t.Fatalf("non-deterministic header normalization: got %+v, want %+v", norm, firstNorm)
 		}
+	}
+}
+
+func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.T) {
+	// Place a hard interstitial phrase after rune 650 (beyond the 500-rune DB sample cap,
+	// but well inside the 2000-rune Tier 1 inspection window).
+	prefix := strings.Repeat("Navigation menu header category item link. ", 16) // ~688 runes
+	text := prefix + "Sorry, we just need to make sure you're not a robot."
+
+	got := ClassifyTier1(Input{
+		TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+		FinalURL:          "https://www.amazon.com/dp/B09V3KXJPB",
+		HTTPStatus:        200,
+		Title:             "Amazon.com",
+		ContentType:       "text/html",
+		BodyBytes:         14000,
+		VisibleTextSample: text,
+	})
+	if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_amazon_interstitial" {
+		t.Fatalf("got (%q, %q), want (blocked, bot_wall_amazon_interstitial)", got.Outcome, got.Reason)
+	}
+	if n := utf8.RuneCountInString(got.SanitizedVisibleText); n > DefaultVisibleTextMaxRunes {
+		t.Fatalf("SanitizedVisibleText runes = %d, exceeds DefaultVisibleTextMaxRunes=%d", n, DefaultVisibleTextMaxRunes)
+	}
+	if got.UncappedRunes <= DefaultVisibleTextMaxRunes {
+		t.Fatalf("UncappedRunes = %d, want > %d", got.UncappedRunes, DefaultVisibleTextMaxRunes)
 	}
 }

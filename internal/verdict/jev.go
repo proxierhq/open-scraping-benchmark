@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -40,6 +41,7 @@ var (
 type JudgeDecision struct {
 	Verdict              Verdict
 	Confidence           *float64
+	HasConfidence        bool
 	IsBlockedOrChallenge *bool
 	Model                string
 	Reason               string
@@ -290,6 +292,7 @@ func (j *JevJudge) parseDecision(resp jevResponse) (JudgeDecision, error) {
 	return JudgeDecision{
 		Verdict:              choice,
 		Confidence:           confPtr,
+		HasConfidence:        confPtr != nil,
 		IsBlockedOrChallenge: blockedPtr,
 		Model:                j.model,
 		Reason:               "jev_classified_" + string(choice),
@@ -343,6 +346,10 @@ type jevState struct {
 	BodyBytes         int64             `json:"body_bytes"`
 	HeadersSubset     map[string]string `json:"headers_subset,omitempty"`
 	VisibleTextSample string            `json:"visible_text_sample,omitempty"`
+	VisibleTextChars  int               `json:"visible_text_chars"`
+	VisibleTextRatio  *float64          `json:"visible_text_ratio,omitempty"`
+	Tier1Reason       string            `json:"tier1_reason,omitempty"`
+	EvidenceQuality   string            `json:"evidence_quality,omitempty"`
 }
 
 type jevQuestion struct {
@@ -433,6 +440,20 @@ func buildJevRequest(model string, input Input, sanitizedText string) jevRequest
 		safeText = SanitizeVisibleText(input.VisibleTextSample, DefaultVisibleTextMaxRunes)
 	}
 
+	rawForCount := input.VisibleTextSample
+	if rawForCount == "" {
+		rawForCount = sanitizedText
+	}
+	visibleTextChars := utf8.RuneCountInString(SanitizeVisibleText(rawForCount, math.MaxInt))
+
+	var visibleTextRatio *float64
+	if input.BodyBytes > 0 {
+		ratio := math.Round((float64(visibleTextChars)/float64(input.BodyBytes))*1e6) / 1e6
+		visibleTextRatio = &ratio
+	}
+
+	_, evidenceQuality := resolveEvidenceQualities(input, visibleTextChars)
+
 	return jevRequest{
 		Model: model,
 		State: jevState{
@@ -444,20 +465,25 @@ func buildJevRequest(model string, input Input, sanitizedText string) jevRequest
 			BodyBytes:         input.BodyBytes,
 			HeadersSubset:     filterSafeHeaders(input.HeadersSubset),
 			VisibleTextSample: safeText,
+			VisibleTextChars:  visibleTextChars,
+			VisibleTextRatio:  visibleTextRatio,
+			Tier1Reason:       SanitizeVisibleText(input.Tier1Reason, 120),
+			EvidenceQuality:   string(evidenceQuality),
 		},
 		Questions: map[string]jevQuestion{
 			"verdict": {
-				Type:         "choice",
-				Instructions: "Classify the scrape attempt outcome from the page metadata and visible text sample.",
+				Type: "choice",
+				Instructions: "Classify the scrape attempt outcome from the page metadata, visible text sample, visible text count/ratio, Tier 1 reason, and screenshot evidence_quality. " +
+					"Classify button-click interstitials (e.g. 'continue shopping', 'verify device'), login/consent walls blocking main content, and unrendered/blank/empty-body shells (empty visible_text_sample or evidence_quality of degraded_blank/degraded_empty_body) as blocked, never pass.",
 				Criteria: map[string]string{
-					string(VerdictPass):    "Target page returned genuine expected content without an anti-bot block, CAPTCHA, or interstitial challenge.",
-					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot interstitial, access denial, or rate-limit wall.",
+					string(VerdictPass):    "Target page returned genuine, substantive expected content without an anti-bot block, CAPTCHA, button-click interstitial, blocking login/consent wall, or blank/empty-body shell.",
+					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot or button-click interstitial (e.g. 'continue shopping', 'verify device'), login/consent wall blocking main content, rate-limit wall, or returned an unrendered/blank/empty-body shell (empty visible_text_sample or degraded_blank/degraded_empty_body).",
 					string(VerdictError):   "Attempt failed due to transport failure, broken origin, 404/410 missing resource, or non-anti-bot server error.",
 				},
 			},
 			"is_blocked_or_challenge": {
 				Type:         "noul",
-				Instructions: "The response is an anti-bot block, WAF denial, CAPTCHA, or interstitial challenge page.",
+				Instructions: "The response is an anti-bot block, WAF denial, CAPTCHA, button-click interstitial, blocking login/consent wall, or unrendered blank/empty-body challenge shell.",
 			},
 		},
 	}

@@ -566,3 +566,105 @@ func TestJevJudgePruningNeverRestoresExhaustedPastDay(t *testing.T) {
 		t.Fatalf("rollback to pruned Jan 1 error = %v, want ErrDailyBudgetExceeded", err)
 	}
 }
+
+func TestBuildJevRequestExtendedStateAndTightenedCriteria(t *testing.T) {
+	longText := strings.Repeat("alpha beta gamma delta ", 40) // > 500 runes
+	req := buildJevRequest("jev-1.14.0", Input{
+		TargetURL:         "https://shop.example.com/item",
+		FinalURL:          "https://shop.example.com/item",
+		HTTPStatus:        200,
+		Title:             "Shop",
+		ContentType:       "text/html",
+		BodyBytes:         10000,
+		VisibleTextSample: longText,
+		Tier1Reason:       "low_text_ratio_ambiguous",
+		EvidenceQuality:   EvidenceDegradedSparse,
+	}, "")
+
+	if req.State.VisibleTextChars <= DefaultVisibleTextMaxRunes {
+		t.Fatalf("VisibleTextChars = %d, want uncapped count > %d", req.State.VisibleTextChars, DefaultVisibleTextMaxRunes)
+	}
+	if req.State.VisibleTextRatio == nil || *req.State.VisibleTextRatio <= 0 {
+		t.Fatalf("VisibleTextRatio = %v, want positive ratio when body_bytes > 0", req.State.VisibleTextRatio)
+	}
+	if req.State.Tier1Reason != "low_text_ratio_ambiguous" {
+		t.Errorf("Tier1Reason = %q, want low_text_ratio_ambiguous", req.State.Tier1Reason)
+	}
+	if req.State.EvidenceQuality != string(EvidenceDegradedSparse) {
+		t.Errorf("EvidenceQuality = %q, want %q", req.State.EvidenceQuality, EvidenceDegradedSparse)
+	}
+
+	verdictQ := req.Questions["verdict"]
+	blockedCriteria := strings.ToLower(verdictQ.Criteria[string(VerdictBlocked)])
+	for _, want := range []string{"continue shopping", "verify device", "login/consent", "degraded_blank", "degraded_empty_body"} {
+		if !strings.Contains(blockedCriteria, want) {
+			t.Errorf("Jev blocked criteria missing %q: %s", want, verdictQ.Criteria[string(VerdictBlocked)])
+		}
+	}
+
+	// Verify body_bytes == 0 omits visible_text_ratio and empty text sets visible_text_chars == 0.
+	emptyReq := buildJevRequest("jev-1.14.0", Input{
+		TargetURL:  "https://empty.example.com/",
+		HTTPStatus: 200,
+		BodyBytes:  0,
+	}, "")
+	if emptyReq.State.VisibleTextChars != 0 {
+		t.Errorf("empty VisibleTextChars = %d, want 0", emptyReq.State.VisibleTextChars)
+	}
+	if emptyReq.State.VisibleTextRatio != nil {
+		t.Errorf("empty VisibleTextRatio = %v, want nil when body_bytes == 0", emptyReq.State.VisibleTextRatio)
+	}
+	if emptyReq.State.EvidenceQuality != string(EvidenceNoScreenshot) {
+		t.Errorf("empty EvidenceQuality = %q, want %q", emptyReq.State.EvidenceQuality, EvidenceNoScreenshot)
+	}
+}
+
+func TestJevJudgeTracksExplicitZeroConfidence(t *testing.T) {
+	t.Run("explicit confidence 0.0 sets HasConfidence true", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"answers": {
+					"verdict": {"choice": "pass", "confidence": 0.0},
+					"is_blocked_or_challenge": {"noul": false}
+				}
+			}`))
+		}))
+		defer srv.Close()
+
+		judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewJevJudge: %v", err)
+		}
+		decision, err := judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Hello")
+		if err != nil {
+			t.Fatalf("Judge: %v", err)
+		}
+		if !decision.HasConfidence {
+			t.Fatal("HasConfidence = false, want true for explicit confidence 0.0")
+		}
+		if decision.Confidence == nil || *decision.Confidence != 0.0 {
+			t.Fatalf("Confidence = %v, want 0.0", decision.Confidence)
+		}
+	})
+
+	t.Run("omitted confidence leaves HasConfidence false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"verdict":{"choice":"pass"}}}`))
+		}))
+		defer srv.Close()
+
+		judge, err := NewJevJudge(JevConfig{APIKey: "ts_key", Model: "jev-1.14.0", BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewJevJudge: %v", err)
+		}
+		decision, err := judge.Judge(context.Background(), Input{TargetURL: "https://example.com", HTTPStatus: 200}, "Hello")
+		if err != nil {
+			t.Fatalf("Judge: %v", err)
+		}
+		if decision.HasConfidence || decision.Confidence != nil {
+			t.Fatalf("got (HasConfidence=%v, Confidence=%v), want (false, nil)", decision.HasConfidence, decision.Confidence)
+		}
+	})
+}

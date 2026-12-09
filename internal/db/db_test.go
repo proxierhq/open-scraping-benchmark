@@ -147,6 +147,29 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 		prevIdx = idx
 	}
 
+	raw0011, err := fs.ReadFile(migrations.FS, "0011_attempt_evidence_quality.sql")
+	if err != nil {
+		t.Fatalf("read 0011_attempt_evidence_quality.sql: %v", err)
+	}
+	sql0011 := string(raw0011)
+	for _, tok := range []string{
+		"ALTER TABLE bench.attempts",
+		"ADD COLUMN IF NOT EXISTS evidence_quality TEXT NOT NULL DEFAULT 'unknown'",
+		"'verified'",
+		"'degraded_blank'",
+		"'degraded_empty_body'",
+		"'degraded_sparse'",
+		"'text_missing'",
+		"'no_screenshot'",
+		"'decode_error'",
+		"CREATE INDEX IF NOT EXISTS idx_bench_attempts_evidence_mismatches",
+		"WHERE verdict = 'pass'",
+	} {
+		if !strings.Contains(sql0011, tok) {
+			t.Errorf("0011_attempt_evidence_quality.sql missing expected token %q", tok)
+		}
+	}
+
 	for _, name := range files {
 		content, readErr := fs.ReadFile(migrations.FS, name)
 		if readErr != nil {
@@ -280,6 +303,44 @@ func TestAdminModelsJSONFields(t *testing.T) {
 	} {
 		if !strings.Contains(string(rawFlag), want) {
 			t.Errorf("AdminFlagItem JSON missing %s: %s", want, string(rawFlag))
+		}
+	}
+
+	conf := 0.82
+	reason := "ok_content_threshold"
+	title := "Amazon.com"
+	vis := "Click the button below"
+	shot := "/api/v1/screenshots/0123456789abcdef0123456789abcdef.webp"
+	mismatch := AdminEvidenceMismatchItem{
+		AttemptID:         99,
+		RunID:             "11111111-1111-1111-1111-111111111111",
+		ContenderSlug:     "playwright",
+		Domain:            "amazon.com",
+		TargetURL:         "https://www.amazon.com/dp/B09V3KXJPB",
+		Verdict:           "pass",
+		VerdictSource:     "tier1",
+		VerdictReason:     &reason,
+		Confidence:        &conf,
+		EvidenceQuality:   "degraded_empty_body",
+		Title:             &title,
+		VisibleTextSample: &vis,
+		ScreenshotURL:     &shot,
+	}
+	rawMismatch, err := json.Marshal(mismatch)
+	if err != nil {
+		t.Fatalf("marshal AdminEvidenceMismatchItem: %v", err)
+	}
+	for _, want := range []string{
+		`"attempt_id":99`,
+		`"run_id":"11111111-1111-1111-1111-111111111111"`,
+		`"contender_slug":"playwright"`,
+		`"domain":"amazon.com"`,
+		`"evidence_quality":"degraded_empty_body"`,
+		`"visible_text_sample":"Click the button below"`,
+		`"screenshot_url":"/api/v1/screenshots/0123456789abcdef0123456789abcdef.webp"`,
+	} {
+		if !strings.Contains(string(rawMismatch), want) {
+			t.Errorf("AdminEvidenceMismatchItem JSON missing %s: %s", want, string(rawMismatch))
 		}
 	}
 }

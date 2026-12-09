@@ -550,7 +550,7 @@ func TestRunnerIdempotentResumeOnRetryProducesZeroDuplicatesAndExactRollups(t *t
 			Title:             "Valid Page Title",
 			ContentType:       "text/html",
 			BodyBytes:         18000,
-			VisibleTextSample: "Rich article content across multiple paragraphs verifying a genuine page load.",
+			VisibleTextSample: strings.Repeat("Rich article content across multiple paragraphs verifying a genuine page load. ", 4),
 			TimingMS:          100,
 			PeakMemoryMB:      &mem,
 			MemoryScope:       "container_cgroup",
@@ -2488,5 +2488,167 @@ func TestRunnerPolicySkippedRetryDoesNotStampOldAttemptsWithNewVersion(t *testin
 	}
 	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion != nil {
 		t.Fatalf("rollup installed_version = %+v, want nil when retry dispatched zero scrapes", store.rollups[runID])
+	}
+}
+
+// makeSolidWhiteVP8LWebP builds a valid lossless VP8L WebP image (40x40 pure white)
+// that both passes blobstore.IsValidWebP and decodes cleanly via golang.org/x/image/webp.
+func makeSolidWhiteVP8LWebP() []byte {
+	var (
+		buf  []byte
+		cur  uint64
+		bits uint
+	)
+	writeBits := func(val uint64, n uint) {
+		cur |= (val & ((uint64(1) << n) - 1)) << bits
+		bits += n
+		for bits >= 8 {
+			buf = append(buf, byte(cur&0xff))
+			cur >>= 8
+			bits -= 8
+		}
+	}
+	writeSingleSym := func(sym uint8) {
+		writeBits(1, 1) // is_simple = 1
+		writeBits(0, 1) // 1 symbol
+		writeBits(1, 1) // 8-bit symbol
+		writeBits(uint64(sym), 8)
+	}
+	writeBits(0x2f, 8)  // VP8L signature
+	writeBits(39, 14)   // width - 1 = 39 (40px)
+	writeBits(39, 14)   // height - 1 = 39 (40px)
+	writeBits(0, 1)     // alpha_is_used = 0
+	writeBits(0, 3)     // version = 0
+	writeBits(0, 1)     // no transforms
+	writeBits(0, 1)     // no color cache
+	writeBits(0, 1)     // no meta Huffman codes
+	writeSingleSym(255) // Green = 255
+	writeSingleSym(255) // Red = 255
+	writeSingleSym(255) // Blue = 255
+	writeSingleSym(255) // Alpha = 255
+	writeSingleSym(0)   // Distance = 0
+	if bits > 0 {
+		buf = append(buf, byte(cur&0xff))
+	}
+	pad := len(buf) & 1
+	chunkLen := 8 + len(buf) + pad
+	out := make([]byte, 12+chunkLen)
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(4+chunkLen))
+	copy(out[8:12], "WEBP")
+	copy(out[12:16], "VP8L")
+	binary.LittleEndian.PutUint32(out[16:20], uint32(len(buf)))
+	copy(out[20:20+len(buf)], buf)
+	return out
+}
+
+func TestRunnerEvaluatesScreenshotSanityAndPersistsEvidenceQuality(t *testing.T) {
+	blankWebPB64 := base64.StdEncoding.EncodeToString(makeSolidWhiteVP8LWebP())
+	richText := strings.Repeat("Product listing specifications, customer ratings, and stock availability details. ", 5)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			return
+		}
+		var req adapter.ScrapeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		resp := adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          req.URL,
+			Title:             "Storefront Page",
+			ContentType:       "text/html",
+			BodyBytes:         32000,
+			VisibleTextSample: richText,
+			TimingMS:          220,
+			MemoryScope:       "container_cgroup",
+		}
+		if req.CaptureScreenshot {
+			resp.ScreenshotWebPB64 = blankWebPB64
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	blobStore, err := blobstore.NewLocalNVMeStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalNVMeStore: %v", err)
+	}
+	defer blobStore.Close()
+
+	store := newMemRunStore()
+	runID := "99999999-9999-4999-8999-999999999999"
+	targetURL := "https://shop.example.com/item"
+	normHost := "shop.example.com"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "EU (London)",
+		JudgeMode:      "none",
+		TargetURL:      &targetURL,
+		NormalizedHost: &normHost,
+		RosterSlugs:    []string{"curl-cffi", "playwright"},
+	}
+	store.contenders = []db.Contender{
+		{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", SupportsScreenshots: false, Enabled: true, LiveTestEnabled: true},
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", SupportsScreenshots: true, Enabled: true, LiveTestEnabled: true},
+	}
+
+	hub := NewEventHub()
+	evCh, unsub := hub.Subscribe(runID)
+	defer unsub()
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL:    func(db.Contender) string { return srv.URL },
+		VerdictEngine: verdict.NewEngine(nil),
+		Blobs:         blobStore,
+		Events:        hub,
+		RunnerMode:    "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+
+	bySlug := make(map[string]db.Attempt)
+	for _, a := range store.attempts {
+		bySlug[a.ContenderSlug] = a
+	}
+
+	if a := bySlug["curl-cffi"]; a.Verdict != "pass" || a.EvidenceQuality != string(verdict.EvidenceNoScreenshot) {
+		t.Errorf("curl-cffi attempt = (verdict=%q, eq=%q), want (pass, no_screenshot)", a.Verdict, a.EvidenceQuality)
+	}
+	if a := bySlug["playwright"]; a.Verdict != "blocked" || a.VerdictReason != "screenshot_blank_ambiguous" || a.EvidenceQuality != string(verdict.EvidenceDegradedBlank) || a.ScreenshotID == nil {
+		t.Errorf("playwright attempt = (verdict=%q, reason=%q, eq=%q, shot=%v), want (blocked, screenshot_blank_ambiguous, degraded_blank, non-nil)",
+			a.Verdict, a.VerdictReason, a.EvidenceQuality, a.ScreenshotID)
+	}
+
+	// Verify SSE events also carry evidence_quality.
+	seenEQ := make(map[string]string)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type == EventTypeAttempt && ev.Attempt != nil {
+				seenEQ[ev.Attempt.ContenderSlug] = ev.Attempt.EvidenceQuality
+			}
+			if ev.Type == EventTypeDone {
+				goto done
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SSE done event")
+		}
+	}
+done:
+	if seenEQ["curl-cffi"] != string(verdict.EvidenceNoScreenshot) {
+		t.Errorf("SSE curl-cffi evidence_quality = %q, want no_screenshot", seenEQ["curl-cffi"])
+	}
+	if seenEQ["playwright"] != string(verdict.EvidenceDegradedBlank) {
+		t.Errorf("SSE playwright evidence_quality = %q, want degraded_blank", seenEQ["playwright"])
 	}
 }

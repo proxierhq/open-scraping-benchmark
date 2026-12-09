@@ -53,6 +53,9 @@ type Input struct {
 	ErrorKind           string
 	ErrorMessage        string
 	IsLiveUnknownDomain bool
+	ScreenshotBytes     []byte
+	EvidenceQuality     EvidenceQuality
+	Tier1Reason         string
 }
 
 // Tier1Result holds the deterministic Tier 1 classification and its deterministic
@@ -62,6 +65,7 @@ type Tier1Result struct {
 	FallbackVerdict      Verdict
 	Reason               string
 	SanitizedVisibleText string
+	UncappedRunes        int
 }
 
 // Result is the final output of the hybrid verdict engine.
@@ -69,10 +73,11 @@ type Tier1Result struct {
 // never leaked on public API responses; persistence layers store it explicitly in
 // `bench.attempts.visible_text_sample` for internal/admin review only.
 type Result struct {
-	Verdict              Verdict       `json:"verdict"`
-	Reason               string        `json:"verdict_reason"`
-	Source               VerdictSource `json:"verdict_source"`
-	JudgeModel           *string       `json:"judge_model,omitempty"`
-	Confidence           *float64      `json:"confidence,omitempty"`
-	SanitizedVisibleText string        `json:"-"`
+	Verdict              Verdict         `json:"verdict"`
+	Reason               string          `json:"verdict_reason"`
+	Source               VerdictSource   `json:"verdict_source"`
+	EvidenceQuality      EvidenceQuality `json:"evidence_quality,omitempty"`
+	JudgeModel           *string         `json:"judge_model,omitempty"`
+	Confidence           *float64        `json:"confidence,omitempty"`
+	SanitizedVisibleText string          `json:"-"`
 }

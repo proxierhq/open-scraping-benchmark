@@ -484,3 +484,41 @@ func (s *server) handleAdminPatchFlag(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
+
+func (s *server) handleAdminListEvidenceMismatches(w http.ResponseWriter, r *http.Request) {
+	if s.opts.BenchStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "benchmark store unavailable")
+		return
+	}
+	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if runID != "" && !db.IsValidUUID(runID) {
+		writeError(w, http.StatusBadRequest, "invalid run_id")
+		return
+	}
+	limit := 100
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > 500 {
+			writeError(w, http.StatusBadRequest, "limit must be between 1 and 500")
+			return
+		}
+		limit = parsed
+	}
+
+	items, err := s.opts.BenchStore.ListEvidenceMismatchesForAdmin(r.Context(), runID, limit)
+	if err != nil {
+		if errors.Is(err, db.ErrInvalidInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to list evidence mismatches")
+		return
+	}
+	if items == nil {
+		items = []db.AdminEvidenceMismatchItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":      len(items),
+		"mismatches": items,
+	})
+}

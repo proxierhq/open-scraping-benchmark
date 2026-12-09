@@ -17,10 +17,31 @@ func NewEngine(judge SemanticJudge) *Engine {
 	return &Engine{judge: judge}
 }
 
+const (
+	minJevSoftWallConfirmConfidence = 0.55
+)
+
 // Evaluate classifies a scrape attempt and always returns a valid Result without
 // failing the scrape attempt.
 func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	t1 := ClassifyTier1(input)
+	visualQuality, evidenceQuality := resolveEvidenceQualities(input, t1.UncappedRunes)
+
+	// Downgrade Tier 1 pass or ambiguous fallback to blocked when visual screenshot
+	// sanity detects a blank canvas or empty-body shell so Tier 2 can review (and
+	// fallback or pure Tier 1 mode always blocks).
+	if (t1.Outcome == Tier1Pass || t1.Outcome == Tier1Ambiguous) && evidenceQuality.IsBlankOrEmptyBody() {
+		wasPass := t1.Outcome == Tier1Pass || t1.FallbackVerdict == VerdictPass
+		t1.Outcome = Tier1Ambiguous
+		t1.FallbackVerdict = VerdictBlocked
+		if wasPass {
+			if evidenceQuality == EvidenceDegradedBlank {
+				t1.Reason = "screenshot_blank_ambiguous"
+			} else {
+				t1.Reason = "screenshot_empty_body_ambiguous"
+			}
+		}
+	}
 
 	// Clear Tier 1 decisions never invoke Tier 2.
 	if t1.Outcome != Tier1Ambiguous {
@@ -28,6 +49,7 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 			Verdict:              t1.FallbackVerdict,
 			Reason:               t1.Reason,
 			Source:               SourceTier1,
+			EvidenceQuality:      evidenceQuality,
 			SanitizedVisibleText: t1.SanitizedVisibleText,
 		}
 	}
@@ -38,24 +60,61 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 			Verdict:              t1.FallbackVerdict,
 			Reason:               t1.Reason,
 			Source:               SourceTier1,
+			EvidenceQuality:      evidenceQuality,
 			SanitizedVisibleText: t1.SanitizedVisibleText,
 		}
 	}
 
-	// Escalate ambiguous attempts to Tier 2 SemanticJudge.
-	decision, err := e.judge.Judge(ctx, input, t1.SanitizedVisibleText)
+	// Escalate ambiguous attempts to Tier 2 SemanticJudge with Tier 1 context and
+	// precomputed evidence_quality (avoiding redundant screenshot re-decoding).
+	judgeInput := input
+	judgeInput.Tier1Reason = t1.Reason
+	judgeInput.EvidenceQuality = evidenceQuality
+
+	decision, err := e.judge.Judge(ctx, judgeInput, t1.SanitizedVisibleText)
 	if err != nil || !decision.Verdict.Valid() {
 		return Result{
 			Verdict:              t1.FallbackVerdict,
 			Reason:               t1.Reason,
 			Source:               SourceTier1Fallback,
+			EvidenceQuality:      evidenceQuality,
 			SanitizedVisibleText: t1.SanitizedVisibleText,
 		}
 	}
 
+	finalVerdict := decision.Verdict
 	reason := decision.Reason
 	if reason == "" {
-		reason = "jev_classified_" + string(decision.Verdict)
+		reason = "jev_classified_" + string(finalVerdict)
+	}
+
+	// Enforce hard evidence & consistency guards on Tier 2 pass verdicts.
+	hasConf := decision.HasConfidence || decision.Confidence != nil
+	confVal := 0.0
+	if decision.Confidence != nil {
+		confVal = *decision.Confidence
+	}
+	if finalVerdict == VerdictPass {
+		isChallengeFlag := decision.IsBlockedOrChallenge != nil && *decision.IsBlockedOrChallenge
+
+		switch {
+		case evidenceQuality == EvidenceDegradedBlank:
+			finalVerdict = VerdictBlocked
+			reason = "evidence_blank_downgraded"
+		case evidenceQuality == EvidenceDegradedEmptyBody:
+			finalVerdict = VerdictBlocked
+			reason = "evidence_empty_body_downgraded"
+		case isChallengeFlag:
+			finalVerdict = VerdictBlocked
+			reason = "jev_challenge_flag_override"
+		case t1.UncappedRunes == 0 && visualQuality != EvidenceVerified:
+			// Empty visible text cannot pass unless the screenshot itself was visually verified.
+			finalVerdict = VerdictBlocked
+			reason = "jev_empty_shell_override"
+		case hasConf && confVal < minJevSoftWallConfirmConfidence && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
+			finalVerdict = VerdictBlocked
+			reason = "jev_low_confidence_override"
+		}
 	}
 
 	var modelPtr *string
@@ -68,14 +127,41 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	if decision.Confidence != nil {
 		c := *decision.Confidence
 		confPtr = &c
+	} else if decision.HasConfidence {
+		c := 0.0
+		confPtr = &c
 	}
 
 	return Result{
-		Verdict:              decision.Verdict,
+		Verdict:              finalVerdict,
 		Reason:               reason,
 		Source:               SourceTier2Jev,
+		EvidenceQuality:      evidenceQuality,
 		JudgeModel:           modelPtr,
 		Confidence:           confPtr,
 		SanitizedVisibleText: t1.SanitizedVisibleText,
+	}
+}
+
+func isSoftThinOrDegradedEvidence(tier1Reason string, uncappedRunes int, eq EvidenceQuality) bool {
+	if uncappedRunes < minHTMLPassRunes || eq.IsMismatch() {
+		return true
+	}
+	switch tier1Reason {
+	case "http_200_soft_block_ambiguous",
+		"http_403_ambiguous",
+		"unknown_status_block_signals",
+		"thin_content_ambiguous",
+		"unknown_status_thin_html_ambiguous",
+		"empty_body_ambiguous",
+		"empty_structured_text_ambiguous",
+		"low_text_ratio_ambiguous",
+		"missing_title_small_body_ambiguous",
+		"small_body_ambiguous",
+		"screenshot_blank_ambiguous",
+		"screenshot_empty_body_ambiguous":
+		return true
+	default:
+		return false
 	}
 }

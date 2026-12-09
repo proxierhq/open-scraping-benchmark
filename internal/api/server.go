@@ -82,6 +82,7 @@ type BenchStore interface {
 	CreateFlagAndPinScreenshot(ctx context.Context, attemptID int64, reason string, note *string) (*db.FlaggedVerdict, error)
 	ListFlagsForAdmin(ctx context.Context, status string, limit int) ([]db.AdminFlagItem, error)
 	ResolveFlag(ctx context.Context, flagID int64, input db.ResolveFlagInput) (*db.AdminFlagItem, error)
+	ListEvidenceMismatchesForAdmin(ctx context.Context, runID string, limit int) ([]db.AdminEvidenceMismatchItem, error)
 
 	ListContenders(ctx context.Context, enabledOnly bool) ([]db.Contender, error)
 	UpdateContender(ctx context.Context, slug string, patch db.ContenderPatch) (*db.Contender, error)
@@ -226,6 +227,7 @@ func NewHandler(opts ServerOptions) http.Handler {
 	handleInternal("POST /internal/v1/runs/daily", s.handleAdminTriggerDailyRun)
 	handleInternal("GET /internal/v1/flags", s.handleAdminListFlags)
 	handleInternal("PATCH /internal/v1/flags/{id}", s.handleAdminPatchFlag)
+	handleInternal("GET /internal/v1/evidence-mismatches", s.handleAdminListEvidenceMismatches)
 
 	return mux
 }
