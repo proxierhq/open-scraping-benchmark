@@ -31,7 +31,6 @@ use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
-use scraper::{Html, Node};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
@@ -76,7 +75,10 @@ const ALLOWED_HEADERS: &[&str] = &[
 ];
 
 const ALLOWED_HEADER_PREFIXES: &[&str] = &["x-kpsdk-"];
-const IGNORED_HTML_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg"];
+const IGNORED_RAW_HTML_TAGS: &[&str] = &["script", "style"];
+const IGNORED_NESTED_HTML_TAGS: &[&str] = &["noscript", "template", "svg"];
+const DEADLINE_CHECK_STRIDE_BYTES: usize = 4_096;
+const DECODE_CHUNK_BYTES: usize = 64 * 1024;
 
 static URL_CREDENTIALS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)((?:https?|socks[45][ah]?)://)([^/\s@]+)@")
@@ -220,6 +222,94 @@ fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(parsed.to_string()))
 }
 
+fn collect_proxy_secret_bytes(proxy_url: &str) -> Vec<Vec<u8>> {
+    let cleaned_proxy = proxy_url.trim();
+    if cleaned_proxy.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut add_raw = |raw: &str| {
+        if raw.is_empty() {
+            return;
+        }
+        candidates.insert(raw.as_bytes().to_vec());
+        let decoded_bytes: Vec<u8> = percent_decode_str(raw).collect();
+        if !decoded_bytes.is_empty() {
+            candidates.insert(decoded_bytes.clone());
+        }
+        let decoded_str = String::from_utf8_lossy(&decoded_bytes);
+        if !decoded_str.is_empty() {
+            candidates.insert(decoded_str.as_bytes().to_vec());
+            let collapsed = collapse_whitespace(&decoded_str);
+            if !collapsed.is_empty() {
+                candidates.insert(collapsed.into_bytes());
+            }
+        }
+    };
+
+    if let Some((_, after_scheme)) = cleaned_proxy.split_once("://") {
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            add_raw(userinfo);
+            if let Some((raw_u, raw_p)) = userinfo.split_once(':') {
+                add_raw(raw_u);
+                add_raw(raw_p);
+            }
+        }
+    }
+
+    if let Ok(parsed) = Url::parse(cleaned_proxy) {
+        add_raw(parsed.username());
+        if let Some(pass) = parsed.password() {
+            add_raw(pass);
+        }
+    }
+
+    let mut ordered: Vec<Vec<u8>> = candidates
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered
+}
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if i + needle.len() <= haystack.len() && &haystack[i..i + needle.len()] == needle {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn scrub_proxy_credentials_bytes(raw: &[u8], proxy_url: &str) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut scrubbed = raw.to_vec();
+    let cleaned_proxy = proxy_url.trim();
+    if !cleaned_proxy.is_empty() {
+        let safe_proxy = URL_CREDENTIALS_RE
+            .replace_all(cleaned_proxy, "${1}<redacted>@")
+            .into_owned();
+        scrubbed = replace_bytes(&scrubbed, cleaned_proxy.as_bytes(), safe_proxy.as_bytes());
+        for secret in collect_proxy_secret_bytes(cleaned_proxy) {
+            scrubbed = replace_bytes(&scrubbed, &secret, b"<redacted>");
+        }
+    }
+    scrubbed
+}
+
 fn scrub_proxy_credentials(text: &str, proxy_url: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -240,7 +330,6 @@ fn scrub_proxy_credentials(text: &str, proxy_url: &str) -> String {
     scrubbed = scrubbed.replace(cleaned_proxy, &safe_proxy);
 
     let mut candidates: BTreeSet<String> = BTreeSet::new();
-
     let mut add_secret = |val: String| {
         if !val.is_empty() {
             let collapsed = collapse_whitespace(&val);
@@ -303,15 +392,11 @@ fn filter_headers_subset(headers: &HeaderMap, proxy_url: &str) -> BTreeMap<Strin
         if !is_allowed_header(&key) {
             continue;
         }
-        let raw_str = match raw_val.to_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => raw_val
-                .as_bytes()
-                .iter()
-                .map(|&b| char::from(b))
-                .collect::<String>(),
-        };
-        // Scrub proxy credentials BEFORE collapsing whitespace so secrets
+        // Scrub raw header bytes FIRST so percent-encoded non-ASCII or raw byte
+        // proxy credentials are redacted before any UTF-8/character conversion.
+        let scrubbed_bytes = scrub_proxy_credentials_bytes(raw_val.as_bytes(), proxy_url);
+        let raw_str = String::from_utf8_lossy(&scrubbed_bytes);
+        // Scrub string credentials BEFORE collapsing whitespace so secrets
         // containing consecutive spaces cannot survive in normalized form.
         let scrubbed_raw = scrub_proxy_credentials(&raw_str, proxy_url);
         let collapsed = collapse_whitespace(&scrubbed_raw);
@@ -336,96 +421,401 @@ fn filter_headers_subset(headers: &HeaderMap, proxy_url: &str) -> BTreeMap<Strin
     subset
 }
 
-fn decode_body_text(raw: &[u8], content_type: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeadlineExceeded;
+
+fn decode_body_text_with_deadline(
+    raw: &[u8],
+    content_type: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, DeadlineExceeded> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(DeadlineExceeded);
     }
-    if !content_type.is_empty() {
-        if let Ok(parsed_mime) = content_type.parse::<mime::Mime>() {
-            if let Some(charset) = parsed_mime.get_param(mime::CHARSET) {
-                if let Some(enc) = Encoding::for_label(charset.as_str().as_bytes()) {
-                    let (decoded, _, _) = enc.decode(raw);
-                    return decoded.into_owned();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+
+    let encoding = if !content_type.is_empty() {
+        content_type
+            .parse::<mime::Mime>()
+            .ok()
+            .and_then(|m| {
+                m.get_param(mime::CHARSET)
+                    .and_then(|c| Encoding::for_label(c.as_str().as_bytes()))
+            })
+            .unwrap_or(encoding_rs::UTF_8)
+    } else {
+        encoding_rs::UTF_8
+    };
+
+    let mut decoder = encoding.new_decoder();
+    let mut out = String::with_capacity(raw.len().min(MAX_RESPONSE_BODY_BYTES));
+    let mut offset = 0;
+
+    while offset < raw.len() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DeadlineExceeded);
+        }
+        let end = (offset + DECODE_CHUNK_BYTES).min(raw.len());
+        let last = end == raw.len();
+        let chunk = &raw[offset..end];
+        let mut chunk_pos = 0;
+        loop {
+            let needed = decoder
+                .max_utf8_buffer_length(chunk.len() - chunk_pos)
+                .unwrap_or(4096)
+                .max(16);
+            out.reserve(needed);
+            let (result, read, _) = decoder.decode_to_string(&chunk[chunk_pos..], &mut out, last);
+            chunk_pos += read;
+            match result {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(DeadlineExceeded);
+                    }
                 }
             }
         }
+        offset = end;
     }
-    String::from_utf8_lossy(raw).into_owned()
+
+    Ok(out)
 }
 
-fn extract_html_metadata(html_text: &str, max_text_chars: usize) -> (String, String) {
-    if html_text.is_empty() {
-        return (String::new(), String::new());
+fn decode_html_entity(entity: &str) -> Option<char> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(code);
     }
+    if let Some(dec) = entity.strip_prefix('#') {
+        let code = dec.parse::<u32>().ok()?;
+        return char::from_u32(code);
+    }
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        "ndash" => Some('\u{2013}'),
+        "mdash" => Some('\u{2014}'),
+        "lsquo" => Some('\u{2018}'),
+        "rsquo" => Some('\u{2019}'),
+        "ldquo" => Some('\u{201C}'),
+        "rdquo" => Some('\u{201D}'),
+        "hellip" => Some('\u{2026}'),
+        "bull" => Some('\u{2022}'),
+        "middot" => Some('\u{00B7}'),
+        "copy" => Some('\u{00A9}'),
+        "reg" => Some('\u{00AE}'),
+        "trade" => Some('\u{2122}'),
+        "euro" => Some('\u{20AC}'),
+        "pound" => Some('\u{00A3}'),
+        "yen" => Some('\u{00A5}'),
+        "laquo" => Some('\u{00AB}'),
+        "raquo" => Some('\u{00BB}'),
+        "times" => Some('\u{00D7}'),
+        "divide" => Some('\u{00F7}'),
+        "plusmn" => Some('\u{00B1}'),
+        "deg" => Some('\u{00B0}'),
+        _ => None,
+    }
+}
+
+fn unescape_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let max_end = (i + 16).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + rel_semi];
+                if let Some(ch) = decode_html_entity(entity) {
+                    out.push(ch);
+                    i += rel_semi + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_closing_raw_tag(
+    bytes: &[u8],
+    start: usize,
+    tag: &str,
+    deadline: tokio::time::Instant,
+) -> Result<usize, DeadlineExceeded> {
+    let tag_bytes = tag.as_bytes();
+    let mut i = start;
+    let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
+    while i + 2 + tag_bytes.len() <= bytes.len() {
+        if i >= next_check {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DeadlineExceeded);
+            }
+            next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+        }
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let after = i + 2 + tag_bytes.len();
+            if after == bytes.len()
+                || bytes[after] == b'>'
+                || bytes[after] == b'/'
+                || bytes[after].is_ascii_whitespace()
+            {
+                let mut end = after;
+                while end < bytes.len() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                return Ok(if end < bytes.len() { end + 1 } else { bytes.len() });
+            }
+        }
+        i += 1;
+    }
+    Ok(bytes.len())
+}
+
+fn find_tag_end(
+    bytes: &[u8],
+    start: usize,
+    deadline: tokio::time::Instant,
+) -> Result<usize, DeadlineExceeded> {
+    let mut i = start;
+    let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if i >= next_check {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DeadlineExceeded);
+            }
+            next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+        }
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Ok(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    Ok(bytes.len())
+}
+
+fn find_comment_end(
+    bytes: &[u8],
+    start: usize,
+    deadline: tokio::time::Instant,
+) -> Result<usize, DeadlineExceeded> {
+    let mut i = start;
+    let mut next_check = start + DEADLINE_CHECK_STRIDE_BYTES;
+    while i + 2 < bytes.len() {
+        if i >= next_check {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DeadlineExceeded);
+            }
+            next_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+        }
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2] == b'>' {
+            return Ok(i + 3);
+        }
+        i += 1;
+    }
+    Ok(bytes.len())
+}
+
+/// Streaming, O(1)-stack, deadline-checked HTML `<title>` and visible text extractor.
+/// Runs synchronously on the attempt's own task so parsing can NEVER outlive the
+/// scrape deadline or overlap with the next request after returning.
+fn extract_html_metadata_with_deadline(
+    html_text: &str,
+    max_text_chars: usize,
+    deadline: tokio::time::Instant,
+) -> Result<(String, String), DeadlineExceeded> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(DeadlineExceeded);
+    }
+    if html_text.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+
     let max_chars = max_text_chars.max(1);
-    let document = Html::parse_document(html_text);
+    let title_budget = MAX_TITLE_CHARS * 4;
+    let text_budget = max_chars * 4;
+    let bytes = html_text.as_bytes();
+    let len = bytes.len();
 
-    let mut title_parts: Vec<String> = Vec::new();
-    let mut title_len: usize = 0;
+    let mut title_raw = String::new();
+    let mut text_raw = String::new();
     let mut saw_title = false;
-    let mut text_parts: Vec<String> = Vec::new();
-    let mut text_len: usize = 0;
+    let mut in_title = false;
+    let mut ignored_depth: usize = 0;
 
-    // Iterative DFS traversal avoids stack overflow on adversarially nested HTML.
-    let mut stack: Vec<(ego_tree::NodeRef<'_, Node>, usize, bool)> =
-        vec![(document.tree.root(), 0, false)];
+    let mut i: usize = 0;
+    let mut next_deadline_check: usize = DEADLINE_CHECK_STRIDE_BYTES;
 
-    while let Some((node, ignored_depth, in_title)) = stack.pop() {
-        if saw_title && !in_title && text_len >= max_chars * 2 {
+    while i < len {
+        if i >= next_deadline_check {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DeadlineExceeded);
+            }
+            next_deadline_check = i + DEADLINE_CHECK_STRIDE_BYTES;
+        }
+        if saw_title && !in_title && text_raw.len() >= text_budget {
             break;
         }
-        match node.value() {
-            Node::Element(el) => {
-                let tag = el.name().to_ascii_lowercase();
-                let next_ignored = if IGNORED_HTML_TAGS.contains(&tag.as_str()) {
-                    ignored_depth + 1
-                } else {
-                    ignored_depth
-                };
-                if next_ignored > 0 {
-                    continue;
-                }
-                let next_in_title = if tag == "title" {
-                    saw_title = true;
-                    true
-                } else {
-                    in_title
-                };
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
-                    stack.push((child, next_ignored, next_in_title));
-                }
+
+        if bytes[i] == b'<' {
+            // HTML comment: <!-- ... -->
+            if bytes[i..].starts_with(b"<!--") {
+                i = find_comment_end(bytes, i + 4, deadline)?;
+                continue;
             }
-            Node::Text(text) => {
-                if ignored_depth > 0 {
-                    continue;
-                }
-                let s: &str = text.as_ref();
-                if s.is_empty() {
-                    continue;
-                }
-                if in_title {
-                    if title_len < MAX_TITLE_CHARS * 2 {
-                        title_len += s.chars().count();
-                        title_parts.push(s.to_string());
+            // Declaration or processing instruction: <!...> or <?...>
+            if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
+                i = find_tag_end(bytes, i + 2, deadline)?;
+                continue;
+            }
+
+            let is_end = i + 1 < len && bytes[i + 1] == b'/';
+            let name_start = if is_end { i + 2 } else { i + 1 };
+            let mut name_end = name_start;
+            while name_end < len
+                && (bytes[name_end].is_ascii_alphanumeric()
+                    || bytes[name_end] == b'-'
+                    || bytes[name_end] == b':')
+            {
+                name_end += 1;
+            }
+
+            // Stray '<' not starting a tag name -> treat as text.
+            if name_end == name_start {
+                if ignored_depth == 0 {
+                    if in_title {
+                        if title_raw.len() < title_budget {
+                            title_raw.push('<');
+                        }
+                    } else if text_raw.len() < text_budget {
+                        text_raw.push('<');
                     }
-                } else if text_len < max_chars * 2 {
-                    text_len += s.chars().count();
-                    text_parts.push(s.to_string());
                 }
+                i += 1;
+                continue;
             }
-            _ => {
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
-                    stack.push((child, ignored_depth, in_title));
+
+            let tag_name = html_text[name_start..name_end].to_ascii_lowercase();
+            let tag_end = find_tag_end(bytes, name_end, deadline)?;
+            let self_closing = !is_end
+                && tag_end >= 2
+                && bytes[tag_end - 1] == b'>'
+                && bytes[tag_end - 2] == b'/';
+
+            if !is_end {
+                if !self_closing && IGNORED_RAW_HTML_TAGS.contains(&tag_name.as_str()) {
+                    i = find_closing_raw_tag(bytes, tag_end, &tag_name, deadline)?;
+                    continue;
                 }
+                if !self_closing && IGNORED_NESTED_HTML_TAGS.contains(&tag_name.as_str()) {
+                    ignored_depth += 1;
+                } else if ignored_depth == 0 && !self_closing && tag_name == "title" {
+                    in_title = true;
+                    saw_title = true;
+                } else if ignored_depth == 0
+                    && !in_title
+                    && !text_raw.is_empty()
+                    && !text_raw.ends_with(' ')
+                    && text_raw.len() < text_budget
+                {
+                    text_raw.push(' ');
+                }
+            } else if IGNORED_NESTED_HTML_TAGS.contains(&tag_name.as_str()) {
+                ignored_depth = ignored_depth.saturating_sub(1);
+            } else if tag_name == "title" {
+                in_title = false;
+            } else if ignored_depth == 0
+                && !in_title
+                && !text_raw.is_empty()
+                && !text_raw.ends_with(' ')
+                && text_raw.len() < text_budget
+            {
+                text_raw.push(' ');
+            }
+
+            i = tag_end;
+            continue;
+        }
+
+        let next_lt = bytes[i..]
+            .iter()
+            .position(|&b| b == b'<')
+            .map(|rel| i + rel)
+            .unwrap_or(len);
+
+        if ignored_depth == 0 {
+            let chunk = &html_text[i..next_lt];
+            if in_title {
+                if title_raw.len() < title_budget {
+                    let remaining = title_budget - title_raw.len();
+                    let take = chunk
+                        .char_indices()
+                        .take_while(|&(idx, ch)| idx + ch.len_utf8() <= remaining)
+                        .last()
+                        .map(|(idx, ch)| idx + ch.len_utf8())
+                        .unwrap_or(0);
+                    title_raw.push_str(&chunk[..take]);
+                }
+            } else if text_raw.len() < text_budget {
+                let remaining = text_budget - text_raw.len();
+                let take = chunk
+                    .char_indices()
+                    .take_while(|&(idx, ch)| idx + ch.len_utf8() <= remaining)
+                    .last()
+                    .map(|(idx, ch)| idx + ch.len_utf8())
+                    .unwrap_or(0);
+                text_raw.push_str(&chunk[..take]);
             }
         }
+        i = next_lt;
     }
 
-    let title = truncate_chars(&collapse_whitespace(&title_parts.concat()), MAX_TITLE_CHARS);
-    let visible_text = truncate_chars(&collapse_whitespace(&text_parts.join(" ")), max_chars);
-    (title, visible_text)
+    if tokio::time::Instant::now() >= deadline {
+        return Err(DeadlineExceeded);
+    }
+
+    let title = truncate_chars(
+        &collapse_whitespace(&unescape_html_entities(&title_raw)),
+        MAX_TITLE_CHARS,
+    );
+    let visible_text = truncate_chars(
+        &collapse_whitespace(&unescape_html_entities(&text_raw)),
+        max_chars,
+    );
+    Ok((title, visible_text))
+}
+
+#[cfg(test)]
+fn extract_html_metadata(html_text: &str, max_text_chars: usize) -> (String, String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    extract_html_metadata_with_deadline(html_text, max_text_chars, deadline)
+        .expect("extract_html_metadata test helper should not time out")
 }
 
 fn read_cgroup_bytes(path: &Path) -> Option<u64> {
@@ -754,15 +1144,9 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
         }
 
         let body_bytes = body.len();
-        let ct_for_parse = content_type.clone();
-        let (title, visible_text_sample) = match tokio::task::spawn_blocking(move || {
-            let html_text = decode_body_text(&body, &ct_for_parse);
-            extract_html_metadata(&html_text, DEFAULT_VISIBLE_TEXT_CHARS)
-        })
-        .await
-        {
-            Ok(meta) => meta,
-            Err(err) => {
+        let html_text = match decode_body_text_with_deadline(&body, &content_type, deadline) {
+            Ok(text) => text,
+            Err(DeadlineExceeded) => {
                 return ScrapeOutcome {
                     http_status: 0,
                     final_url: scrub_proxy_credentials(target_url, proxy_url),
@@ -771,14 +1155,32 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                     body_bytes: 0,
                     visible_text_sample: String::new(),
                     headers_subset: BTreeMap::new(),
-                    error_kind: "scrape_error".to_string(),
-                    error_message: scrub_proxy_credentials(
-                        &format!("html metadata extraction failed: {err}"),
-                        proxy_url,
-                    ),
+                    error_kind: "timeout".to_string(),
+                    error_message: format!("wreq request timed out after {}ms", timeout.as_millis()),
                 };
             }
         };
+        let (title, visible_text_sample) =
+            match extract_html_metadata_with_deadline(&html_text, DEFAULT_VISIBLE_TEXT_CHARS, deadline)
+            {
+                Ok(meta) => meta,
+                Err(DeadlineExceeded) => {
+                    return ScrapeOutcome {
+                        http_status: 0,
+                        final_url: scrub_proxy_credentials(target_url, proxy_url),
+                        title: String::new(),
+                        content_type: String::new(),
+                        body_bytes: 0,
+                        visible_text_sample: String::new(),
+                        headers_subset: BTreeMap::new(),
+                        error_kind: "timeout".to_string(),
+                        error_message: format!(
+                            "wreq request timed out after {}ms",
+                            timeout.as_millis()
+                        ),
+                    };
+                }
+            };
 
         ScrapeOutcome {
             http_status: status,
@@ -1096,6 +1498,11 @@ mod tests {
             "server",
             "edge my  secret   pass node".parse().unwrap(),
         );
+        // Raw non-ASCII UTF-8 bytes matching percent-encoded proxy password "pässwörd"
+        headers.insert(
+            "x-iinfo",
+            wreq::header::HeaderValue::from_bytes(b"node p\xc3\xa4ssw\xc3\xb6rd edge").unwrap(),
+        );
 
         let subset = filter_headers_subset(
             &headers,
@@ -1119,6 +1526,43 @@ mod tests {
             !server.contains("secret") && !server.contains("pass"),
             "multi-space secret survived header normalization: {server}"
         );
+
+        // Verify percent-encoded non-ASCII UTF-8 password is redacted from raw header bytes.
+        let subset_non_ascii = filter_headers_subset(
+            &headers,
+            "http://alice:p%C3%A4ssw%C3%B6rd@proxy.local:8080",
+        );
+        let xiinfo = subset_non_ascii.get("x-iinfo").unwrap();
+        assert!(
+            !xiinfo.contains("pässwörd") && !xiinfo.contains("ssw") && xiinfo.contains("<redacted>"),
+            "non-ASCII password leaked in header: {xiinfo}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metadata_extraction_aborts_immediately_on_expired_deadline() {
+        let huge_html = format!(
+            "<html><body>{}<p>tail</p></body></html>",
+            "<div>".repeat(50_000)
+        );
+        let started = Instant::now();
+        let expired = tokio::time::Instant::now() - Duration::from_millis(1);
+        let res = extract_html_metadata_with_deadline(&huge_html, 4000, expired);
+        assert_eq!(res, Err(DeadlineExceeded));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "expired metadata parse should abort immediately"
+        );
+
+        // Also test deadline expiring mid-scan inside a large body on decode + parse.
+        let started_decode = Instant::now();
+        let decode_res = decode_body_text_with_deadline(
+            huge_html.as_bytes(),
+            "text/html; charset=utf-8",
+            expired,
+        );
+        assert_eq!(decode_res, Err(DeadlineExceeded));
+        assert!(started_decode.elapsed() < Duration::from_millis(50));
     }
 
     #[test]
