@@ -799,7 +799,35 @@ fn matches_any_tag(tag_name: &str, tags: &[&str]) -> bool {
     tags.iter().any(|&tag| tag_name.eq_ignore_ascii_case(tag))
 }
 
-/// Streaming, O(1)-stack, deadline-checked HTML `<title>` and visible text extractor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SvgIntegrationTag {
+    ForeignObject,
+    Desc,
+    Title,
+}
+
+impl SvgIntegrationTag {
+    fn from_tag_name(tag_name: &str) -> Option<Self> {
+        if tag_name.eq_ignore_ascii_case("foreignobject") {
+            Some(Self::ForeignObject)
+        } else if tag_name.eq_ignore_ascii_case("desc") {
+            Some(Self::Desc)
+        } else if tag_name.eq_ignore_ascii_case("title") {
+            Some(Self::Title)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IgnoredContext {
+    Svg,
+    SvgIntegration(SvgIntegrationTag),
+    Template,
+}
+
+/// Streaming, O(1)-call-stack, deadline-checked HTML `<title>` and visible text extractor.
 /// Runs synchronously on the attempt's own task so parsing can NEVER outlive the
 /// scrape deadline or overlap with the next request after returning.
 fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
@@ -820,8 +848,7 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
     let mut title = NormalizedCollector::new(MAX_TITLE_CHARS);
     let mut text = NormalizedCollector::new(max_text_chars);
     let mut saw_title = false;
-    let mut svg_depth: usize = 0;
-    let mut template_depth: usize = 0;
+    let mut ignored_stack: Vec<IgnoredContext> = Vec::new();
 
     let mut i: usize = 0;
     let mut next_deadline_check: usize = DEADLINE_CHECK_STRIDE_BYTES;
@@ -837,7 +864,8 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             break;
         }
 
-        let in_ignored = svg_depth > 0 || template_depth > 0;
+        let in_ignored = !ignored_stack.is_empty();
+        let in_foreign_svg = matches!(ignored_stack.last(), Some(IgnoredContext::Svg));
 
         if bytes[i] == b'<' {
             // HTML comment: <!-- ... -->
@@ -890,14 +918,19 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             let (tag_end, tag_self_closing) = find_tag_end(bytes, name_end, is_expired)?;
 
             // Inside foreign <svg> content, child tags (<title/>, <style/>, <script/>,
-            // etc.) are SVG elements rather than HTML RAWTEXT/RCDATA elements; only
-            // nested <svg> / </svg> affects depth until exiting the SVG subtree.
-            if svg_depth > 0 {
+            // etc.) are SVG elements rather than HTML RAWTEXT/RCDATA elements; SVG HTML
+            // integration points (<foreignObject>, <desc>, <title>) switch back to HTML
+            // parsing while staying inside the ignored SVG subtree.
+            if in_foreign_svg {
                 if tag_name.eq_ignore_ascii_case("svg") {
                     if is_end {
-                        svg_depth = svg_depth.saturating_sub(1);
+                        ignored_stack.pop();
                     } else if !tag_self_closing {
-                        svg_depth += 1;
+                        ignored_stack.push(IgnoredContext::Svg);
+                    }
+                } else if !is_end && !tag_self_closing {
+                    if let Some(integration) = SvgIntegrationTag::from_tag_name(tag_name) {
+                        ignored_stack.push(IgnoredContext::SvgIntegration(integration));
                     }
                 }
                 i = tag_end;
@@ -907,10 +940,10 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
             if !is_end {
                 if tag_name.eq_ignore_ascii_case("svg") {
                     if !tag_self_closing {
-                        svg_depth += 1;
+                        ignored_stack.push(IgnoredContext::Svg);
                     }
                 } else if tag_name.eq_ignore_ascii_case("template") {
-                    template_depth += 1;
+                    ignored_stack.push(IgnoredContext::Template);
                 } else if matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
                     let (_, after_close) =
                         find_closing_raw_tag_span(bytes, tag_end, tag_name, is_expired)?;
@@ -918,10 +951,10 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
                     continue;
                 } else if tag_name.eq_ignore_ascii_case("title") {
                     // Per HTML5 RCDATA rules, HTML <title> contents are literal text +
-                    // character references until </title> (output suppressed in <template>).
+                    // character references until </title> (output suppressed in ignored scopes).
                     let (content_end, after_close) =
                         find_closing_raw_tag_span(bytes, tag_end, "title", is_expired)?;
-                    if template_depth == 0 {
+                    if !in_ignored {
                         title.push_html_text(&html_text[tag_end..content_end], is_expired)?;
                         saw_title = true;
                     }
@@ -932,19 +965,45 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
                     // character references until </textarea>.
                     let (content_end, after_close) =
                         find_closing_raw_tag_span(bytes, tag_end, "textarea", is_expired)?;
-                    if template_depth == 0 {
+                    if !in_ignored {
                         text.push_space();
                         text.push_html_text(&html_text[tag_end..content_end], is_expired)?;
                         text.push_space();
                     }
                     i = after_close;
                     continue;
-                } else if template_depth == 0 {
+                } else if !in_ignored {
                     text.push_space();
                 }
             } else if tag_name.eq_ignore_ascii_case("template") {
-                template_depth = template_depth.saturating_sub(1);
-            } else if template_depth == 0 {
+                if matches!(ignored_stack.last(), Some(IgnoredContext::Template)) {
+                    ignored_stack.pop();
+                }
+            } else if let Some(integration) = SvgIntegrationTag::from_tag_name(tag_name) {
+                if matches!(
+                    ignored_stack.last(),
+                    Some(IgnoredContext::SvgIntegration(top)) if *top == integration
+                ) {
+                    ignored_stack.pop();
+                }
+            } else if tag_name.eq_ignore_ascii_case("svg") {
+                // Closing </svg> inside an unclosed SVG HTML integration point pops back
+                // through the enclosing <svg> (without crossing a <template> boundary).
+                if matches!(
+                    ignored_stack.last(),
+                    Some(IgnoredContext::SvgIntegration(_))
+                ) {
+                    while matches!(
+                        ignored_stack.last(),
+                        Some(IgnoredContext::SvgIntegration(_))
+                    ) {
+                        ignored_stack.pop();
+                    }
+                    if matches!(ignored_stack.last(), Some(IgnoredContext::Svg)) {
+                        ignored_stack.pop();
+                    }
+                }
+            } else if !in_ignored {
                 text.push_space();
             }
 
@@ -1807,6 +1866,13 @@ mod tests {
             "<!doctype html><html><body><svg><title /><style /><script /></svg><main>Article</main></body></html>";
         let (_, text_svg_children) = extract_html_metadata(html_svg_children, 4000);
         assert_eq!(text_svg_children, "Article");
+
+        // SVG <foreignObject> is an HTML integration point: <style> inside it uses HTML
+        // RAWTEXT rules so literal "<svg>" inside CSS never corrupts SVG nesting depth.
+        let html_svg_foreign_object =
+            "<!doctype html><html><body><svg><foreignObject><style>.icon::before{content:\"<svg>\"}</style></foreignObject></svg><main>Article</main></body></html>";
+        let (_, text_svg_fo) = extract_html_metadata(html_svg_foreign_object, 4000);
+        assert_eq!(text_svg_fo, "Article");
 
         // Custom elements sharing a raw/foreign tag prefix must not trigger <style>/<svg> skipping.
         let html_custom =
