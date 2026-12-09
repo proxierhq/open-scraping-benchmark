@@ -120,6 +120,33 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 		t.Errorf("0009_retire_crawlee_python.sql must disable crawlee-python without deleting historical rows")
 	}
 
+	raw0010, err := fs.ReadFile(migrations.FS, "0010_purge_crawlee_python.sql")
+	if err != nil {
+		t.Fatalf("read 0010_purge_crawlee_python.sql: %v", err)
+	}
+	sql0010 := string(raw0010)
+	ordered0010Tokens := []string{
+		"INSERT INTO bench.pending_screenshot_deletions",
+		"DELETE FROM bench.flagged_verdicts",
+		"DELETE FROM bench.attempts",
+		"DELETE FROM bench.run_contender_rollups",
+		"UPDATE bench.runs",
+		"array_remove(roster_slugs, 'crawlee-python')",
+		"DELETE FROM bench.contenders",
+	}
+	prevIdx := -1
+	for _, tok := range ordered0010Tokens {
+		idx := strings.Index(sql0010, tok)
+		if idx < 0 {
+			t.Errorf("0010_purge_crawlee_python.sql missing expected token %q", tok)
+			continue
+		}
+		if idx < prevIdx {
+			t.Errorf("0010_purge_crawlee_python.sql token %q appears out of FK-safe order", tok)
+		}
+		prevIdx = idx
+	}
+
 	for _, name := range files {
 		content, readErr := fs.ReadFile(migrations.FS, name)
 		if readErr != nil {
