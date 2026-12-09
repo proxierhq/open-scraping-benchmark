@@ -2812,8 +2812,9 @@ if __name__ == "__main__":
         # and computes page_timeout after browser startup.
         captured_run_cfgs: list[dict[str, Any]] = []
         c4_stub = types.ModuleType("crawl4ai")
-        c4_behavior = {"start_delay_sec": 0.0, "fail_load_wait": False}
+        c4_behavior = {"start_delay_sec": 0.0, "fail_load_wait": False, "stall_screenshot": False}
         seen_load_waits: list[tuple[str, Any]] = []
+        seen_c4_shot_kwargs: dict[str, Any] = {}
 
         class FakeBrowserConfig:
             def __init__(self, **kwargs: Any) -> None:
@@ -2857,6 +2858,13 @@ if __name__ == "__main__":
                     "title": "Crawl4AI",
                     "url": self.url,
                 }
+
+            async def screenshot(self, **kwargs: Any) -> bytes:
+                seen_c4_shot_kwargs.clear()
+                seen_c4_shot_kwargs.update(kwargs)
+                if c4_behavior["stall_screenshot"]:
+                    await asyncio.sleep(5.0)
+                return b"C4_HOOK_PNG"
 
         class FakeResult:
             success = True
@@ -2917,7 +2925,9 @@ if __name__ == "__main__":
                 )
             )
             self.assertEqual(res_c4.error_kind, "")
-            self.assertEqual(res_c4.screenshot_bytes, b"C4_PNG")
+            self.assertEqual(res_c4.screenshot_bytes, b"C4_HOOK_PNG")
+            self.assertEqual(seen_c4_shot_kwargs.get("animations"), "disabled")
+            self.assertEqual(captured_run_cfgs[-1].get("screenshot"), False)
             self.assertEqual(captured_run_cfgs[-1].get("wait_until"), "domcontentloaded")
             self.assertLessEqual(int(captured_run_cfgs[-1]["page_timeout"]), 26000)
             self.assertGreaterEqual(int(captured_run_cfgs[-1]["page_timeout"]), 20000)
@@ -2927,6 +2937,7 @@ if __name__ == "__main__":
             # 2b. Subsecond request never inflates page_timeout above caller timeout_ms.
             c4_behavior["start_delay_sec"] = 0.0
             c4_behavior["fail_load_wait"] = False
+            c4_behavior["stall_screenshot"] = False
             captured_run_cfgs.clear()
             res_sub = asyncio.run(
                 c4_mod._scrape_async(
@@ -2940,6 +2951,7 @@ if __name__ == "__main__":
             # 2c. Delayed browser startup reduces page_timeout from the remaining budget.
             c4_behavior["start_delay_sec"] = 0.18
             c4_behavior["fail_load_wait"] = False
+            c4_behavior["stall_screenshot"] = False
             captured_run_cfgs.clear()
             res_slow_start = asyncio.run(
                 c4_mod._scrape_async(
@@ -2949,6 +2961,21 @@ if __name__ == "__main__":
             self.assertEqual(res_slow_start.error_kind, "")
             # With ~320ms left after startup, _compute_goto_timeout_ms yields <= ~160ms (< 200ms).
             self.assertLessEqual(int(captured_run_cfgs[-1]["page_timeout"]), 200)
+
+            # 2d. Stalled screenshot (e.g. slow web font) bounds screenshot timeout and preserves captured DOM.
+            c4_behavior["start_delay_sec"] = 0.0
+            c4_behavior["fail_load_wait"] = False
+            c4_behavior["stall_screenshot"] = True
+            captured_run_cfgs.clear()
+            res_stalled_shot = asyncio.run(
+                c4_mod._scrape_async(
+                    ScrapeRequest(url="https://example.com", timeout_ms=800, capture_screenshot=True)
+                )
+            )
+            self.assertEqual(res_stalled_shot.error_kind, "")
+            self.assertEqual(res_stalled_shot.http_status, 200)
+            self.assertEqual(res_stalled_shot.visible_text_sample, "Hello Crawl4AI")
+            self.assertIsNone(res_stalled_shot.screenshot_bytes)
         finally:
             if prev_c4 is None:
                 sys.modules.pop("crawl4ai", None)

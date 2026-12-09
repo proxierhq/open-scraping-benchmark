@@ -50,6 +50,8 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         "return_snap": None,
         "return_hook_nav_seq": None,
         "return_hook_url": "",
+        "hook_screenshot": None,
+        "hook_screenshot_attempted": False,
     }
 
     async def _snapshot_page_and_tracker(
@@ -153,9 +155,47 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             tracker_holder["return_snap"] = snap
             tracker_holder["return_hook_nav_seq"] = int(snap.get("nav_seq") or 0)
             tracker_holder["return_hook_url"] = str(snap.get("url") or snap.get("tracker_url") or "")
+
+        # Capture the screenshot inside before_return_html with a bounded timeout and
+        # animations disabled so slow web fonts (document.fonts.ready) can never stall
+        # Crawl4AI's outer arun() timeout and discard an already-captured DOM.
+        if req.capture_screenshot and callable(getattr(page, "screenshot", None)):
+            tracker_holder["hook_screenshot_attempted"] = True
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            shot_ms = min(3500, rem_ms - 250)
+            if shot_ms > 200:
+                seq_before = int(state.get("nav_seq") or 0)
+                url_before = str(getattr(page, "url", "") or "")
+                try:
+                    raw_shot = await asyncio.wait_for(
+                        page.screenshot(
+                            type="png",
+                            full_page=False,
+                            animations="disabled",
+                            timeout=shot_ms,
+                        ),
+                        timeout=(shot_ms / 1000.0) + 0.15,
+                    )
+                    seq_after = int(state.get("nav_seq") or 0)
+                    url_after = str(getattr(page, "url", "") or "")
+                    url_changed = bool(
+                        url_before
+                        and url_before != "about:blank"
+                        and url_after
+                        and url_after != "about:blank"
+                        and url_after != url_before
+                    )
+                    if isinstance(raw_shot, (bytes, bytearray)) and raw_shot and seq_after == seq_before and not url_changed:
+                        tracker_holder["hook_screenshot"] = bytes(raw_shot)
+                    else:
+                        tracker_holder["hook_screenshot"] = None
+                except Exception:
+                    tracker_holder["hook_screenshot"] = None
         return page
 
     crawler = AsyncWebCrawler(config=browser_config)
+    result: Any = None
+    arun_timed_out = False
     try:
         strategy = getattr(crawler, "crawler_strategy", None)
         if strategy is not None and hasattr(strategy, "set_hook"):
@@ -180,15 +220,29 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             wait_until="domcontentloaded",
             page_timeout=nav_timeout_ms,
             delay_before_return_html=delay_return_sec,
-            screenshot=req.capture_screenshot,
+            screenshot=False,
             verbose=False,
         )
-        result = await asyncio.wait_for(
-            crawler.arun(url=req.url, config=run_config),
-            timeout=rem_arun,
-        )
-        if time.monotonic() > deadline:
-            raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
+        try:
+            result = await asyncio.wait_for(
+                crawler.arun(url=req.url, config=run_config),
+                timeout=rem_arun,
+            )
+        except asyncio.TimeoutError:
+            arun_timed_out = True
+            has_rescued_snap = any(
+                isinstance(s, dict) and (bool(str(s.get("html") or "").strip()) or int(s.get("status") or 0) > 0)
+                for s in (tracker_holder.get("return_snap"), tracker_holder.get("after_goto_snap"))
+            )
+            if not has_rescued_snap:
+                raise
+        if not arun_timed_out and time.monotonic() > deadline:
+            has_rescued_snap = any(
+                isinstance(s, dict) and (bool(str(s.get("html") or "").strip()) or int(s.get("status") or 0) > 0)
+                for s in (tracker_holder.get("return_snap"), tracker_holder.get("after_goto_snap"))
+            )
+            if not has_rescued_snap:
+                raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
     finally:
         try:
             await crawler.close()
@@ -311,16 +365,21 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
 
     screenshot_bytes: bytes | None = None
-    if req.capture_screenshot and not drop_screenshot and getattr(result, "screenshot", None):
-        try:
-            screenshot_bytes = base64.b64decode(result.screenshot)
-        except Exception:
-            screenshot_bytes = None
+    if req.capture_screenshot and not drop_screenshot:
+        if tracker_holder.get("hook_screenshot_attempted"):
+            hook_shot = tracker_holder.get("hook_screenshot")
+            if isinstance(hook_shot, (bytes, bytearray)) and hook_shot:
+                screenshot_bytes = bytes(hook_shot)
+        elif result is not None and getattr(result, "screenshot", None):
+            try:
+                screenshot_bytes = base64.b64decode(result.screenshot)
+            except Exception:
+                screenshot_bytes = None
 
     # Crawl4AI sets success=False when its built-in anti-bot heuristic sees a 403/429/WAF page
     # even though the HTTP response and HTML were cleanly captured. Always hand captured HTTP
     # responses/HTML to the benchmark verdict engine instead of reporting a harness scrape_error.
-    if not getattr(result, "success", False) and final_status <= 0 and not html_text.strip():
+    if result is not None and not getattr(result, "success", False) and final_status <= 0 and not html_text.strip():
         err_msg = str(getattr(result, "error_message", "") or "crawl4ai scrape failed")
         err_kind = classify_error_kind(RuntimeError(err_msg))
         return ScrapeResult(
