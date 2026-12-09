@@ -727,6 +727,10 @@ fn find_next_lt<F: FnMut() -> bool>(
     Ok(bytes.len())
 }
 
+fn matches_any_tag(tag_name: &str, tags: &[&str]) -> bool {
+    tags.iter().any(|&tag| tag_name.eq_ignore_ascii_case(tag))
+}
+
 /// Streaming, O(1)-stack, deadline-checked HTML `<title>` and visible text extractor.
 /// Runs synchronously on the attempt's own task so parsing can NEVER outlive the
 /// scrape deadline or overlap with the next request after returning.
@@ -808,7 +812,7 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
                 continue;
             }
 
-            let tag_name = html_text[name_start..name_end].to_ascii_lowercase();
+            let tag_name = &html_text[name_start..name_end];
             let tag_end = find_tag_end(bytes, name_end, is_expired)?;
             let self_closing = !is_end
                 && tag_end >= 2
@@ -816,21 +820,21 @@ fn extract_html_metadata_with_clock<F: FnMut() -> bool>(
                 && bytes[tag_end - 2] == b'/';
 
             if !is_end {
-                if !self_closing && IGNORED_RAW_HTML_TAGS.contains(&tag_name.as_str()) {
-                    i = find_closing_raw_tag(bytes, tag_end, &tag_name, is_expired)?;
+                if !self_closing && matches_any_tag(tag_name, IGNORED_RAW_HTML_TAGS) {
+                    i = find_closing_raw_tag(bytes, tag_end, tag_name, is_expired)?;
                     continue;
                 }
-                if !self_closing && IGNORED_NESTED_HTML_TAGS.contains(&tag_name.as_str()) {
+                if !self_closing && matches_any_tag(tag_name, IGNORED_NESTED_HTML_TAGS) {
                     ignored_depth += 1;
-                } else if ignored_depth == 0 && !self_closing && tag_name == "title" {
+                } else if ignored_depth == 0 && !self_closing && tag_name.eq_ignore_ascii_case("title") {
                     in_title = true;
                     saw_title = true;
                 } else if ignored_depth == 0 && !in_title {
                     text.push_space();
                 }
-            } else if IGNORED_NESTED_HTML_TAGS.contains(&tag_name.as_str()) {
+            } else if matches_any_tag(tag_name, IGNORED_NESTED_HTML_TAGS) {
                 ignored_depth = ignored_depth.saturating_sub(1);
-            } else if tag_name == "title" {
+            } else if tag_name.eq_ignore_ascii_case("title") {
                 in_title = false;
             } else if ignored_depth == 0 && !in_title {
                 text.push_space();
@@ -1636,40 +1640,60 @@ mod tests {
 
     #[test]
     fn test_mid_scan_deadline_expiry_aborts_every_inner_loop() {
+        // Each input is a single construct starting at byte 0 with no trailing nodes,
+        // so without an inner-loop check the outer loop + entry + final check can make
+        // at most 2 clock calls total. Requiring >= 4 calls to expire therefore proves
+        // the targeted inner loop itself triggered expiry mid-scan.
         let cases: Vec<(&str, String)> = vec![
             ("plain-text-run", "a".repeat(32_768)),
+            ("long-tag-name", format!("<{}>", "a".repeat(32_768))),
             (
-                "long-tag-name",
-                format!("<{}>ok", "a".repeat(32_768)),
+                "long-attribute",
+                format!("<div data=\"{}\">", "x".repeat(32_768)),
+            ),
+            (
+                "long-raw-element-content",
+                format!("<script>{}</script>", "x".repeat(32_768)),
             ),
             (
                 "long-raw-closing-tag",
-                format!("<script>x</script{}>ok", " ".repeat(32_768)),
+                format!("<script>x</script{}>", " ".repeat(32_768)),
             ),
-            (
-                "long-comment",
-                format!("<!--{}-->ok", "x".repeat(32_768)),
-            ),
+            ("long-comment", format!("<!--{}-->", "x".repeat(32_768))),
         ];
 
         for (label, html) in cases {
             let mut checks = 0usize;
             let mut is_expired = || {
                 checks += 1;
-                // Allow entry + initial stride, then expire mid-scan.
-                checks >= 3
+                checks >= 4
             };
             let res = extract_html_metadata_with_clock(&html, 4000, &mut is_expired);
             assert_eq!(
                 res,
                 Err(DeadlineExceeded),
-                "case {label} did not abort mid-scan"
+                "case {label} did not abort mid-scan (checks={checks})"
             );
-            assert!(
-                checks <= 4,
-                "case {label} performed too many checks ({checks}) before aborting"
+            assert_eq!(
+                checks, 4,
+                "case {label} should stop immediately on the 4th check"
             );
         }
+
+        // Isolate NormalizedCollector::push_html_text directly with 32 KiB of whitespace
+        // (which never fills char_count) so only its internal stride check can expire.
+        let ws = " ".repeat(32_768);
+        let mut collector = NormalizedCollector::new(4000);
+        let mut ws_checks = 0usize;
+        let mut ws_expired = || {
+            ws_checks += 1;
+            ws_checks >= 4
+        };
+        assert_eq!(
+            collector.push_html_text(&ws, &mut ws_expired),
+            Err(DeadlineExceeded)
+        );
+        assert_eq!(ws_checks, 4);
     }
 
     #[test]
