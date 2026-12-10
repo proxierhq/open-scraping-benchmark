@@ -2036,3 +2036,138 @@ func TestMigration0011AndListEvidenceMismatches(t *testing.T) {
 		t.Fatalf("limit=2 mismatch IDs = %v, want %v", gotLimitedIDs, []int64{m5, m4})
 	}
 }
+
+func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+
+	// 1. Apply migrations through 0012 on a fresh database (must succeed cleanly).
+	applied, err := db.Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	if applied < 12 {
+		t.Fatalf("applied migrations = %d, want >= 12", applied)
+	}
+
+	// 2. Seed pre-v2 state: insert the 14 retired domains as enabled plus nordstrom.com as F5/Shape,
+	//    and attach a historical attempt to one retired target to verify historical data survives.
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	targets, err := seed.LoadTargetsFile("../../seeds/targets.json")
+	if err != nil {
+		t.Fatalf("LoadTargetsFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, targets); err != nil {
+		t.Fatalf("seed.UpsertAll: %v", err)
+	}
+
+	retiredDomains := []string{
+		"kidsfootlocker.com",
+		"champssports.com",
+		"nordstromrack.com",
+		"safeway.com",
+		"commercialtrucktrader.com",
+		"equipmenttrader.com",
+		"aerotrader.com",
+		"atvtrader.com",
+		"hotpads.com",
+		"apartmentguide.com",
+		"alamo.com",
+		"budget.com",
+		"bedbathandbeyond.com",
+		"jcpenney.com",
+	}
+	for _, dom := range retiredDomains {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO bench.targets (domain, url, category, anti_bot, enabled)
+			VALUES ($1, $2, 'retail', 'Kasada', TRUE)
+			ON CONFLICT (domain) DO UPDATE SET enabled = TRUE
+		`, dom, "https://www."+dom+"/products"); err != nil {
+			t.Fatalf("insert retired target %s: %v", dom, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE bench.targets SET anti_bot = 'F5/Shape' WHERE domain = 'nordstrom.com'`); err != nil {
+		t.Fatalf("set nordstrom.com F5/Shape: %v", err)
+	}
+
+	var retiredID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM bench.targets WHERE domain = 'kidsfootlocker.com'`).Scan(&retiredID); err != nil {
+		t.Fatalf("lookup retired target id: %v", err)
+	}
+	store := db.NewStore(pool)
+	run, err := store.CreateRun(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "completed",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
+		RunID:         run.ID,
+		ContenderSlug: contenders[0].Slug,
+		TargetID:      &retiredID,
+		TargetURL:     "https://www.kidsfootlocker.com/products",
+		Verdict:       "blocked",
+		VerdictSource: "tier1",
+		TimingMS:      500,
+	}); err != nil {
+		t.Fatalf("InsertAttemptIdempotent: %v", err)
+	}
+
+	// 3. Re-execute 0012 SQL twice to verify full upgrade behavior and idempotency.
+	sql0012, err := fs.ReadFile(migrations.FS, "0012_retire_duplicate_targets_v2.sql")
+	if err != nil {
+		t.Fatalf("read 0012_retire_duplicate_targets_v2.sql: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := pool.Exec(ctx, string(sql0012)); err != nil {
+			t.Fatalf("exec 0012 pass %d: %v", i+1, err)
+		}
+	}
+
+	// 4. Verify all 14 retired domains are disabled, nordstrom.com is Custom,
+	//    historical attempt is preserved, and active targets equal exactly 150.
+	var enabledRetired int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.targets WHERE domain = ANY($1) AND enabled = TRUE`, retiredDomains).Scan(&enabledRetired); err != nil {
+		t.Fatalf("count enabled retired: %v", err)
+	}
+	if enabledRetired != 0 {
+		t.Errorf("enabled retired domains = %d, want 0", enabledRetired)
+	}
+
+	var nordstromBot string
+	if err := pool.QueryRow(ctx, `SELECT anti_bot FROM bench.targets WHERE domain = 'nordstrom.com'`).Scan(&nordstromBot); err != nil {
+		t.Fatalf("query nordstrom anti_bot: %v", err)
+	}
+	if nordstromBot != "Custom" {
+		t.Errorf("nordstrom.com anti_bot = %q, want %q", nordstromBot, "Custom")
+	}
+
+	var preservedAttempts int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.attempts WHERE target_id = $1`, retiredID).Scan(&preservedAttempts); err != nil {
+		t.Fatalf("count preserved attempts: %v", err)
+	}
+	if preservedAttempts != 1 {
+		t.Errorf("preserved historical attempts = %d, want 1", preservedAttempts)
+	}
+
+	activeTargets, err := store.ListTargets(ctx, true)
+	if err != nil {
+		t.Fatalf("ListTargets(enabledOnly=true): %v", err)
+	}
+	if len(activeTargets) != 150 {
+		t.Errorf("active targets count = %d, want 150", len(activeTargets))
+	}
+}

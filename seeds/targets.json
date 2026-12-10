@@ -21,13 +21,6 @@
     "enabled": true
   },
   {
-    "domain": "bedbathandbeyond.com",
-    "url": "https://buybuybaby.bedbathandbeyond.com/Baby/Cloud-Muslin-Sage-WHite-5pc-Bedding-Set-Levtex-Baby/43435980/product.html",
-    "category": "retail",
-    "anti_bot": "Akamai",
-    "enabled": true
-  },
-  {
     "domain": "united.com",
     "url": "https://www.united.com/en/us/flights",
     "category": "travel",
@@ -100,13 +93,6 @@
   {
     "domain": "petsmart.com",
     "url": "https://www.petsmart.com/dog/food/",
-    "category": "retail",
-    "anti_bot": "Akamai",
-    "enabled": true
-  },
-  {
-    "domain": "jcpenney.com",
-    "url": "https://www.jcpenney.com/g/men/mens-shirts?id=cat100240025",
     "category": "retail",
     "anti_bot": "Akamai",
     "enabled": true
@@ -192,41 +178,6 @@
     "domain": "rent.com",
     "url": "https://www.rent.com/new-york/new-york-apartments",
     "category": "real_estate",
-    "anti_bot": "AWS WAF",
-    "enabled": true
-  },
-  {
-    "domain": "commercialtrucktrader.com",
-    "url": "https://www.commercialtrucktrader.com/trucks-for-sale",
-    "category": "classifieds",
-    "anti_bot": "AWS WAF",
-    "enabled": true
-  },
-  {
-    "domain": "apartmentguide.com",
-    "url": "https://www.apartmentguide.com/apartments/New-York/New-York/",
-    "category": "real_estate",
-    "anti_bot": "AWS WAF",
-    "enabled": true
-  },
-  {
-    "domain": "equipmenttrader.com",
-    "url": "https://www.equipmenttrader.com/Excavators/equipment-for-sale",
-    "category": "classifieds",
-    "anti_bot": "AWS WAF",
-    "enabled": true
-  },
-  {
-    "domain": "aerotrader.com",
-    "url": "https://www.aerotrader.com/Cessna/aircraft-for-sale",
-    "category": "classifieds",
-    "anti_bot": "AWS WAF",
-    "enabled": true
-  },
-  {
-    "domain": "atvtrader.com",
-    "url": "https://www.atvtrader.com/Honda-Atvs/atvs-for-sale",
-    "category": "classifieds",
     "anti_bot": "AWS WAF",
     "enabled": true
   },
@@ -392,13 +343,6 @@
     "enabled": true
   },
   {
-    "domain": "budget.com",
-    "url": "https://www.budget.com/en/cars/vehicles/us",
-    "category": "travel",
-    "anti_bot": "DataDome",
-    "enabled": true
-  },
-  {
     "domain": "yelp.com",
     "url": "https://www.yelp.com/search?find_desc=pizza&find_loc=New+York%2C+NY",
     "category": "reviews",
@@ -490,17 +434,10 @@
     "enabled": true
   },
   {
-    "domain": "nordstromrack.com",
-    "url": "https://www.nordstromrack.com/shop/women/shoes",
-    "category": "retail",
-    "anti_bot": "F5/Shape",
-    "enabled": true
-  },
-  {
     "domain": "nordstrom.com",
     "url": "https://www.nordstrom.com/browse/women/shoes",
     "category": "retail",
-    "anti_bot": "F5/Shape",
+    "anti_bot": "Custom",
     "enabled": true
   },
   {
@@ -546,13 +483,6 @@
     "enabled": true
   },
   {
-    "domain": "alamo.com",
-    "url": "https://www.alamo.com/en/car-rental-locations/us.html",
-    "category": "travel",
-    "anti_bot": "Imperva",
-    "enabled": true
-  },
-  {
     "domain": "copart.com",
     "url": "https://www.copart.com/vehicle-search-make/toyota",
     "category": "classifieds",
@@ -583,13 +513,6 @@
   {
     "domain": "menards.com",
     "url": "https://www.menards.com/main/tools/power-tools/c-10156.htm",
-    "category": "retail",
-    "anti_bot": "Imperva",
-    "enabled": true
-  },
-  {
-    "domain": "safeway.com",
-    "url": "https://www.safeway.com/shop/aisles/dairy-eggs-cheese.html",
     "category": "retail",
     "anti_bot": "Imperva",
     "enabled": true
@@ -644,13 +567,6 @@
     "enabled": true
   },
   {
-    "domain": "kidsfootlocker.com",
-    "url": "https://www.kidsfootlocker.com/category/boys/shoes.html",
-    "category": "retail",
-    "anti_bot": "Kasada",
-    "enabled": true
-  },
-  {
     "domain": "hyatt.com",
     "url": "https://www.hyatt.com/loyalty/en-US",
     "category": "travel",
@@ -661,13 +577,6 @@
     "domain": "wizzair.com",
     "url": "https://wizzair.com/en-gb/cheap-flights-to-london",
     "category": "travel",
-    "anti_bot": "Kasada",
-    "enabled": true
-  },
-  {
-    "domain": "champssports.com",
-    "url": "https://www.champssports.com/category/mens/shoes.html",
-    "category": "retail",
     "anti_bot": "Kasada",
     "enabled": true
   },
@@ -724,13 +633,6 @@
     "domain": "totalwine.com",
     "url": "https://www.totalwine.com/wine/red-wine/c/000009",
     "category": "retail",
-    "anti_bot": "PerimeterX",
-    "enabled": true
-  },
-  {
-    "domain": "hotpads.com",
-    "url": "https://hotpads.com/new-york-ny/apartments-for-rent",
-    "category": "real_estate",
     "anti_bot": "PerimeterX",
     "enabled": true
   },
@@ -842,6 +744,307 @@
   {
     "domain": "ruby-lang.org",
     "url": "https://www.ruby-lang.org/en/downloads/",
+    "category": "open_source",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "amazon.com",
+    "url": "https://www.amazon.com/dp/B0BSHF7WHW",
+    "category": "retail",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "walmart.com",
+    "url": "https://www.walmart.com/browse/electronics/3944",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "target.com",
+    "url": "https://www.target.com/c/electronics/-/N-5xtg6",
+    "category": "retail",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "ebay.com",
+    "url": "https://www.ebay.com/b/Laptops-Netbooks/175672/bn_1648276",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "nike.com",
+    "url": "https://www.nike.com/w/mens-shoes-nik1zy7ok",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "ikea.com",
+    "url": "https://www.ikea.com/us/en/cat/sofas-fu003/",
+    "category": "retail",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "zalando.de",
+    "url": "https://www.zalando.de/herrenschuhe/",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "mercadolibre.com.mx",
+    "url": "https://listado.mercadolibre.com.mx/laptops",
+    "category": "retail",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "bol.com",
+    "url": "https://www.bol.com/nl/nl/l/laptops/4770/",
+    "category": "retail",
+    "anti_bot": "Custom",
+    "enabled": true
+  },
+  {
+    "domain": "shein.com",
+    "url": "https://us.shein.com/Women-Dresses-c-1727.html",
+    "category": "retail",
+    "anti_bot": "Custom",
+    "enabled": true
+  },
+  {
+    "domain": "bloomberg.com",
+    "url": "https://www.bloomberg.com/markets",
+    "category": "news",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "wsj.com",
+    "url": "https://www.wsj.com/tech",
+    "category": "news",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "apnews.com",
+    "url": "https://apnews.com/technology",
+    "category": "news",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "techcrunch.com",
+    "url": "https://techcrunch.com/category/artificial-intelligence/",
+    "category": "news",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "bbc.com",
+    "url": "https://www.bbc.com/news/technology",
+    "category": "news",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "forbes.com",
+    "url": "https://www.forbes.com/innovation/",
+    "category": "news",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "finance.yahoo.com",
+    "url": "https://finance.yahoo.com/markets/",
+    "category": "finance",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "nasdaq.com",
+    "url": "https://www.nasdaq.com/market-activity/stocks/aapl",
+    "category": "finance",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "sec.gov",
+    "url": "https://www.sec.gov/edgar/searchedgar/companysearch",
+    "category": "finance",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "coingecko.com",
+    "url": "https://www.coingecko.com/en/coins/bitcoin",
+    "category": "finance",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "investing.com",
+    "url": "https://www.investing.com/equities/trending-stocks",
+    "category": "finance",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "tradingview.com",
+    "url": "https://www.tradingview.com/markets/stocks-usa/market-movers-large-cap/",
+    "category": "finance",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "g2.com",
+    "url": "https://www.g2.com/categories/crm",
+    "category": "reviews",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "trustpilot.com",
+    "url": "https://www.trustpilot.com/categories/electronics_technology",
+    "category": "reviews",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
+    "domain": "capterra.com",
+    "url": "https://www.capterra.com/customer-relationship-management-software/",
+    "category": "reviews",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "bbb.org",
+    "url": "https://www.bbb.org/us/category/computer-hardware",
+    "category": "reviews",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "consumeraffairs.com",
+    "url": "https://www.consumeraffairs.com/internet/",
+    "category": "reviews",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "reddit.com",
+    "url": "https://www.reddit.com/r/programming/",
+    "category": "social",
+    "anti_bot": "Custom",
+    "enabled": true
+  },
+  {
+    "domain": "stackoverflow.com",
+    "url": "https://stackoverflow.com/questions",
+    "category": "social",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "news.ycombinator.com",
+    "url": "https://news.ycombinator.com/news",
+    "category": "social",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "pinterest.com",
+    "url": "https://www.pinterest.com/ideas/architecture/918105274631/",
+    "category": "social",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "producthunt.com",
+    "url": "https://www.producthunt.com/topics/developer-tools",
+    "category": "social",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "airbnb.com",
+    "url": "https://www.airbnb.com/s/London--United-Kingdom/homes",
+    "category": "travel",
+    "anti_bot": "DataDome",
+    "enabled": true
+  },
+  {
+    "domain": "expedia.com",
+    "url": "https://www.expedia.com/Destinations-In-United-Kingdom.d190.Hotel-Destinations",
+    "category": "travel",
+    "anti_bot": "Akamai",
+    "enabled": true
+  },
+  {
+    "domain": "kayak.com",
+    "url": "https://www.kayak.com/flights",
+    "category": "travel",
+    "anti_bot": "Custom",
+    "enabled": true
+  },
+  {
+    "domain": "doordash.com",
+    "url": "https://www.doordash.com/food-delivery/new-york-ny-restaurants/",
+    "category": "food_delivery",
+    "anti_bot": "PerimeterX",
+    "enabled": true
+  },
+  {
+    "domain": "ubereats.com",
+    "url": "https://www.ubereats.com/gb/city/london-eng",
+    "category": "food_delivery",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "deliveroo.co.uk",
+    "url": "https://deliveroo.co.uk/restaurants/london/soho",
+    "category": "food_delivery",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "rightmove.co.uk",
+    "url": "https://www.rightmove.co.uk/property-for-sale/London.html",
+    "category": "real_estate",
+    "anti_bot": "Unprotected",
+    "enabled": true
+  },
+  {
+    "domain": "idealista.com",
+    "url": "https://www.idealista.com/venta-viviendas/madrid-madrid/",
+    "category": "real_estate",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "ziprecruiter.com",
+    "url": "https://www.ziprecruiter.com/Jobs/Software-Engineer",
+    "category": "jobs",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "wellfound.com",
+    "url": "https://wellfound.com/jobs",
+    "category": "jobs",
+    "anti_bot": "Cloudflare",
+    "enabled": true
+  },
+  {
+    "domain": "github.com",
+    "url": "https://github.com/trending",
     "category": "open_source",
     "anti_bot": "Unprotected",
     "enabled": true
