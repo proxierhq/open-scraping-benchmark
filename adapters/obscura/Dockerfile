@@ -2,8 +2,8 @@
 
 FROM python:3.12-slim
 
-ARG OBSCURA_VERSION=v0.2.8
-ARG OBSCURA_RELEASE_URL=https://github.com/h4ckf0r0day/obscura/releases/download/${OBSCURA_VERSION}/obscura-x86_64-linux.tar.gz
+ARG OBSCURA_VERSION=v0.2.9
+ARG OBSCURA_RELEASE_URL=https://github.com/h4ckf0r0day/obscura/releases/download/${OBSCURA_VERSION}/obscura-x86_64-linux-stealth.tar.gz
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

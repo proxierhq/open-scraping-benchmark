@@ -10,10 +10,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install headless browser runtime libraries explicitly (no virtual display).
+# Install virtual display + browser runtime libraries.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-liberation \
+    libatomic1 \
     libasound2 \
     libatk-bridge2.0-0 \
     libatk1.0-0 \
@@ -40,19 +41,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxkbcommon0 \
     libxrandr2 \
     libxt6 \
+    xvfb \
+    xauth \
     && rm -rf /var/lib/apt/lists/*
 
 COPY scrapling/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt \
-    && patchright install chromium
+    && scrapling install \
+    && patchright install chromium \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY _shared/__init__.py _shared/py_runtime.py /app/_shared/
+COPY _shared/__init__.py _shared/py_runtime.py _shared/entrypoint-xvfb.sh /app/_shared/
 COPY scrapling/app.py /app/app.py
 
-RUN useradd --create-home --shell /bin/sh adapter \
+RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
+    && useradd --create-home --shell /bin/sh adapter \
     && chown -R adapter:adapter /app /ms-playwright
 
 USER adapter
 EXPOSE 8090
 
-ENTRYPOINT ["python3", "/app/app.py"]
+ENTRYPOINT ["/app/_shared/entrypoint-xvfb.sh", "python3", "/app/app.py"]

@@ -28,7 +28,8 @@ cleanup() {
 trap cleanup INT TERM EXIT
 
 x11_ready() {
-  python3 - "$1" <<'PY'
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" <<'PY'
 import socket, sys
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(0.2)
@@ -44,6 +45,18 @@ except OSError:
 finally:
     sock.close()
 PY
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+      const net = require("node:net");
+      const sock = net.createConnection(process.argv[1]);
+      const timer = setTimeout(() => { sock.destroy(); process.exit(1); }, 200);
+      sock.on("connect", () => sock.write(Buffer.from("l\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00", "binary")));
+      sock.on("data", (buf) => { clearTimeout(timer); sock.destroy(); process.exit(buf.length > 0 && buf[0] === 1 ? 0 : 1); });
+      sock.on("error", () => { clearTimeout(timer); process.exit(1); });
+    ' "$1"
+  else
+    return 1
+  fi
 }
 
 i=0

@@ -122,6 +122,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             "RETRY_ENABLED": False,
             "DOWNLOAD_TIMEOUT": timeout_sec,
             "CONCURRENT_REQUESTS": 1,
+            "USER_AGENT": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/136.0.0.0 Safari/537.36"
+            ),
+            "DEFAULT_REQUEST_HEADERS": {
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Upgrade-Insecure-Requests": "1",
+            },
         }
     )
 

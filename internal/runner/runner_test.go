@@ -2660,3 +2660,147 @@ done:
 		t.Errorf("SSE playwright supports_screenshots = %v, want true", seenSS["playwright"])
 	}
 }
+
+func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
+	var proxyCalls atomic.Int32
+	var blockedCalls atomic.Int32
+	var seenProxiesMu sync.Mutex
+	var seenProxies []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","tool_version":"1.0.0"}`))
+			return
+		}
+		var req adapter.ScrapeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.URL, "flaky-proxy.example.org") {
+			n := proxyCalls.Add(1)
+			seenProxiesMu.Lock()
+			seenProxies = append(seenProxies, req.ProxyURL)
+			seenProxiesMu.Unlock()
+			if n < 3 {
+				_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+					ErrorKind:    "proxy_error",
+					ErrorMessage: "tunnel connect failed",
+					TimingMS:     120,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+				HTTPStatus:        200,
+				FinalURL:          req.URL,
+				Title:             "Recovered Page",
+				ContentType:       "text/html",
+				BodyBytes:         12000,
+				VisibleTextSample: strings.Repeat("Recovered product listing content text. ", 12),
+				VisibleTextChars:  480,
+				TimingMS:          250,
+			})
+			return
+		}
+		blockedCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        403,
+			FinalURL:          req.URL,
+			Title:             "Access Denied",
+			ContentType:       "text/html",
+			BodyBytes:         1500,
+			VisibleTextSample: "Access Denied Reference #18.abc.1700000000.def",
+			TimingMS:          180,
+		})
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	runID := "run-proxy-retry"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "flaky-proxy.example.org", URL: "https://flaky-proxy.example.org/p", Enabled: true},
+		{ID: 2, Domain: "blocked.example.org", URL: "https://blocked.example.org/p", Enabled: true},
+	}
+
+	proxyProvider, err := proxy.NewSessionBuilder("http://user-session-{session}:pass@proxy.example.net:20000")
+	if err != nil {
+		t.Fatalf("NewSessionBuilder: %v", err)
+	}
+	r, err := New(Options{
+		Store:           store,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		ProxySessions:   proxyProvider,
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+		MaxProxyRetries: 2,
+		ProxyRetryDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if got := proxyCalls.Load(); got != 3 {
+		t.Fatalf("flaky proxy calls = %d, want 3 (1 initial + 2 retries)", got)
+	}
+	if got := blockedCalls.Load(); got != 1 {
+		t.Fatalf("blocked target calls = %d, want 1 (blocked must NEVER retry)", got)
+	}
+	seenProxiesMu.Lock()
+	uniqueSessions := make(map[string]bool, len(seenProxies))
+	for _, p := range seenProxies {
+		uniqueSessions[p] = true
+	}
+	seenProxiesMu.Unlock()
+	if len(uniqueSessions) != 3 {
+		t.Fatalf("unique proxy sessions on retry = %d, want 3 distinct sessions", len(uniqueSessions))
+	}
+
+	byTarget := make(map[int64]db.Attempt)
+	for _, a := range store.attempts {
+		if a.TargetID != nil {
+			byTarget[*a.TargetID] = a
+		}
+	}
+	if byTarget[1].Verdict != "pass" {
+		t.Fatalf("flaky proxy target final verdict = %q, want pass", byTarget[1].Verdict)
+	}
+	if byTarget[2].Verdict != "blocked" {
+		t.Fatalf("blocked target final verdict = %q, want blocked", byTarget[2].Verdict)
+	}
+
+	// Permanent proxy authentication (407 / proxy_auth) and invalid configuration errors must never retry.
+	for _, tc := range []struct {
+		name string
+		resp adapter.ScrapeResponse
+		want bool
+	}{
+		{name: "transient tunnel connect failure", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "tunnel connect failed: 502 Bad Gateway"}, want: true},
+		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
+		{name: "proxy_auth error kind", resp: adapter.ScrapeResponse{ErrorKind: "proxy_auth", ErrorMessage: "proxy credentials rejected"}, want: false},
+		{name: "invalid proxy_url config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "unsupported proxy_url scheme: ftp"}, want: false},
+		{name: "obscura proxy_url path config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy_url must not contain a path, query, or fragment"}, want: false},
+		{name: "config error mentioning tunnel keyword", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy configuration failed: invalid tunnel configuration"}, want: false},
+		{name: "unknown non-transient proxy message", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "invalid configuration flag"}, want: false},
+		{name: "firecrawl fail-closed config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "self-hosted firecrawl cannot guarantee per-request proxy_url routing"}, want: false},
+	} {
+		if got := isRetryableProxyError(&tc.resp); got != tc.want {
+			t.Errorf("isRetryableProxyError(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

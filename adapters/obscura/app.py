@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import json
 import os
 import re
 import signal
 import socket
+import ssl
 import struct
 import subprocess
+import threading
 import time
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -21,7 +24,7 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     looks_like_challenge,
     parse_rendered_snapshot_payload,
@@ -32,6 +35,11 @@ from _shared.py_runtime import (
 
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_GEO_LOOKUP_HOST = "ipinfo.io"
+_GEO_LOOKUP_PORT = 443
+_GEO_LOOKUP_PATH = "/json"
+_GEO_LOOKUP_TIMEOUT_SEC = 3.0
+_GEO_LOOKUP_MAX_BYTES = 8192
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$"
 )
@@ -157,6 +165,162 @@ def build_serve_command(
     ]
     _append_proxy_flags(cmd, req.proxy_url, allowed_private_proxy_hosts)
     return cmd
+
+
+def _lookup_exit_ip_geo(
+    canonical_proxy: str,
+    timeout_sec: float = _GEO_LOOKUP_TIMEOUT_SEC,
+    *,
+    target_host: str = _GEO_LOOKUP_HOST,
+    target_port: int = _GEO_LOOKUP_PORT,
+    target_path: str = _GEO_LOOKUP_PATH,
+    use_tls: bool = True,
+) -> tuple[str, str] | None:
+    """Best-effort exit-IP timezone and geolocation lookup strictly through canonical_proxy.
+
+    Uses an explicit HTTP CONNECT tunnel (or explicit proxy HTTPConnection when use_tls=False
+    in unit tests) rather than urllib ProxyHandler so NO_PROXY environment variables can never
+    bypass the proxy into a direct connection. Runs inside a daemon thread supervised by a
+    hard wall-clock timeout that forcefully closes the underlying socket on expiry so slow
+    CONNECT headers, TLS handshakes, response headers, or body drips can never exceed
+    timeout_sec.
+    """
+    if not canonical_proxy or timeout_sec <= 0.05:
+        return None
+    parsed = urlsplit(canonical_proxy)
+    scheme = parsed.scheme.lower()
+    if scheme != "http" or not parsed.hostname or parsed.port is None:
+        return None
+
+    geo_deadline = time.monotonic() + timeout_sec
+    proxy_host = parsed.hostname
+    proxy_port = parsed.port
+    proxy_headers: dict[str, str] = {}
+    if parsed.username is not None:
+        user = unquote(parsed.username)
+        pwd = unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        proxy_headers["Proxy-Authorization"] = f"Basic {token}"
+
+    done = threading.Event()
+    result_holder: dict[str, Any] = {"geo": None, "conn": None, "sock": None, "resp": None}
+
+    def _close_active_conn() -> None:
+        sockets: list[Any] = []
+        retained_sock = result_holder.get("sock")
+        if retained_sock is not None:
+            sockets.append(retained_sock)
+        conn = result_holder.get("conn")
+        if conn is not None:
+            conn_sock = getattr(conn, "sock", None)
+            if conn_sock is not None and conn_sock not in sockets:
+                sockets.append(conn_sock)
+        resp = result_holder.get("resp")
+        if resp is not None:
+            fp = getattr(resp, "fp", None)
+            raw_fp = getattr(fp, "raw", None)
+            resp_sock = getattr(raw_fp, "_sock", None)
+            if resp_sock is not None and resp_sock not in sockets:
+                sockets.append(resp_sock)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _worker() -> None:
+        try:
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            if use_tls:
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    proxy_host,
+                    proxy_port,
+                    timeout=rem,
+                    context=ssl.create_default_context(),
+                )
+                conn.set_tunnel(target_host, target_port, headers=proxy_headers or None)
+                req_target = target_path
+                req_headers = {"Host": target_host, "Connection": "close"}
+            else:
+                conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=rem)
+                req_target = f"http://{target_host}:{target_port}{target_path}"
+                req_headers = {"Host": target_host, "Connection": "close", **proxy_headers}
+            result_holder["conn"] = conn
+
+            conn.connect()
+            active_sock = conn.sock
+            if active_sock is not None:
+                result_holder["sock"] = active_sock
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            if active_sock is not None:
+                active_sock.settimeout(rem)
+            conn.request("GET", req_target, headers=req_headers)
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            if active_sock is not None:
+                active_sock.settimeout(rem)
+            resp = conn.getresponse()
+            result_holder["resp"] = resp
+            if resp.status != 200:
+                return
+
+            chunks: list[bytes] = []
+            total = 0
+            while total < _GEO_LOOKUP_MAX_BYTES:
+                rem = geo_deadline - time.monotonic()
+                if rem <= 0.0:
+                    return
+                if active_sock is not None:
+                    active_sock.settimeout(rem)
+                chunk = resp.read1(min(1024, _GEO_LOOKUP_MAX_BYTES - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+
+            if time.monotonic() > geo_deadline:
+                return
+            data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+            tz = str(data.get("timezone") or "").strip()
+            loc = str(data.get("loc") or "").strip()
+            if tz and "," in loc:
+                lat_s, lon_s = (p.strip() for p in loc.split(",", 1))
+                float(lat_s)
+                float(lon_s)
+                result_holder["geo"] = (tz, f"{lat_s},{lon_s}")
+        except Exception:
+            return
+        finally:
+            _close_active_conn()
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    wait_rem = max(0.0, geo_deadline - time.monotonic())
+    if not done.wait(timeout=wait_rem):
+        _close_active_conn()
+        thread.join(timeout=0.05)
+        return None
+    return result_holder.get("geo")
 
 
 def _pick_free_port() -> int:
@@ -446,6 +610,7 @@ def _read_obscura_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
             parsed = {
                 "html": str((html_r.get("result") or {}).get("value") or ""),
                 "inner_text": "",
+                "inner_text_len": 0,
                 "has_inner_text": False,
                 "title": str((title_r.get("result") or {}).get("value") or ""),
                 "url": str((url_r.get("result") or {}).get("value") or ""),
@@ -479,9 +644,10 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
     rendered_text_available = bool(snap.get("has_inner_text"))
     if rendered_text_available:
         visible_text_sample = str(snap.get("inner_text") or "")
+        visible_text_chars = int(snap.get("inner_text_len") or len(visible_text_sample))
         visible_text_is_rendered = True
     else:
-        visible_text_sample = extract_html_metadata(html_text)[1]
+        _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
         visible_text_is_rendered = False
 
     return ScrapeResult(
@@ -491,6 +657,7 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
         content_type=content_type,
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
         visible_text_sample=visible_text_sample,
+        visible_text_chars=visible_text_chars,
         visible_text_is_rendered=visible_text_is_rendered,
         headers_subset=headers_subset,
         html=html_text,
@@ -536,6 +703,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + timeout_sec
     port = _pick_free_port()
 
+    canonical_proxy = ""
+    if req.proxy_url:
+        try:
+            canonical_proxy, _ = validate_proxy_url(req.proxy_url)
+        except ValueError as exc:
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="proxy_error",
+                error_message=scrub_proxy_credentials(str(exc), req.proxy_url),
+            )
+
     try:
         cmd = build_serve_command(req, port)
     except ValueError as exc:
@@ -546,8 +725,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             error_message=scrub_proxy_credentials(str(exc), req.proxy_url),
         )
 
+    proc_env = dict(os.environ)
+    proc_env["OBSCURA_NAV_TIMEOUT_MS"] = str(int(timeout_sec * 1000))
+    if canonical_proxy and (deadline - time.monotonic()) > 10.0:
+        geo = _lookup_exit_ip_geo(canonical_proxy, timeout_sec=min(_GEO_LOOKUP_TIMEOUT_SEC, deadline - time.monotonic() - 8.0))
+        if geo is not None:
+            proc_env["OBSCURA_TIMEZONE"], proc_env["OBSCURA_GEOLOCATION"] = geo
+
     proc = subprocess.Popen(
         cmd,
+        env=proc_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         start_new_session=True,

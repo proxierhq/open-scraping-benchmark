@@ -1,63 +1,81 @@
-"""ShardBrowser (shardx) stealth Chromium adapter (headed via Xvfb)."""
+"""ShardBrowser (shardx 2.x) stealth Chromium adapter (headed via Xvfb, auto geo/locale/timezone)."""
 
 from __future__ import annotations
 
-import asyncio
+import os
 import shutil
+import sys
 import tempfile
+import time
 from typing import Any
 
-from shardx import ShardX, async_playwright
+from patchright.sync_api import sync_playwright
+from shardx import ShardX
 
 from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
-    navigate_and_capture_playwright_async,
+    navigate_and_capture_playwright_sync,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
 
-PREFERRED_PROFILE = "win-rtx4060"
+SHARDX_CACHE = os.environ.get("SHARDX_CACHE", "/opt/shardx")
 
 
-async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
-    temp_profile_root = tempfile.mkdtemp(prefix="proxier-shardbrowser-")
-    sdk = ShardX(profiles_dir=temp_profile_root)
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
+    deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
+    inherited_profiles_dir = os.environ.get("SHARDX_ATTEMPT_PROFILES_DIR", "").strip()
+    owns_profiles_dir = not inherited_profiles_dir
+    attempt_profiles_dir = (
+        inherited_profiles_dir
+        if inherited_profiles_dir
+        else tempfile.mkdtemp(prefix="shardx-attempt-")
+    )
+
     bsess: Any = None
-
     try:
-        profile_ids = sdk.list_profiles()
-        fingerprint: str | None = (
-            PREFERRED_PROFILE if PREFERRED_PROFILE in profile_ids else None
-        )
+        sdk = ShardX(cache_dir=SHARDX_CACHE, profiles_dir=attempt_profiles_dir)
+        profile = sdk.create_profile(platform="Windows")
+        if req.proxy_url:
+            profile = profile.with_override(
+                timezone="auto",
+                navigator={"language": "auto"},
+                geolocation={"mode": "auto"},
+            )
 
         launch_kwargs: dict[str, Any] = {
             "cdp": True,
             "headless": False,
             "extra_args": ["--no-sandbox", "--disable-dev-shm-usage"],
-            "user_data_dir": temp_profile_root,
         }
         if req.proxy_url:
             launch_kwargs["proxy"] = req.proxy_url
 
-        # Launch explicitly and guarantee bsess.stop() runs in finally even if
-        # CDP attachment fails, before removing temp_profile_root.
-        bsess = sdk.launch(fingerprint, **launch_kwargs)
+        bsess = sdk.launch(profile, **launch_kwargs)
         if not getattr(bsess, "cdp_url", None):
             raise RuntimeError("CDP endpoint unavailable — shardx failed to expose remote-debugging port")
 
-        async with async_playwright() as pw:
-            browser = await asyncio.wait_for(
-                pw.chromium.connect_over_cdp(bsess.cdp_url),
-                timeout=min(15.0, max(5.0, req.timeout_ms / 1000.0)),
-            )
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(bsess.cdp_url)
             try:
-                context = browser.contexts[0] if browser.contexts else await browser.new_context()
-                page = await context.new_page()
-                return await navigate_and_capture_playwright_async(page, req)
+                context = browser.contexts[0] if browser.contexts else browser.new_context()
+                page = context.new_page()
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0:
+                    raise TimeoutError(f"shardbrowser exceeded timeout_ms={req.timeout_ms}")
+                attempt_req = ScrapeRequest(
+                    url=req.url,
+                    proxy_url=req.proxy_url,
+                    timeout_ms=rem_ms,
+                    capture_screenshot=req.capture_screenshot,
+                )
+                return navigate_and_capture_playwright_sync(page, attempt_req, deadline=deadline)
             finally:
                 try:
-                    await browser.close()
+                    browser.close()
                 except Exception:
                     pass
     finally:
@@ -66,12 +84,25 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 bsess.stop()
             except Exception:
                 pass
-        shutil.rmtree(temp_profile_root, ignore_errors=True)
+        if owns_profiles_dir:
+            shutil.rmtree(attempt_profiles_dir, ignore_errors=True)
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
-    return asyncio.run(_scrape_async(req))
+    attempt_profiles_dir = tempfile.mkdtemp(prefix="shardx-attempt-")
+    try:
+        return run_scrape_in_subprocess(
+            os.path.abspath(__file__),
+            req,
+            adapter_slug="shardbrowser",
+            grace_sec=8.0,
+            extra_env={"SHARDX_ATTEMPT_PROFILES_DIR": attempt_profiles_dir},
+        )
+    finally:
+        shutil.rmtree(attempt_profiles_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("shardbrowser", scrape, supports_screenshots=True, tool_version=resolve_package_version("shardx"))

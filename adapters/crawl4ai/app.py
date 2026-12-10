@@ -1,4 +1,4 @@
-"""Crawl4AI AsyncWebCrawler adapter (default headless Chromium)."""
+"""Crawl4AI AsyncWebCrawler adapter (UndetectedAdapter + stealth, headed via Xvfb)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,13 @@ from typing import Any
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
 
+try:
+    from crawl4ai import UndetectedAdapter
+    from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
+except Exception:
+    UndetectedAdapter = None  # type: ignore[assignment]
+    AsyncPlaywrightCrawlerStrategy = None  # type: ignore[assignment]
+
 from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
     ScrapeRequest,
@@ -16,7 +23,7 @@ from _shared.py_runtime import (
     _compute_goto_timeout_ms,
     attach_main_frame_response_tracker,
     classify_error_kind,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     looks_like_challenge,
     parse_proxy_url,
@@ -30,7 +37,8 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
     browser_kwargs: dict[str, Any] = {
         "browser_type": "chromium",
-        "headless": True,
+        "headless": False,
+        "enable_stealth": True,
         "verbose": False,
         "viewport_width": 1280,
         "viewport_height": 720,
@@ -192,7 +200,14 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                     tracker_holder["hook_screenshot"] = None
         return page
 
-    crawler = AsyncWebCrawler(config=browser_config)
+    if UndetectedAdapter is not None and AsyncPlaywrightCrawlerStrategy is not None:
+        crawler_strategy = AsyncPlaywrightCrawlerStrategy(
+            browser_config=browser_config,
+            browser_adapter=UndetectedAdapter(),
+        )
+        crawler = AsyncWebCrawler(crawler_strategy=crawler_strategy, config=browser_config)
+    else:
+        crawler = AsyncWebCrawler(config=browser_config)
     result: Any = None
     arun_timed_out = False
     try:
@@ -332,11 +347,11 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             or req.url
         )
         has_inner_text = bool(active_snap.get("has_inner_text", False))
-        visible_text_sample = (
-            str(active_snap.get("inner_text") or "")
-            if has_inner_text
-            else extract_html_metadata(html_text)[1]
-        )
+        if has_inner_text:
+            visible_text_sample = str(active_snap.get("inner_text") or "")
+            visible_text_chars = int(active_snap.get("inner_text_len") or len(visible_text_sample))
+        else:
+            _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
     else:
         final_status = int(tracker.get("status") or 0) or int(getattr(result, "status_code", 0) or 0)
         raw_headers = tracker.get("headers") or getattr(result, "response_headers", None) or {}
@@ -357,9 +372,10 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         ):
             has_inner_text = True
             visible_text_sample = str(active_snap.get("inner_text") or "")
+            visible_text_chars = int(active_snap.get("inner_text_len") or len(visible_text_sample))
         else:
             has_inner_text = False
-            visible_text_sample = extract_html_metadata(html_text)[1]
+            _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
 
     headers_subset = filter_headers_subset(raw_headers, req.proxy_url)
 
@@ -395,6 +411,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         content_type=headers_subset.get("content-type", ""),
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
         visible_text_sample=visible_text_sample,
+        visible_text_chars=visible_text_chars,
         visible_text_is_rendered=has_inner_text,
         headers_subset=headers_subset,
         html=html_text,

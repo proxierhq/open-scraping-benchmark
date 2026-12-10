@@ -9,6 +9,7 @@ from obscura.app import (
     _MinimalWS,
     _ObscuraCDPSession,
     _build_obscura_scrape_result,
+    _lookup_exit_ip_geo,
     _read_obscura_snapshot,
     build_fetch_command,
     build_serve_command,
@@ -272,7 +273,163 @@ class TestObscuraProxyGating(unittest.TestCase):
             supports_screenshots=False,
         )
         self.assertEqual(wire["visible_text_sample"], "")
+        self.assertEqual(wire["visible_text_is_rendered"], True)
         self.assertEqual(wire["body_bytes"], len(hidden_html.encode("utf-8")))
+
+    def test_exit_ip_geo_lookup_enforces_wall_clock_deadline_and_ignores_no_proxy(self) -> None:
+        import os as _os
+        import socket as _socket
+        import threading as _threading
+        import time as _time
+        from unittest import mock as _mock
+
+        # 1. Incomplete chunked header with Connection: close keeps http.client blocked inside
+        # readline() after conn.sock has been cleared; timeout cleanup must still close the peer
+        # socket promptly within total wall-clock timeout_sec.
+        drip_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        drip_srv.bind(("127.0.0.1", 0))
+        drip_srv.listen(1)
+        drip_port = drip_srv.getsockname()[1]
+        peer_closed = _threading.Event()
+
+        def serve_slow_drip() -> None:
+            try:
+                conn, _ = drip_srv.accept()
+                try:
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Connection: close\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Content-Type: application/json\r\n\r\n"
+                    )
+                    conn.settimeout(0.05)
+                    # Continuously drip hex digits without ever sending CRLF so http.client's
+                    # chunk-header readline() keeps resetting any socket inactivity timeout and
+                    # stays blocked until our timeout handler explicitly closes the retained socket.
+                    for _ in range(30):
+                        try:
+                            conn.sendall(b"0")
+                        except OSError:
+                            peer_closed.set()
+                            return
+                        try:
+                            data = conn.recv(1)
+                            if data == b"":
+                                peer_closed.set()
+                                return
+                        except _socket.timeout:
+                            pass
+                        except OSError:
+                            peer_closed.set()
+                            return
+                finally:
+                    conn.close()
+            finally:
+                drip_srv.close()
+
+        t1 = _threading.Thread(target=serve_slow_drip, daemon=True)
+        t1.start()
+        started = _time.monotonic()
+        with _mock.patch.dict(_os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            res = _lookup_exit_ip_geo(
+                f"http://user:pass@127.0.0.1:{drip_port}",
+                timeout_sec=0.2,
+                target_host="ipinfo.io",
+                target_port=80,
+                use_tls=False,
+            )
+        elapsed = _time.monotonic() - started
+        self.assertIsNone(res)
+        self.assertLess(elapsed, 0.35, f"incomplete chunk header geo lookup exceeded wall-clock bound: {elapsed:.2f}s")
+        self.assertTrue(peer_closed.wait(timeout=0.3), "peer socket was not closed promptly after geo timeout")
+        t1.join(timeout=2.0)
+
+        # 2. Valid proxy response succeeds strictly through proxy even with NO_PROXY=* set.
+        ok_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        ok_srv.bind(("127.0.0.1", 0))
+        ok_srv.listen(1)
+        ok_port = ok_srv.getsockname()[1]
+        seen_req: list[bytes] = []
+
+        def serve_ok() -> None:
+            try:
+                conn, _ = ok_srv.accept()
+                try:
+                    seen_req.append(conn.recv(4096))
+                    body = b'{"timezone":"America/New_York","loc":"40.7128,-74.0060"}'
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode("ascii")
+                        + b"\r\n\r\n"
+                        + body
+                    )
+                finally:
+                    conn.close()
+            finally:
+                ok_srv.close()
+
+        t2 = _threading.Thread(target=serve_ok, daemon=True)
+        t2.start()
+        with _mock.patch.dict(_os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            geo = _lookup_exit_ip_geo(
+                f"http://user:pass@127.0.0.1:{ok_port}",
+                timeout_sec=1.0,
+                target_host="ipinfo.io",
+                target_port=80,
+                use_tls=False,
+            )
+        t2.join(timeout=2.0)
+        self.assertEqual(geo, ("America/New_York", "40.7128,-74.0060"))
+        self.assertEqual(len(seen_req), 1)
+        self.assertIn(b"Proxy-Authorization: Basic ", seen_req[0])
+
+        # 3. Slow-dripped CONNECT response headers in production TLS tunnel mode must
+        # also terminate strictly within the wall-clock deadline.
+        connect_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        connect_srv.bind(("127.0.0.1", 0))
+        connect_srv.listen(1)
+        connect_port = connect_srv.getsockname()[1]
+
+        def serve_slow_connect() -> None:
+            try:
+                conn, _ = connect_srv.accept()
+                try:
+                    conn.recv(4096)
+                    for line in (
+                        b"HTTP/1.1 200 Connection Established\r\n",
+                        b"X-Drip-1: a\r\n",
+                        b"X-Drip-2: b\r\n",
+                        b"X-Drip-3: c\r\n",
+                        b"X-Drip-4: d\r\n",
+                        b"X-Drip-5: e\r\n",
+                        b"X-Drip-6: f\r\n",
+                        b"X-Drip-7: g\r\n",
+                        b"\r\n",
+                    ):
+                        conn.sendall(line)
+                        _time.sleep(0.08)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            finally:
+                connect_srv.close()
+
+        t3 = _threading.Thread(target=serve_slow_connect, daemon=True)
+        t3.start()
+        started_c = _time.monotonic()
+        res_c = _lookup_exit_ip_geo(
+            f"http://user:pass@127.0.0.1:{connect_port}",
+            timeout_sec=0.2,
+            target_host="ipinfo.io",
+            target_port=443,
+            use_tls=True,
+        )
+        elapsed_c = _time.monotonic() - started_c
+        t3.join(timeout=2.0)
+        self.assertIsNone(res_c)
+        self.assertLess(elapsed_c, 0.35, f"slow CONNECT headers exceeded wall-clock bound: {elapsed_c:.2f}s")
 
 
 if __name__ == "__main__":

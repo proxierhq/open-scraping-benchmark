@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import inspect
 import os
+import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -15,15 +17,84 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     is_navigation_in_flight_error,
     is_timeout_error,
     looks_like_challenge,
     parse_rendered_snapshot_payload,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
 )
+
+
+class _BypassStopped(Exception):
+    """Raised when the bounded Cloudflare bypass runs out of scrape budget."""
+
+
+class _DriverBusyTimeoutError(TimeoutError):
+    """Raised when a driver call stayed blocked in a background thread past its budget."""
+
+
+_WORKER_DRIVER_BUSY = False
+
+
+class _BypassGuard:
+    """Proxy around Driver that aborts any further driver calls once stopped."""
+
+    def __init__(self, driver: Any) -> None:
+        self._driver = driver
+        self._stopped = threading.Event()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def __getattr__(self, name: str) -> Any:
+        if self._stopped.is_set():
+            raise _BypassStopped("botasaurus cloudflare bypass stopped at deadline")
+        return getattr(self._driver, name)
+
+
+def _run_bounded_cloudflare_bypass(driver: Any, settle_deadline: float) -> bool:
+    """Run Botasaurus's documented Cloudflare detector/solver strictly within settle_deadline.
+
+    Returns True when the worker thread exited cleanly (driver is safe for exclusive
+    caller access), or False if the worker thread is still alive after stop + join.
+    """
+    total_rem = settle_deadline - time.monotonic()
+    if total_rem < 1.5:
+        return True
+    try:
+        from botasaurus_driver.solve_cloudflare_captcha import bypass_if_detected
+    except Exception:
+        return True
+
+    guard = _BypassGuard(driver)
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            bypass_if_detected(guard)
+        except Exception:
+            pass
+        finally:
+            done.set()
+
+    # Reserve up to 2.0s inside settle_deadline for graceful stop + join so the
+    # bypass never consumes the post-settle screenshot/capture reserve.
+    stop_reserve = min(2.0, max(0.3, total_rem * 0.25))
+    run_budget = max(0.2, total_rem - stop_reserve)
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    if done.wait(timeout=run_budget):
+        return True
+    guard.stop()
+    join_budget = max(0.0, settle_deadline - time.monotonic())
+    if join_budget > 0:
+        thread.join(timeout=join_budget)
+    return not thread.is_alive()
 
 
 def _eval_botasaurus_snapshot_js(driver: Any, rem_sec: float) -> Any:
@@ -98,6 +169,9 @@ def _read_botasaurus_snapshot(
     driver: Any,
     captured: dict[str, Any],
     deadline: float,
+    *,
+    allow_unbounded_fallback: bool = True,
+    hard_bound: bool = False,
 ) -> dict[str, Any]:
     """Read an atomic single-eval JS snapshot paired with main-frame status/headers."""
     for attempt in range(2):
@@ -115,8 +189,31 @@ def _read_botasaurus_snapshot(
             or (hasattr(driver, "run_js") and callable(getattr(driver, "run_js", None)))
         ):
             try:
-                raw = _eval_botasaurus_snapshot_js(driver, rem)
+                if hard_bound:
+                    done = threading.Event()
+                    outcome: dict[str, Any] = {}
+
+                    def _eval_worker() -> None:
+                        try:
+                            outcome["value"] = _eval_botasaurus_snapshot_js(driver, rem)
+                        except BaseException as exc:
+                            outcome["error"] = exc
+                        finally:
+                            done.set()
+
+                    worker = threading.Thread(target=_eval_worker, daemon=True)
+                    worker.start()
+                    wait_sec = max(0.0, deadline - time.monotonic())
+                    if not done.wait(timeout=wait_sec):
+                        raise _DriverBusyTimeoutError("botasaurus settle snapshot exceeded settle_deadline")
+                    if "error" in outcome:
+                        raise outcome["error"]
+                    raw = outcome.get("value")
+                else:
+                    raw = _eval_botasaurus_snapshot_js(driver, rem)
                 parsed = parse_rendered_snapshot_payload(raw)
+            except _DriverBusyTimeoutError:
+                raise
             except Exception as exc:
                 if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
                     sleep_s = min(0.25, deadline - time.monotonic())
@@ -126,6 +223,8 @@ def _read_botasaurus_snapshot(
                 parsed = None
 
         if parsed is None:
+            if not allow_unbounded_fallback:
+                break
             html_val = ""
             for _ in range(2):
                 if (deadline - time.monotonic()) <= 0.05:
@@ -154,6 +253,7 @@ def _read_botasaurus_snapshot(
             parsed = {
                 "html": html_val,
                 "inner_text": "",
+                "inner_text_len": 0,
                 "has_inner_text": False,
                 "title": title_val,
                 "url": url_val,
@@ -293,7 +393,9 @@ def _capture_botasaurus_screenshot_and_sync(
     return screenshot_bytes, snap
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
+    global _WORKER_DRIVER_BUSY
+    _WORKER_DRIVER_BUSY = False
     driver_kwargs: dict[str, Any] = {
         "headless": False,
         "window_size": (1280, 720),
@@ -313,6 +415,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     }
 
     driver = Driver(**driver_kwargs)
+    driver_busy = False
     try:
         # Obtain the real root frame ID via CDP Page.getFrameTree before attaching listeners.
         if hasattr(driver, "run_cdp_command"):
@@ -356,8 +459,12 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         nav_timeout = deadline - time.monotonic()
         if nav_timeout <= 0:
             raise TimeoutError("botasaurus scrape exceeded timeout_ms before navigation")
+        nav_fn = getattr(driver, "google_get", None)
         try:
-            driver.get(req.url, timeout=nav_timeout)
+            if callable(nav_fn):
+                nav_fn(req.url, bypass_cloudflare=False, timeout=nav_timeout)
+            else:
+                driver.get(req.url, timeout=nav_timeout)
         except Exception as exc:
             if not is_timeout_error(exc):
                 raise
@@ -371,9 +478,41 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
         snap = _read_botasaurus_snapshot(driver, captured, deadline)
 
-        # Bounded challenge-settle loop (up to 12s within timeout_ms) for JS challenges.
-        reserve_sec = min(2.0, timeout_sec * 0.15)
+        # Share ONE bounded challenge-settle budget across Botasaurus's Cloudflare bypass
+        # and the JS challenge settle loop. Never touch `driver` concurrently if the
+        # background bypass worker did not exit cleanly before its deadline.
+        reserve_sec = min(3.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
+        needs_bypass = (
+            looks_like_challenge(
+                snap["status"],
+                snap["headers"],
+                snap["title"],
+                snap["html"],
+                snap["inner_text"] if snap["has_inner_text"] else None,
+            )
+            or int(snap["status"]) in (403, 429, 503)
+            or (snap["has_inner_text"] and len(str(snap["inner_text"] or "")) < 500)
+        )
+        if needs_bypass and time.monotonic() < settle_deadline:
+            if not _run_bounded_cloudflare_bypass(driver, settle_deadline):
+                driver_busy = True
+                raise TimeoutError("botasaurus cloudflare bypass exceeded scrape deadline")
+            if time.monotonic() < settle_deadline - 0.1:
+                try:
+                    next_snap = _read_botasaurus_snapshot(
+                        driver,
+                        captured,
+                        settle_deadline,
+                        allow_unbounded_fallback=False,
+                        hard_bound=True,
+                    )
+                except _DriverBusyTimeoutError:
+                    driver_busy = True
+                    raise
+                if next_snap.get("html") or next_snap.get("has_inner_text"):
+                    snap = next_snap
+
         while time.monotonic() < settle_deadline and looks_like_challenge(
             snap["status"],
             snap["headers"],
@@ -385,7 +524,21 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             if sleep_s <= 0:
                 break
             time.sleep(sleep_s)
-            snap = _read_botasaurus_snapshot(driver, captured, deadline)
+            if time.monotonic() >= settle_deadline - 0.05:
+                break
+            try:
+                next_snap = _read_botasaurus_snapshot(
+                    driver,
+                    captured,
+                    settle_deadline,
+                    allow_unbounded_fallback=False,
+                    hard_bound=True,
+                )
+            except _DriverBusyTimeoutError:
+                driver_busy = True
+                raise
+            if next_snap.get("html") or next_snap.get("has_inner_text"):
+                snap = next_snap
 
         screenshot_bytes, snap = _capture_botasaurus_screenshot_and_sync(
             driver, req, captured, snap, deadline
@@ -402,11 +555,11 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             final_url = str(snap["cap_url"] or req.url)
 
         has_inner_text = bool(snap["has_inner_text"])
-        visible_text_sample = (
-            str(snap["inner_text"] or "")
-            if has_inner_text
-            else extract_html_metadata(html_text)[1]
-        )
+        if has_inner_text:
+            visible_text_sample = str(snap["inner_text"] or "")
+            visible_text_chars = int(snap.get("inner_text_len") or len(visible_text_sample))
+        else:
+            _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
 
         return ScrapeResult(
             http_status=int(snap["status"]),
@@ -415,17 +568,43 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             content_type=content_type,
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
             visible_text_sample=visible_text_sample,
+            visible_text_chars=visible_text_chars,
             visible_text_is_rendered=has_inner_text,
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
         )
     finally:
-        try:
-            driver.close()
-        except Exception:
-            pass
+        if driver_busy:
+            _WORKER_DRIVER_BUSY = True
+        else:
+            try:
+                driver.close()
+            except Exception:
+                pass
+
+
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    # Run each Botasaurus scrape in an isolated session process group so if a
+    # Cloudflare bypass thread stays blocked past settle_deadline, the parent
+    # terminates the entire process group without racing driver.close().
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="botasaurus",
+        grace_sec=8.0,
+    )
 
 
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        rc = run_worker_cli(_scrape_in_worker)
+        if _WORKER_DRIVER_BUSY:
+            # Skip Botasaurus's atexit browser cleanup when a background driver call
+            # is still blocked so we never race driver.close(); the parent supervisor
+            # terminates the entire process group immediately after worker exit.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(rc)
+        raise SystemExit(rc)
     serve_adapter("botasaurus", scrape, supports_screenshots=True, tool_version=resolve_package_version("botasaurus-driver"))

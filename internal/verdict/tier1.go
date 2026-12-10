@@ -15,6 +15,8 @@ const (
 	minHTMLNoTitleBodyBytes      = 2048
 	minHTMLTextRatioBodyBytes    = 8192
 	minHTMLVisibleTextRatio      = 0.005 // 0.5% visible text vs raw HTML bytes on large shells
+	strongRenderedTextPassRunes  = 2000  // modern 1-3 MB pages with >=2000 visible chars and a title are not sparse challenge shells
+	jevTextSampleMaxRunes        = 2000  // wider window forwarded to Tier 2 judge so it sees past cookie banners/navbars
 	maxGenericCaptchaPassRunes   = 500   // rich HTTP 200 articles mentioning CAPTCHA are not interstitials
 	maxInterstitialPhraseRunes   = 600   // tight size cap for generic interstitial/device-verify phrases
 	maxImpervaInterruptionRunes  = 1200  // covers Imperva ~550-800 rune interruption interstitials without hitting long articles
@@ -33,6 +35,9 @@ func ClassifyTier1(input Input) Tier1Result {
 	inspectText := SanitizeVisibleText(input.VisibleTextSample, tier1InspectTextMaxRunes)
 	uncappedText := SanitizeVisibleText(input.VisibleTextSample, math.MaxInt)
 	uncappedRunes := utf8.RuneCountInString(uncappedText)
+	if input.VisibleTextChars > uncappedRunes {
+		uncappedRunes = input.VisibleTextChars
+	}
 	textRunes := utf8.RuneCountInString(sanitized)
 
 	lowerTitle := strings.ToLower(SanitizeVisibleText(input.Title, 300))
@@ -181,7 +186,14 @@ func ClassifyTier1(input Input) Tier1Result {
 
 	// Low visible-text-to-body density on large HTML shells (e.g. heavy JS challenge
 	// wrappers with minimal rendered text) escalates to Tier 2 as ambiguous.
-	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes {
+	// Skip escalation when the page already carries substantial visible text (>=2000 chars)
+	// alongside a real title AND text provenance is rendered DOM text (or an HTTP-only client
+	// that has no JS renderer): modern 1-3 MB React/Next.js pages routinely embed large inline
+	// JSON/SVG state without being challenge shells, while hidden-DOM HTML fallback on a browser
+	// must NOT bypass low-ratio inspection.
+	provenStrongText := uncappedRunes >= strongRenderedTextPassRunes && hasTitle &&
+		(input.VisibleTextIsRendered || input.ContenderKind == "http" || (input.ContenderKind == "" && len(input.ScreenshotBytes) == 0))
+	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && !provenStrongText {
 		ratio := float64(uncappedRunes) / float64(input.BodyBytes)
 		if ratio < minHTMLVisibleTextRatio {
 			fallback := VerdictPass

@@ -19,7 +19,7 @@ import http from "node:http";
 import path from "node:path";
 
 export const DEFAULT_BIND_ADDR = "127.0.0.1:8090";
-export const DEFAULT_TIMEOUT_MS = 30000;
+export const DEFAULT_TIMEOUT_MS = 60000;
 export const DEFAULT_SAMPLE_INTERVAL_MS = 25;
 export const MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_VISIBLE_TEXT_CHARS = 4000;
@@ -285,19 +285,44 @@ function decodeHtmlEntities(input) {
   });
 }
 
+export function countCodePointsAndSlice(text, limit) {
+  const s = String(text || "");
+  let cpLen = 0;
+  let cutIdx = s.length;
+  for (let i = 0; i < s.length; i += 1) {
+    if (limit > 0 && cpLen === limit) {
+      cutIdx = i;
+    }
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const n = s.charCodeAt(i + 1);
+      if (n >= 0xdc00 && n <= 0xdfff) {
+        i += 1;
+      }
+    }
+    cpLen += 1;
+  }
+  return {
+    sample: limit > 0 ? s.slice(0, cutIdx) : "",
+    codePoints: cpLen,
+  };
+}
+
 export function extractHtmlMetadata(htmlText, maxTextChars = DEFAULT_VISIBLE_TEXT_CHARS) {
   if (!htmlText) {
-    return { title: "", visibleTextSample: "" };
+    return { title: "", visibleTextSample: "", visibleTextChars: 0 };
   }
   const src = String(htmlText);
   const withoutComments = src.replace(/<!--[\s\S]*?-->/g, " ");
 
   const titleMatch = withoutComments.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch
-    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, " "))
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, MAX_TITLE_CHARS)
+    ? countCodePointsAndSlice(
+        decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, " "))
+          .replace(/\s+/g, " ")
+          .trim(),
+        MAX_TITLE_CHARS,
+      ).sample
     : "";
 
   const stripped = withoutComments
@@ -306,12 +331,15 @@ export function extractHtmlMetadata(htmlText, maxTextChars = DEFAULT_VISIBLE_TEX
     .replace(/<[^>]+>/g, " ");
 
   const limit = Math.max(1, Number(maxTextChars) || DEFAULT_VISIBLE_TEXT_CHARS);
-  const visibleTextSample = decodeHtmlEntities(stripped)
+  const fullVisibleText = decodeHtmlEntities(stripped)
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, limit);
+    .trim();
+  const { sample: visibleTextSample, codePoints: visibleTextChars } = countCodePointsAndSlice(
+    fullVisibleText,
+    limit,
+  );
 
-  return { title, visibleTextSample };
+  return { title, visibleTextSample, visibleTextChars };
 }
 
 export function isWebpBuffer(buf) {
@@ -696,14 +724,19 @@ async function buildScrapeResponse({
   const visibleTextIsRendered = Boolean(
     r.visible_text_is_rendered ?? r.visibleTextIsRendered,
   );
-  if (html && (!title || (!visibleText && !visibleTextIsRendered))) {
+  let visibleTextChars = Number(r.visible_text_chars ?? r.visibleTextChars ?? 0) || 0;
+  if (html && (!title || (!visibleText && !visibleTextIsRendered) || (visibleTextChars <= 0 && !visibleTextIsRendered))) {
     const extracted = extractHtmlMetadata(html);
     if (!title) title = extracted.title;
     if (!visibleText && !visibleTextIsRendered) visibleText = extracted.visibleTextSample;
+    if (visibleTextChars <= 0 && !visibleTextIsRendered) visibleTextChars = extracted.visibleTextChars;
   }
 
-  title = title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_CHARS);
-  visibleText = visibleText.replace(/\s+/g, " ").trim().slice(0, DEFAULT_VISIBLE_TEXT_CHARS);
+  title = countCodePointsAndSlice(title.replace(/\s+/g, " ").trim(), MAX_TITLE_CHARS).sample;
+  const normalizedVisible = visibleText.replace(/\s+/g, " ").trim();
+  const slicedVisible = countCodePointsAndSlice(normalizedVisible, DEFAULT_VISIBLE_TEXT_CHARS);
+  visibleTextChars = Math.max(visibleTextChars, slicedVisible.codePoints);
+  visibleText = slicedVisible.sample;
 
   let bodyBytes = Number(r.body_bytes ?? r.bodyBytes ?? 0) || 0;
   if (bodyBytes <= 0 && html) {
@@ -737,6 +770,8 @@ async function buildScrapeResponse({
     content_type: contentType,
     body_bytes: bodyBytes,
     visible_text_sample: visibleText,
+    visible_text_chars: visibleTextChars,
+    visible_text_is_rendered: visibleTextIsRendered,
     headers_subset: headersSubset,
     timing_ms: Math.max(1, Math.round(timingMs)),
     peak_memory_mb: peakMemoryMb,
@@ -948,7 +983,7 @@ export function serveAdapter({
 // Shared browser navigation, challenge-settle & final-response helpers
 // ---------------------------------------------------------------------------
 
-export const CHALLENGE_SETTLE_MAX_MS = 12_000;
+export const CHALLENGE_SETTLE_MAX_MS = 18_000;
 const CHALLENGE_STATUSES = new Set([202, 403, 405, 429, 503]);
 const CHALLENGE_HEADERS = new Set([
   "cf-mitigated",
@@ -1243,15 +1278,31 @@ export async function readRenderedSnapshot(
           const docEl = document.documentElement;
           const body = document.body;
           const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
-          const rawText = hasBodyInnerText ? body.innerText : null;
+          const normText = hasBodyInnerText ? body.innerText.replace(/\s+/g, " ").trim() : null;
+          let cpLen = 0;
+          let sample = null;
+          if (normText !== null) {
+            let cutIdx = normText.length;
+            for (let i = 0; i < normText.length; i += 1) {
+              if (cpLen === textLimit) {
+                cutIdx = i;
+              }
+              const c = normText.charCodeAt(i);
+              if (c >= 0xd800 && c <= 0xdbff && i + 1 < normText.length) {
+                const n = normText.charCodeAt(i + 1);
+                if (n >= 0xdc00 && n <= 0xdfff) i += 1;
+              }
+              cpLen += 1;
+            }
+            sample = normText.slice(0, cutIdx);
+          }
           const locHref = window.location && typeof window.location.href === "string"
             ? window.location.href
             : "";
           return {
             html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
-            innerText: rawText === null
-              ? null
-              : rawText.replace(/\s+/g, " ").trim().slice(0, textLimit),
+            innerText: sample,
+            innerTextLen: cpLen,
             title: typeof document.title === "string" ? document.title : "",
             url: locHref,
           };
@@ -1276,11 +1327,12 @@ export async function readRenderedSnapshot(
         if (raw && typeof raw === "object") {
           let html = typeof raw.html === "string" ? raw.html : "";
           const hasInnerText = typeof raw.innerText === "string";
-          const innerText = hasInnerText
-            ? raw.innerText.replace(/\s+/g, " ").trim().slice(0, limit)
-            : "";
+          const normInner = hasInnerText ? raw.innerText.replace(/\s+/g, " ").trim() : "";
+          const slicedInner = countCodePointsAndSlice(normInner, limit);
+          const innerText = slicedInner.sample;
+          const innerTextLen = Math.max(slicedInner.codePoints, Number(raw.innerTextLen || 0) || 0);
           const title = typeof raw.title === "string"
-            ? raw.title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_CHARS)
+            ? countCodePointsAndSlice(raw.title.replace(/\s+/g, " ").trim(), MAX_TITLE_CHARS).sample
             : "";
           const pageUrl = readPageUrlSafe(page);
           const url = (typeof raw.url === "string" && raw.url.trim()) ? raw.url.trim() : pageUrl;
@@ -1296,6 +1348,7 @@ export async function readRenderedSnapshot(
           return {
             html,
             innerText,
+            innerTextLen,
             hasInnerText,
             title,
             url,
@@ -1622,9 +1675,19 @@ export async function navigateAndCapturePlaywright(
     finalUrl = snapshot.trackerUrl || req.url;
   }
 
-  const visibleTextSample = snapshot.hasInnerText
-    ? snapshot.innerText
-    : extractHtmlMetadata(snapshot.html, DEFAULT_VISIBLE_TEXT_CHARS).visibleTextSample;
+  let visibleTextSample;
+  let visibleTextChars;
+  if (snapshot.hasInnerText) {
+    visibleTextSample = snapshot.innerText;
+    visibleTextChars = Math.max(
+      countCodePointsAndSlice(visibleTextSample, 0).codePoints,
+      Number(snapshot.innerTextLen || 0) || 0,
+    );
+  } else {
+    const extracted = extractHtmlMetadata(snapshot.html, DEFAULT_VISIBLE_TEXT_CHARS);
+    visibleTextSample = extracted.visibleTextSample;
+    visibleTextChars = extracted.visibleTextChars;
+  }
 
   return {
     http_status: snapshot.httpStatus,
@@ -1633,6 +1696,7 @@ export async function navigateAndCapturePlaywright(
     content_type: headersSubset["content-type"] || "",
     body_bytes: Buffer.byteLength(snapshot.html, "utf8"),
     visible_text_sample: visibleTextSample,
+    visible_text_chars: visibleTextChars,
     visible_text_is_rendered: Boolean(snapshot.hasInnerText),
     headers_subset: headersSubset,
     html: snapshot.html,

@@ -435,16 +435,16 @@ func (n *noulValue) UnmarshalJSON(data []byte) error {
 }
 
 func buildJevRequest(model string, input Input, sanitizedText string) jevRequest {
-	safeText := SanitizeVisibleText(sanitizedText, DefaultVisibleTextMaxRunes)
-	if safeText == "" && input.VisibleTextSample != "" {
-		safeText = SanitizeVisibleText(input.VisibleTextSample, DefaultVisibleTextMaxRunes)
+	sourceText := input.VisibleTextSample
+	if sourceText == "" {
+		sourceText = sanitizedText
 	}
+	safeText := SanitizeVisibleText(sourceText, jevTextSampleMaxRunes)
 
-	rawForCount := input.VisibleTextSample
-	if rawForCount == "" {
-		rawForCount = sanitizedText
+	visibleTextChars := utf8.RuneCountInString(SanitizeVisibleText(sourceText, math.MaxInt))
+	if input.VisibleTextChars > visibleTextChars {
+		visibleTextChars = input.VisibleTextChars
 	}
-	visibleTextChars := utf8.RuneCountInString(SanitizeVisibleText(rawForCount, math.MaxInt))
 
 	var visibleTextRatio *float64
 	if input.BodyBytes > 0 {
@@ -474,16 +474,17 @@ func buildJevRequest(model string, input Input, sanitizedText string) jevRequest
 			"verdict": {
 				Type: "choice",
 				Instructions: "Classify the scrape attempt outcome from the page metadata, visible text sample, visible text count/ratio, Tier 1 reason, and screenshot evidence_quality. " +
-					"Classify button-click interstitials (e.g. 'continue shopping', 'verify device'), login/consent walls blocking main content, and unrendered/blank/empty-body shells (empty visible_text_sample or evidence_quality of degraded_blank/degraded_empty_body) as blocked, never pass.",
+					"Routine cookie preference banners, GDPR notices, or header 'Sign in / Log in' links on a page that also contains genuine site content are NOT blocking walls (classify as pass). " +
+					"Classify button-click interstitials (e.g. 'continue shopping', 'verify device'), full-page login/consent walls that replace or hide main content, and unrendered/blank/empty-body shells (empty or thin visible_text_sample with degraded_blank/degraded_empty_body) as blocked, never pass.",
 				Criteria: map[string]string{
-					string(VerdictPass):    "Target page returned genuine, substantive expected content without an anti-bot block, CAPTCHA, button-click interstitial, blocking login/consent wall, or blank/empty-body shell.",
-					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot or button-click interstitial (e.g. 'continue shopping', 'verify device'), login/consent wall blocking main content, rate-limit wall, or returned an unrendered/blank/empty-body shell (empty visible_text_sample or degraded_blank/degraded_empty_body).",
+					string(VerdictPass):    "Target page returned genuine, substantive expected content (even if a routine cookie banner or header sign-in button also appears) without an anti-bot block, CAPTCHA, button-click interstitial, or full-page wall replacing main content.",
+					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot or button-click interstitial (e.g. 'continue shopping', 'verify device'), full-page login/consent wall hiding main content, rate-limit wall, or returned an unrendered/blank/empty-body shell without substantive page content (empty visible_text_sample or degraded_blank/degraded_empty_body).",
 					string(VerdictError):   "Attempt failed due to transport failure, broken origin, 404/410 missing resource, or non-anti-bot server error.",
 				},
 			},
 			"is_blocked_or_challenge": {
 				Type:         "noul",
-				Instructions: "The response is an anti-bot block, WAF denial, CAPTCHA, button-click interstitial, blocking login/consent wall, or unrendered blank/empty-body challenge shell.",
+				Instructions: "The response is an anti-bot block, WAF denial, CAPTCHA, button-click interstitial, full-page login/consent wall replacing main content, or unrendered blank/empty-body challenge shell (false for real pages that merely display a cookie banner or header sign-in link).",
 			},
 		},
 	}

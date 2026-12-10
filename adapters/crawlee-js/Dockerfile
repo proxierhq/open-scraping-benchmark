@@ -4,15 +4,16 @@ FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    CRAWLEE_MEMORY_MBYTES=1800 \
+    CRAWLEE_MEMORY_MBYTES=3600 \
     ADAPTER_BIND_ADDR=:8090
 
 WORKDIR /app
 
-# Install headless Chromium runtime libraries explicitly (no virtual display).
+# Install virtual display + Chromium runtime libraries.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-liberation \
+    libatomic1 \
     libasound2 \
     libatk-bridge2.0-0 \
     libatk1.0-0 \
@@ -37,18 +38,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxfixes3 \
     libxkbcommon0 \
     libxrandr2 \
+    xvfb \
+    xauth \
     && rm -rf /var/lib/apt/lists/*
 
 COPY crawlee-js/package.json /app/package.json
 RUN npm install --omit=dev \
     && npx playwright install chromium
 
-COPY _shared/node_runtime.mjs /app/_shared/node_runtime.mjs
+COPY _shared/node_runtime.mjs _shared/entrypoint-xvfb.sh /app/_shared/
 COPY crawlee-js/app.mjs /app/app.mjs
 
-RUN chown -R node:node /app /ms-playwright
+RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
+    && chown -R node:node /app /ms-playwright
 
 USER node
 EXPOSE 8090
 
-ENTRYPOINT ["node", "/app/app.mjs"]
+ENTRYPOINT ["/app/_shared/entrypoint-xvfb.sh", "node", "/app/app.mjs"]

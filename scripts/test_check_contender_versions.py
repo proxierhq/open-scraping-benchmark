@@ -199,8 +199,8 @@ class TestVersionChecker(unittest.TestCase):
                     }
                 if "registry.npmjs.org/playwright" in url:
                     return {
-                        "versions": {"1.66.0": {}},
-                        "time": {"1.66.0": "2026-12-04T00:00:00.000Z"},
+                        "versions": {"1.67.0": {}},
+                        "time": {"1.67.0": "2026-12-04T00:00:00.000Z"},
                     }
                 if "crates.io/api/v1/crates/wreq" in url:
                     return {
@@ -251,7 +251,7 @@ class TestVersionChecker(unittest.TestCase):
             bumped_map = {b.slug: b.proposed_version for b in bumps}
             self.assertEqual(bumped_map["curl-cffi"], "0.18.0")
             self.assertEqual(bumped_map["wreq"], "0.16.6")
-            self.assertEqual(bumped_map["playwright"], "1.66.0")
+            self.assertEqual(bumped_map["playwright"], "1.67.0")
             self.assertEqual(bumped_map["obscura"], "0.3.0")
             self.assertEqual(bumped_map["firecrawl"], "2.12.0")
             self.assertEqual(bumped_map["chrome-cdp"], "159.0.8200.50")
@@ -263,8 +263,8 @@ class TestVersionChecker(unittest.TestCase):
             self.assertIn("cloakbrowser==0.6.5", (tmp_root / "adapters/cloakbrowser/requirements.txt").read_text())
             pw_pkg = json.loads((tmp_root / "adapters/playwright/package.json").read_text())
             cj_pkg = json.loads((tmp_root / "adapters/crawlee-js/package.json").read_text())
-            self.assertEqual(pw_pkg["dependencies"]["playwright"], "1.66.0")
-            self.assertEqual(cj_pkg["dependencies"]["playwright"], "1.66.0")
+            self.assertEqual(pw_pkg["dependencies"]["playwright"], "1.67.0")
+            self.assertEqual(cj_pkg["dependencies"]["playwright"], "1.67.0")
             self.assertIn("ARG OBSCURA_VERSION=v0.3.0", (tmp_root / "adapters/obscura/Dockerfile").read_text())
             self.assertIn("ARG CHROMIUM_VERSION=159.0.8200.50", (tmp_root / "adapters/chrome-cdp/Dockerfile").read_text())
             compose_text = (tmp_root / "compose.adapters.yaml").read_text()

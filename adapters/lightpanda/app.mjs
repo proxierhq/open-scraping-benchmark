@@ -9,6 +9,7 @@ import {
   CHALLENGE_SETTLE_MAX_MS,
   DEFAULT_VISIBLE_TEXT_CHARS,
   attachMainFrameResponseTracker,
+  countCodePointsAndSlice,
   extractHtmlMetadata,
   filterHeadersSubset,
   isTimeoutError,
@@ -74,7 +75,7 @@ function withTimeout(promise, ms, message, onTimeout) {
   });
 }
 
-export function resolveTimeoutMs(rawTimeoutMs, defaultMs = 30000) {
+export function resolveTimeoutMs(rawTimeoutMs, defaultMs = 60000) {
   const num = Number(rawTimeoutMs);
   if (Number.isFinite(num) && num > 0) {
     return Math.floor(num);
@@ -114,7 +115,7 @@ export function createLightpandaScrapeFn({
       },
     );
 
-    const timeoutMs = resolveTimeoutMs(req.timeout_ms, 30000);
+    const timeoutMs = resolveTimeoutMs(req.timeout_ms, 60000);
     const deadline = Date.now() + timeoutMs;
     const hardDeadlineMs = timeoutMs + Math.max(0, Number(deadlineGraceMs) || 0);
     let browser = null;
@@ -247,9 +248,18 @@ export function createLightpandaScrapeFn({
       // Preserve authoritative rendered innerText (including empty string "") whenever
       // JS evaluation succeeded; only fall back to HTML stripping when unavailable.
       const renderedTextAvailable = Boolean(snapshot.hasInnerText);
+      const fallbackMeta = renderedTextAvailable
+        ? null
+        : extractHtmlMetadata(html, DEFAULT_VISIBLE_TEXT_CHARS);
       const visibleTextSample = renderedTextAvailable
         ? String(snapshot.innerText || "")
-        : extractHtmlMetadata(html, DEFAULT_VISIBLE_TEXT_CHARS).visibleTextSample;
+        : fallbackMeta.visibleTextSample;
+      const visibleTextChars = renderedTextAvailable
+        ? Math.max(
+            countCodePointsAndSlice(visibleTextSample, 0).codePoints,
+            Number(snapshot.innerTextLen || 0) || 0,
+          )
+        : Number(fallbackMeta.visibleTextChars || countCodePointsAndSlice(visibleTextSample, 0).codePoints);
 
       return {
         http_status: snapshot.httpStatus,
@@ -258,6 +268,7 @@ export function createLightpandaScrapeFn({
         content_type: headersSubset["content-type"] || (html ? "text/html; charset=utf-8" : ""),
         body_bytes: Buffer.byteLength(html, "utf8"),
         visible_text_sample: visibleTextSample,
+        visible_text_chars: visibleTextChars,
         visible_text_is_rendered: renderedTextAvailable,
         headers_subset: headersSubset,
         html,
