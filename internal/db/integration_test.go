@@ -2147,17 +2147,17 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 		t.Fatalf("insert historical rollup: %v", err)
 	}
 
-	// 3. Apply migration 0012 through db.Migrate (real production upgrade path).
+	// 3. Apply migration 0012 (and any later migrations) through db.Migrate.
 	applied, err := db.Migrate(ctx, pool)
 	if err != nil {
 		t.Fatalf("db.Migrate (0012): %v", err)
 	}
-	if applied != 1 {
-		t.Fatalf("applied migrations = %d, want 1", applied)
+	if applied < 1 {
+		t.Fatalf("applied migrations = %d, want >= 1", applied)
 	}
 
 	// 4. Verify all 14 retired rows exist and are disabled, nordstrom.com is Custom,
-	//    historical attempt + screenshot reference + rollup survive, and active targets = 150.
+	//    historical attempt + screenshot reference + rollup survive, and active targets match seeds/targets.json.
 	var totalRetired, disabledRetired int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*), COUNT(*) FILTER (WHERE enabled = FALSE)
@@ -2212,8 +2212,8 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTargets(enabledOnly=true): %v", err)
 	}
-	if len(activeTargets) != 150 {
-		t.Errorf("active targets count = %d, want 150", len(activeTargets))
+	if len(activeTargets) != len(targets) {
+		t.Errorf("active targets count = %d, want %d", len(activeTargets), len(targets))
 	}
 
 	// 5. Re-executing 0012 SQL must be a strict no-op (updated_at unchanged on all touched rows).
@@ -2238,5 +2238,106 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 	}
 	if !nordstromUpdatedAfter.Equal(nordstromUpdatedAt) {
 		t.Errorf("nordstrom updated_at changed on rerun: before=%v after=%v", nordstromUpdatedAt, nordstromUpdatedAfter)
+	}
+}
+
+func TestMigration0013RetireSecGov(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+
+	// 1. Apply migrations strictly up through 0012.
+	pre0013 := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("read migrations.FS: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") || entry.Name() >= "0013_" {
+			continue
+		}
+		data, readErr := fs.ReadFile(migrations.FS, entry.Name())
+		if readErr != nil {
+			t.Fatalf("read %s: %v", entry.Name(), readErr)
+		}
+		pre0013[entry.Name()] = &fstest.MapFile{Data: data}
+	}
+	if _, err := db.MigrateFS(ctx, pool, pre0013); err != nil {
+		t.Fatalf("apply pre-0013 migrations: %v", err)
+	}
+
+	// 2. Seed current targets and re-insert enabled sec.gov to simulate pre-0013 staging DB.
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	targets, err := seed.LoadTargetsFile("../../seeds/targets.json")
+	if err != nil {
+		t.Fatalf("LoadTargetsFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, targets); err != nil {
+		t.Fatalf("seed.UpsertAll: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.targets (domain, url, category, anti_bot, enabled)
+		VALUES ('sec.gov', 'https://www.sec.gov/edgar/searchedgar/companysearch', 'finance', 'Akamai', TRUE)
+		ON CONFLICT (domain) DO UPDATE SET enabled = TRUE
+	`); err != nil {
+		t.Fatalf("insert sec.gov fixture: %v", err)
+	}
+
+	// 3. Apply migration 0013 via db.Migrate.
+	applied, err := db.Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("db.Migrate (0013): %v", err)
+	}
+	if applied < 1 {
+		t.Fatalf("applied migrations = %d, want >= 1", applied)
+	}
+
+	var enabled bool
+	var updatedBefore time.Time
+	if err := pool.QueryRow(ctx, `SELECT enabled, updated_at FROM bench.targets WHERE domain = 'sec.gov'`).Scan(&enabled, &updatedBefore); err != nil {
+		t.Fatalf("query sec.gov: %v", err)
+	}
+	if enabled {
+		t.Errorf("sec.gov enabled = true, want false")
+	}
+
+	store := db.NewStore(pool)
+	activeTargets, err := store.ListTargets(ctx, true)
+	if err != nil {
+		t.Fatalf("ListTargets(enabledOnly=true): %v", err)
+	}
+	if len(activeTargets) != len(targets) {
+		t.Errorf("active targets count = %d, want %d", len(activeTargets), len(targets))
+	}
+	for _, tgt := range activeTargets {
+		if tgt.Domain == "sec.gov" {
+			t.Errorf("sec.gov must not appear in enabled targets after migration 0013")
+		}
+	}
+
+	// 4. Re-executing 0013 SQL must be a no-op with updated_at unchanged.
+	time.Sleep(15 * time.Millisecond)
+	sql0013, err := fs.ReadFile(migrations.FS, "0013_retire_sec_gov.sql")
+	if err != nil {
+		t.Fatalf("read 0013_retire_sec_gov.sql: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sql0013)); err != nil {
+		t.Fatalf("re-execute 0013_retire_sec_gov.sql: %v", err)
+	}
+	var updatedAfter time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM bench.targets WHERE domain = 'sec.gov'`).Scan(&updatedAfter); err != nil {
+		t.Fatalf("query sec.gov updated_at after rerun: %v", err)
+	}
+	if !updatedAfter.Equal(updatedBefore) {
+		t.Errorf("sec.gov updated_at changed on rerun: before=%v after=%v", updatedBefore, updatedAfter)
 	}
 }

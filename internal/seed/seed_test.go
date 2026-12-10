@@ -1,6 +1,7 @@
 package seed
 
 import (
+	"context"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/ssrf"
 )
 
 func TestLoadRepositorySeeds(t *testing.T) {
@@ -100,8 +102,8 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTargetsFile(%s) error: %v", targetsPath, err)
 	}
-	if len(targets) != 150 {
-		t.Fatalf("targets count = %d, want 150", len(targets))
+	if len(targets) != 149 {
+		t.Fatalf("targets count = %d, want 149", len(targets))
 	}
 
 	retiredDomains := map[string]bool{
@@ -119,6 +121,7 @@ func TestLoadRepositorySeeds(t *testing.T) {
 		"budget.com":                true,
 		"bedbathandbeyond.com":      true,
 		"jcpenney.com":              true,
+		"sec.gov":                   true,
 	}
 	allowedAntiBots := map[string]bool{
 		"Akamai":      true,
@@ -174,6 +177,10 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			t.Fatalf("db.ValidateTargetURL(%q) succeeded, want error", badURL)
 		}
 	}
+	policyChecker := ssrf.NewPolicyChecker(nil)
+	if err := policyChecker.CheckHost(context.Background(), "sec.gov"); err == nil {
+		t.Fatal("ssrf.PolicyChecker.CheckHost(sec.gov) succeeded, want restricted-TLD error")
+	}
 	for _, tgt := range targets {
 		if retiredDomains[tgt.Domain] {
 			t.Errorf("retired duplicate target %q must not appear in seeds/targets.json", tgt.Domain)
@@ -182,8 +189,14 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			t.Errorf("target %q uses unexpected anti_bot %q", tgt.Domain, tgt.AntiBot)
 		}
 		antiBotCounts[tgt.AntiBot]++
+		if err := policyChecker.CheckHost(context.Background(), tgt.Domain); err != nil {
+			t.Errorf("target %q failed SSRF host policy check: %v", tgt.Domain, err)
+		}
 		if _, err := db.ValidateTargetURL(tgt.URL); err != nil {
 			t.Errorf("target %q failed db.ValidateTargetURL(%q): %v", tgt.Domain, tgt.URL, err)
+		}
+		if _, err := ssrf.NormalizeTarget(tgt.URL); err != nil {
+			t.Errorf("target %q failed ssrf.NormalizeTarget(%q): %v", tgt.Domain, tgt.URL, err)
 		}
 		u, err := url.Parse(tgt.URL)
 		if err != nil {
@@ -193,6 +206,9 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			t.Errorf("target %q url %q must use https scheme", tgt.Domain, tgt.URL)
 		}
 		host := strings.ToLower(u.Hostname())
+		if err := policyChecker.CheckHost(context.Background(), host); err != nil {
+			t.Errorf("target %q url host %q failed SSRF policy check: %v", tgt.Domain, host, err)
+		}
 		if host != tgt.Domain && !strings.HasSuffix(host, "."+tgt.Domain) {
 			t.Errorf("target %q url host %q does not match domain", tgt.Domain, host)
 		}

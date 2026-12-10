@@ -875,13 +875,6 @@
     "enabled": true
   },
   {
-    "domain": "sec.gov",
-    "url": "https://www.sec.gov/edgar/searchedgar/companysearch",
-    "category": "finance",
-    "anti_bot": "Akamai",
-    "enabled": true
-  },
-  {
     "domain": "coingecko.com",
     "url": "https://www.coingecko.com/en/coins/bitcoin",
     "category": "finance",
