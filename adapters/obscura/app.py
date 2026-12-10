@@ -203,14 +203,26 @@ def _lookup_exit_ip_geo(
         proxy_headers["Proxy-Authorization"] = f"Basic {token}"
 
     done = threading.Event()
-    result_holder: dict[str, Any] = {"geo": None, "conn": None}
+    result_holder: dict[str, Any] = {"geo": None, "conn": None, "sock": None, "resp": None}
 
     def _close_active_conn() -> None:
+        sockets: list[Any] = []
+        retained_sock = result_holder.get("sock")
+        if retained_sock is not None:
+            sockets.append(retained_sock)
         conn = result_holder.get("conn")
-        if conn is None:
-            return
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
+        if conn is not None:
+            conn_sock = getattr(conn, "sock", None)
+            if conn_sock is not None and conn_sock not in sockets:
+                sockets.append(conn_sock)
+        resp = result_holder.get("resp")
+        if resp is not None:
+            fp = getattr(resp, "fp", None)
+            raw_fp = getattr(fp, "raw", None)
+            resp_sock = getattr(raw_fp, "_sock", None)
+            if resp_sock is not None and resp_sock not in sockets:
+                sockets.append(resp_sock)
+        for sock in sockets:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -219,10 +231,16 @@ def _lookup_exit_ip_geo(
                 sock.close()
             except OSError:
                 pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _worker() -> None:
         try:
@@ -246,18 +264,22 @@ def _lookup_exit_ip_geo(
             result_holder["conn"] = conn
 
             conn.connect()
+            active_sock = conn.sock
+            if active_sock is not None:
+                result_holder["sock"] = active_sock
             rem = geo_deadline - time.monotonic()
             if rem <= 0.02:
                 return
-            if conn.sock is not None:
-                conn.sock.settimeout(rem)
+            if active_sock is not None:
+                active_sock.settimeout(rem)
             conn.request("GET", req_target, headers=req_headers)
             rem = geo_deadline - time.monotonic()
             if rem <= 0.02:
                 return
-            if conn.sock is not None:
-                conn.sock.settimeout(rem)
+            if active_sock is not None:
+                active_sock.settimeout(rem)
             resp = conn.getresponse()
+            result_holder["resp"] = resp
             if resp.status != 200:
                 return
 
@@ -267,8 +289,8 @@ def _lookup_exit_ip_geo(
                 rem = geo_deadline - time.monotonic()
                 if rem <= 0.0:
                     return
-                if conn.sock is not None:
-                    conn.sock.settimeout(rem)
+                if active_sock is not None:
+                    active_sock.settimeout(rem)
                 chunk = resp.read1(min(1024, _GEO_LOOKUP_MAX_BYTES - total))
                 if not chunk:
                     break

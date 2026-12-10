@@ -162,6 +162,8 @@ def _read_botasaurus_snapshot(
     driver: Any,
     captured: dict[str, Any],
     deadline: float,
+    *,
+    allow_unbounded_fallback: bool = True,
 ) -> dict[str, Any]:
     """Read an atomic single-eval JS snapshot paired with main-frame status/headers."""
     for attempt in range(2):
@@ -190,6 +192,8 @@ def _read_botasaurus_snapshot(
                 parsed = None
 
         if parsed is None:
+            if not allow_unbounded_fallback:
+                break
             html_val = ""
             for _ in range(2):
                 if (deadline - time.monotonic()) <= 0.05:
@@ -462,7 +466,11 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 driver_busy = True
                 raise TimeoutError("botasaurus cloudflare bypass exceeded scrape deadline")
             if time.monotonic() < settle_deadline - 0.1:
-                snap = _read_botasaurus_snapshot(driver, captured, settle_deadline)
+                next_snap = _read_botasaurus_snapshot(
+                    driver, captured, settle_deadline, allow_unbounded_fallback=False
+                )
+                if next_snap.get("html") or next_snap.get("has_inner_text"):
+                    snap = next_snap
 
         while time.monotonic() < settle_deadline and looks_like_challenge(
             snap["status"],
@@ -477,7 +485,11 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             time.sleep(sleep_s)
             if time.monotonic() >= settle_deadline - 0.05:
                 break
-            snap = _read_botasaurus_snapshot(driver, captured, settle_deadline)
+            next_snap = _read_botasaurus_snapshot(
+                driver, captured, settle_deadline, allow_unbounded_fallback=False
+            )
+            if next_snap.get("html") or next_snap.get("has_inner_text"):
+                snap = next_snap
 
         screenshot_bytes, snap = _capture_botasaurus_screenshot_and_sync(
             driver, req, captured, snap, deadline

@@ -283,23 +283,42 @@ class TestObscuraProxyGating(unittest.TestCase):
         import time as _time
         from unittest import mock as _mock
 
-        # 1. Slow-drip proxy response must terminate within total wall-clock timeout_sec.
+        # 1. Slow-drip proxy response must terminate within total wall-clock timeout_sec
+        # AND close the peer socket promptly (even with Connection: close clearing conn.sock).
         drip_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         drip_srv.bind(("127.0.0.1", 0))
         drip_srv.listen(1)
         drip_port = drip_srv.getsockname()[1]
+        peer_closed = _threading.Event()
 
         def serve_slow_drip() -> None:
             try:
                 conn, _ = drip_srv.accept()
                 try:
                     conn.recv(4096)
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n")
-                    for _ in range(20):
-                        conn.sendall(b" ")
-                        _time.sleep(0.05)
-                except OSError:
-                    pass
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Connection: close\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 500\r\n\r\n"
+                    )
+                    conn.settimeout(0.05)
+                    for _ in range(30):
+                        try:
+                            conn.sendall(b" ")
+                        except OSError:
+                            peer_closed.set()
+                            return
+                        try:
+                            data = conn.recv(1)
+                            if data == b"":
+                                peer_closed.set()
+                                return
+                        except _socket.timeout:
+                            pass
+                        except OSError:
+                            peer_closed.set()
+                            return
                 finally:
                     conn.close()
             finally:
@@ -317,9 +336,10 @@ class TestObscuraProxyGating(unittest.TestCase):
                 use_tls=False,
             )
         elapsed = _time.monotonic() - started
-        t1.join(timeout=2.0)
         self.assertIsNone(res)
-        self.assertLess(elapsed, 0.7, f"slow-drip geo lookup exceeded wall-clock bound: {elapsed:.2f}s")
+        self.assertLess(elapsed, 0.45, f"slow-drip geo lookup exceeded wall-clock bound: {elapsed:.2f}s")
+        self.assertTrue(peer_closed.wait(timeout=0.3), "peer socket was not closed promptly after geo timeout")
+        t1.join(timeout=2.0)
 
         # 2. Valid proxy response succeeds strictly through proxy even with NO_PROXY=* set.
         ok_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
