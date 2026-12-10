@@ -9,6 +9,7 @@ from obscura.app import (
     _MinimalWS,
     _ObscuraCDPSession,
     _build_obscura_scrape_result,
+    _lookup_exit_ip_geo,
     _read_obscura_snapshot,
     build_fetch_command,
     build_serve_command,
@@ -272,7 +273,92 @@ class TestObscuraProxyGating(unittest.TestCase):
             supports_screenshots=False,
         )
         self.assertEqual(wire["visible_text_sample"], "")
+        self.assertEqual(wire["visible_text_is_rendered"], True)
         self.assertEqual(wire["body_bytes"], len(hidden_html.encode("utf-8")))
+
+    def test_exit_ip_geo_lookup_enforces_wall_clock_deadline_and_ignores_no_proxy(self) -> None:
+        import os as _os
+        import socket as _socket
+        import threading as _threading
+        import time as _time
+        from unittest import mock as _mock
+
+        # 1. Slow-drip proxy response must terminate within total wall-clock timeout_sec.
+        drip_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        drip_srv.bind(("127.0.0.1", 0))
+        drip_srv.listen(1)
+        drip_port = drip_srv.getsockname()[1]
+
+        def serve_slow_drip() -> None:
+            try:
+                conn, _ = drip_srv.accept()
+                try:
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n")
+                    for _ in range(20):
+                        conn.sendall(b" ")
+                        _time.sleep(0.05)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            finally:
+                drip_srv.close()
+
+        t1 = _threading.Thread(target=serve_slow_drip, daemon=True)
+        t1.start()
+        started = _time.monotonic()
+        with _mock.patch.dict(_os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            res = _lookup_exit_ip_geo(
+                f"http://user:pass@127.0.0.1:{drip_port}",
+                timeout_sec=0.25,
+                target_host="ipinfo.io",
+                target_port=80,
+                use_tls=False,
+            )
+        elapsed = _time.monotonic() - started
+        t1.join(timeout=2.0)
+        self.assertIsNone(res)
+        self.assertLess(elapsed, 0.7, f"slow-drip geo lookup exceeded wall-clock bound: {elapsed:.2f}s")
+
+        # 2. Valid proxy response succeeds strictly through proxy even with NO_PROXY=* set.
+        ok_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        ok_srv.bind(("127.0.0.1", 0))
+        ok_srv.listen(1)
+        ok_port = ok_srv.getsockname()[1]
+        seen_req: list[bytes] = []
+
+        def serve_ok() -> None:
+            try:
+                conn, _ = ok_srv.accept()
+                try:
+                    seen_req.append(conn.recv(4096))
+                    body = b'{"timezone":"America/New_York","loc":"40.7128,-74.0060"}'
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode("ascii")
+                        + b"\r\n\r\n"
+                        + body
+                    )
+                finally:
+                    conn.close()
+            finally:
+                ok_srv.close()
+
+        t2 = _threading.Thread(target=serve_ok, daemon=True)
+        t2.start()
+        with _mock.patch.dict(_os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            geo = _lookup_exit_ip_geo(
+                f"http://user:pass@127.0.0.1:{ok_port}",
+                timeout_sec=1.0,
+                target_host="ipinfo.io",
+                target_port=80,
+                use_tls=False,
+            )
+        t2.join(timeout=2.0)
+        self.assertEqual(geo, ("America/New_York", "40.7128,-74.0060"))
+        self.assertEqual(len(seen_req), 1)
+        self.assertIn(b"Proxy-Authorization: Basic ", seen_req[0])
 
 
 if __name__ == "__main__":

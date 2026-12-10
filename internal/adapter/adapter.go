@@ -69,8 +69,9 @@ type ScrapeResponse struct {
 	Title             string            `json:"title"`
 	ContentType       string            `json:"content_type"`
 	BodyBytes         int64             `json:"body_bytes"`
-	VisibleTextSample string            `json:"visible_text_sample"`
-	VisibleTextChars  int               `json:"visible_text_chars,omitempty"`
+	VisibleTextSample     string            `json:"visible_text_sample"`
+	VisibleTextChars      int               `json:"visible_text_chars,omitempty"`
+	VisibleTextIsRendered bool              `json:"visible_text_is_rendered,omitempty"`
 	HeadersSubset     map[string]string `json:"headers_subset"`
 	TimingMS          int               `json:"timing_ms"`
 	PeakMemoryMB      *float64          `json:"peak_memory_mb,omitempty"`

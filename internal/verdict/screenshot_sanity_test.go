@@ -809,18 +809,40 @@ func TestEngineScreenshotSanityAndTier2Guards(t *testing.T) {
 		}
 		engine := NewEngine(spy)
 		res := engine.Evaluate(context.Background(), Input{
-			TargetURL:         "https://www.imdb.com/chart/top/",
-			FinalURL:          "https://www.imdb.com/chart/top/",
-			HTTPStatus:        200,
-			Title:             "IMDb Top 250 movies",
-			ContentType:       "text/html",
-			BodyBytes:         1_250_000,
-			VisibleTextSample: strings.Repeat("The Shawshank Redemption 1994 9.3 The Godfather 1972 9.2 ", 50),
-			VisibleTextChars:  4_500,
-			ScreenshotBytes:   blankWebP,
+			TargetURL:             "https://www.imdb.com/chart/top/",
+			FinalURL:              "https://www.imdb.com/chart/top/",
+			HTTPStatus:            200,
+			Title:                 "IMDb Top 250 movies",
+			ContentType:           "text/html",
+			BodyBytes:             1_250_000,
+			VisibleTextSample:     strings.Repeat("The Shawshank Redemption 1994 9.3 The Godfather 1972 9.2 ", 50),
+			VisibleTextChars:      4_500,
+			VisibleTextIsRendered: true,
+			ContenderKind:         "browser",
+			ScreenshotBytes:       blankWebP,
 		})
 		if res.Verdict != VerdictPass || res.EvidenceQuality != EvidenceDegradedBlank {
 			t.Fatalf("got (%q, %q, %q), want (pass, degraded_blank)", res.Verdict, res.Reason, res.EvidenceQuality)
+		}
+	})
+
+	t.Run("unrendered raw HTML fallback on 1.2MB blank page cannot bypass low-ratio or blank-screenshot guards", func(t *testing.T) {
+		engine := NewEngine(nil)
+		res := engine.Evaluate(context.Background(), Input{
+			TargetURL:             "https://hidden-shell.example.com/page",
+			FinalURL:              "https://hidden-shell.example.com/page",
+			HTTPStatus:            200,
+			Title:                 "Hidden Shell",
+			ContentType:           "text/html",
+			BodyBytes:             1_200_000,
+			VisibleTextSample:     strings.Repeat("Hidden non-rendered boilerplate text in raw HTML fallback. ", 40),
+			VisibleTextChars:      2_249,
+			VisibleTextIsRendered: false,
+			ContenderKind:         "browser",
+			ScreenshotBytes:       blankWebP,
+		})
+		if res.Verdict != VerdictBlocked || res.EvidenceQuality != EvidenceDegradedBlank {
+			t.Fatalf("got (%q, %q, %q), want (blocked, degraded_blank)", res.Verdict, res.Reason, res.EvidenceQuality)
 		}
 	})
 

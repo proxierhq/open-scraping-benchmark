@@ -50,6 +50,7 @@ class TestShardBrowserCleanupOrder(unittest.TestCase):
         events: list[str] = []
         overrides_seen: list[dict[str, object]] = []
         launch_kwargs_seen: list[dict[str, object]] = []
+        profiles_dirs_seen: list[str] = []
 
         class FakeProfile:
             def with_override(self, **kwargs: object) -> FakeProfile:
@@ -60,12 +61,17 @@ class TestShardBrowserCleanupOrder(unittest.TestCase):
         class FakeSession:
             cdp_url = "http://127.0.0.1:9222"
 
+            def __init__(self, profiles_dir: str) -> None:
+                self._profiles_dir = profiles_dir
+
             def stop(self) -> None:
-                events.append("stop")
+                events.append(f"stop:exists={os.path.isdir(self._profiles_dir)}")
 
         class FakeShardX:
-            def __init__(self, cache_dir: str | None = None) -> None:
+            def __init__(self, cache_dir: str | None = None, profiles_dir: str | None = None) -> None:
                 self.cache_dir = cache_dir
+                self.profiles_dir = profiles_dir or ""
+                profiles_dirs_seen.append(self.profiles_dir)
 
             def create_profile(self, platform: str = "Windows") -> FakeProfile:
                 events.append(f"create_profile:{platform}")
@@ -74,7 +80,7 @@ class TestShardBrowserCleanupOrder(unittest.TestCase):
             def launch(self, profile: FakeProfile, **kwargs: object) -> FakeSession:
                 launch_kwargs_seen.append(dict(kwargs))
                 events.append("launch")
-                return FakeSession()
+                return FakeSession(self.profiles_dir)
 
         class FailingChromium:
             def connect_over_cdp(self, url: str) -> object:
@@ -105,8 +111,11 @@ class TestShardBrowserCleanupOrder(unittest.TestCase):
 
         self.assertEqual(
             events,
-            ["create_profile:Windows", "with_override", "launch", "connect_over_cdp_fail", "stop"],
+            ["create_profile:Windows", "with_override", "launch", "connect_over_cdp_fail", "stop:exists=True"],
         )
+        self.assertEqual(len(profiles_dirs_seen), 1)
+        self.assertTrue(bool(profiles_dirs_seen[0]))
+        self.assertFalse(os.path.exists(profiles_dirs_seen[0]))
         self.assertEqual(
             overrides_seen,
             [{"timezone": "auto", "navigator": {"language": "auto"}, "geolocation": {"mode": "auto"}}],

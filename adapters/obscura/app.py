@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import json
 import os
 import re
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import time
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
-from urllib.request import ProxyHandler, build_opener, urlopen
+from urllib.request import urlopen
 
 from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
@@ -32,8 +34,11 @@ from _shared.py_runtime import (
 
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
-_GEO_LOOKUP_URL = "https://ipinfo.io/json"
+_GEO_LOOKUP_HOST = "ipinfo.io"
+_GEO_LOOKUP_PORT = 443
+_GEO_LOOKUP_PATH = "/json"
 _GEO_LOOKUP_TIMEOUT_SEC = 3.0
+_GEO_LOOKUP_MAX_BYTES = 8192
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$"
 )
@@ -161,22 +166,91 @@ def build_serve_command(
     return cmd
 
 
-def _lookup_exit_ip_geo(canonical_proxy: str, timeout_sec: float = _GEO_LOOKUP_TIMEOUT_SEC) -> tuple[str, str] | None:
-    """Best-effort exit-IP timezone and geolocation lookup through the attempt's proxy.
+def _lookup_exit_ip_geo(
+    canonical_proxy: str,
+    timeout_sec: float = _GEO_LOOKUP_TIMEOUT_SEC,
+    *,
+    target_host: str = _GEO_LOOKUP_HOST,
+    target_port: int = _GEO_LOOKUP_PORT,
+    target_path: str = _GEO_LOOKUP_PATH,
+    use_tls: bool = True,
+) -> tuple[str, str] | None:
+    """Best-effort exit-IP timezone and geolocation lookup strictly through canonical_proxy.
 
-    Returns (timezone, "lat,lon") on success, or None if unavailable/timed out.
+    Uses an explicit HTTP CONNECT tunnel (or explicit proxy HTTPConnection when use_tls=False
+    in unit tests) rather than urllib ProxyHandler so NO_PROXY environment variables can never
+    bypass the proxy into a direct connection, and enforces a strict total wall-clock deadline
+    across connect, handshake, headers, and chunked body reads.
     """
-    if not canonical_proxy or timeout_sec <= 0.2:
+    if not canonical_proxy or timeout_sec <= 0.1:
         return None
-    scheme = urlsplit(canonical_proxy).scheme.lower()
-    if scheme not in ("http", "https"):
+    parsed = urlsplit(canonical_proxy)
+    scheme = parsed.scheme.lower()
+    if scheme != "http" or not parsed.hostname or parsed.port is None:
         return None
+
+    geo_deadline = time.monotonic() + timeout_sec
+    proxy_headers: dict[str, str] = {}
+    if parsed.username is not None:
+        user = unquote(parsed.username)
+        pwd = unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        proxy_headers["Proxy-Authorization"] = f"Basic {token}"
+
+    conn: http.client.HTTPConnection | None = None
     try:
-        opener = build_opener(ProxyHandler({"http": canonical_proxy, "https": canonical_proxy}))
-        with opener.open(_GEO_LOOKUP_URL, timeout=timeout_sec) as resp:
-            if getattr(resp, "status", 200) != 200:
+        rem = geo_deadline - time.monotonic()
+        if rem <= 0.05:
+            return None
+        if use_tls:
+            conn = http.client.HTTPSConnection(
+                parsed.hostname,
+                parsed.port,
+                timeout=rem,
+                context=ssl.create_default_context(),
+            )
+            conn.set_tunnel(target_host, target_port, headers=proxy_headers or None)
+            req_target = target_path
+            req_headers = {"Host": target_host, "Connection": "close"}
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=rem)
+            req_target = f"http://{target_host}:{target_port}{target_path}"
+            req_headers = {"Host": target_host, "Connection": "close", **proxy_headers}
+
+        conn.connect()
+        if conn.sock is not None:
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
                 return None
-            data = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
+            conn.sock.settimeout(rem)
+        conn.request("GET", req_target, headers=req_headers)
+        if conn.sock is not None:
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return None
+            conn.sock.settimeout(rem)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+
+        chunks: list[bytes] = []
+        total = 0
+        while total < _GEO_LOOKUP_MAX_BYTES:
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            sock = conn.sock
+            if sock is not None:
+                sock.settimeout(rem)
+            chunk = resp.read1(min(1024, _GEO_LOOKUP_MAX_BYTES - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+
+        if time.monotonic() > geo_deadline:
+            return None
+        data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
         tz = str(data.get("timezone") or "").strip()
         loc = str(data.get("loc") or "").strip()
         if tz and "," in loc:
@@ -186,6 +260,12 @@ def _lookup_exit_ip_geo(canonical_proxy: str, timeout_sec: float = _GEO_LOOKUP_T
             return tz, f"{lat_s},{lon_s}"
     except Exception:
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 

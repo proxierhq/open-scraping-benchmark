@@ -30,66 +30,59 @@ async function scrape(req) {
     ? new ProxyConfiguration({ proxyUrls: [req.proxy_url] })
     : undefined;
 
-  const crawler = new PlaywrightCrawler(
-    {
-      headless: false,
-      maxConcurrency: 1,
-      maxRequestRetries: 0,
-      maxSessionRotations: 0,
-      retryOnBlocked: false,
-      sessionPoolOptions: { blockedStatusCodes: [] },
-      useSessionPool: false,
-      navigationTimeoutSecs: timeoutSecs,
-      requestHandlerTimeoutSecs: timeoutSecs + 15,
-      proxyConfiguration,
-      launchContext: {
-        launchOptions: {
-          args: ["--no-sandbox", "--disable-dev-shm-usage"],
-        },
-      },
-      browserPoolOptions: {
-        useFingerprints: true,
-      },
-      preNavigationHooks: [
-        async ({ page }, gotoOptions) => {
-          trackedPage = page;
-          tracker = attachMainFrameResponseTracker(page);
-          await page.setViewportSize({ width: 1280, height: 720 }).catch(() => {});
-          if (gotoOptions && typeof gotoOptions === "object") {
-            gotoOptions.waitUntil = "load";
-          }
-        },
-      ],
-      async requestHandler({ page, response }) {
-        captured = await navigateAndCapturePlaywright(page, req, {
-          skipGoto: true,
-          initialResponse: response,
-          tracker,
-          deadlineMs,
-        });
-      },
-      async failedRequestHandler({ page, response }, error) {
-        // If Crawlee aborted after a real HTTP response (e.g. 403/429/503 or load timeout
-        // on a page whose DOM already loaded), capture the response cleanly instead of throwing.
-        const activePage = page || trackedPage;
-        if (activePage && tracker && tracker.status > 0) {
-          try {
-            captured = await navigateAndCapturePlaywright(activePage, req, {
-              skipGoto: true,
-              initialResponse: response,
-              tracker,
-              deadlineMs,
-            });
-            return;
-          } catch {
-            // Fall through to report the underlying error.
-          }
-        }
-        capturedErr = error;
+  const crawler = new PlaywrightCrawler({
+    configuration: config,
+    headless: false,
+    maxConcurrency: 1,
+    maxRequestRetries: 0,
+    retryOnBlocked: false,
+    blockedStatusCodes: [],
+    navigationTimeoutSecs: timeoutSecs,
+    requestHandlerTimeoutSecs: timeoutSecs + 15,
+    proxyConfiguration,
+    launchContext: {
+      launchOptions: {
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
       },
     },
-    config,
-  );
+    preNavigationHooks: [
+      async ({ page, gotoOptions }) => {
+        trackedPage = page;
+        tracker = attachMainFrameResponseTracker(page);
+        await page.setViewportSize({ width: 1280, height: 720 }).catch(() => {});
+        if (gotoOptions && typeof gotoOptions === "object") {
+          gotoOptions.waitUntil = "load";
+        }
+      },
+    ],
+    async requestHandler({ page, response }) {
+      captured = await navigateAndCapturePlaywright(page, req, {
+        skipGoto: true,
+        initialResponse: response,
+        tracker,
+        deadlineMs,
+      });
+    },
+    async failedRequestHandler({ page, response }, error) {
+      // If Crawlee aborted after a real HTTP response (e.g. 403/429/503 or load timeout
+      // on a page whose DOM already loaded), capture the response cleanly instead of throwing.
+      const activePage = page || trackedPage;
+      if (activePage && tracker && tracker.status > 0) {
+        try {
+          captured = await navigateAndCapturePlaywright(activePage, req, {
+            skipGoto: true,
+            initialResponse: response,
+            tracker,
+            deadlineMs,
+          });
+          return;
+        } catch {
+          // Fall through to report the underlying error.
+        }
+      }
+      capturedErr = error;
+    },
+  });
 
   try {
     await crawler.run([req.url]);

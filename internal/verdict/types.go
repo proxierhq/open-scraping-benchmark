@@ -48,9 +48,11 @@ type Input struct {
 	Title               string
 	ContentType         string
 	BodyBytes           int64
-	VisibleTextSample   string
-	VisibleTextChars    int
-	HeadersSubset       map[string]string
+	VisibleTextSample     string
+	VisibleTextChars      int
+	VisibleTextIsRendered bool
+	ContenderKind         string
+	HeadersSubset         map[string]string
 	ErrorKind           string
 	ErrorMessage        string
 	IsLiveUnknownDomain bool

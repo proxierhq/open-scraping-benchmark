@@ -641,6 +641,7 @@ def _build_scrape_response(
         "body_bytes": body_bytes,
         "visible_text_sample": visible_text,
         "visible_text_chars": visible_text_chars,
+        "visible_text_is_rendered": bool(res.visible_text_is_rendered),
         "headers_subset": headers_subset,
         "timing_ms": max(1, int(timing_ms)),
         "peak_memory_mb": peak_memory_mb,
@@ -925,13 +926,30 @@ RENDERED_SNAPSHOT_PLAYWRIGHT_JS = f"""() => {{
   const body = document.body;
   const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
   const normText = hasBodyInnerText ? body.innerText.replace(/\\s+/g, " ").trim() : null;
+  let cpLen = 0;
+  let sample = null;
+  if (normText !== null) {{
+    let cutIdx = normText.length;
+    for (let i = 0; i < normText.length; i += 1) {{
+      if (cpLen === {DEFAULT_VISIBLE_TEXT_CHARS}) {{
+        cutIdx = i;
+      }}
+      const c = normText.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < normText.length) {{
+        const n = normText.charCodeAt(i + 1);
+        if (n >= 0xdc00 && n <= 0xdfff) i += 1;
+      }}
+      cpLen += 1;
+    }}
+    sample = normText.slice(0, cutIdx);
+  }}
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
   return {{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
-    innerText: normText === null ? null : normText.slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
-    innerTextLen: normText === null ? 0 : normText.length,
+    innerText: sample,
+    innerTextLen: cpLen,
     title: typeof document.title === "string" ? document.title : "",
     url: locHref,
   }};
@@ -942,13 +960,30 @@ RENDERED_SNAPSHOT_CDP_JS = f"""(() => {{
   const body = document.body;
   const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
   const normText = hasBodyInnerText ? body.innerText.replace(/\\s+/g, " ").trim() : null;
+  let cpLen = 0;
+  let sample = null;
+  if (normText !== null) {{
+    let cutIdx = normText.length;
+    for (let i = 0; i < normText.length; i += 1) {{
+      if (cpLen === {DEFAULT_VISIBLE_TEXT_CHARS}) {{
+        cutIdx = i;
+      }}
+      const c = normText.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < normText.length) {{
+        const n = normText.charCodeAt(i + 1);
+        if (n >= 0xdc00 && n <= 0xdfff) i += 1;
+      }}
+      cpLen += 1;
+    }}
+    sample = normText.slice(0, cutIdx);
+  }}
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
   return JSON.stringify({{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
-    innerText: normText === null ? null : normText.slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
-    innerTextLen: normText === null ? 0 : normText.length,
+    innerText: sample,
+    innerTextLen: cpLen,
     title: typeof document.title === "string" ? document.title : "",
     url: locHref,
   }});
@@ -1345,6 +1380,7 @@ def run_scrape_in_subprocess(
     *,
     adapter_slug: str = "adapter",
     grace_sec: float = 8.0,
+    extra_env: Mapping[str, str] | None = None,
 ) -> ScrapeResult:
     """Execute an adapter's --worker entrypoint in an isolated session process group.
 
@@ -1357,6 +1393,9 @@ def run_scrape_in_subprocess(
     term_reserve_sec = min(0.8, max(0.05, float(grace_sec) * 0.25))
     worker_tag = uuid.uuid4().hex
     child_env = dict(os.environ)
+    if extra_env:
+        for k, v in extra_env.items():
+            child_env[str(k)] = str(v)
     child_env["PROXIER_WORKER_TAG"] = worker_tag
     with tempfile.TemporaryDirectory(prefix=f"{adapter_slug}-worker-") as tmpdir:
         in_path = os.path.join(tmpdir, "req.json")

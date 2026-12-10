@@ -47,14 +47,18 @@ class _BypassGuard:
         return getattr(self._driver, name)
 
 
-def _run_bounded_cloudflare_bypass(driver: Any, budget_sec: float, deadline: float) -> None:
-    """Run Botasaurus's documented Cloudflare detector/solver bounded by budget_sec."""
+def _run_bounded_cloudflare_bypass(driver: Any, budget_sec: float, deadline: float) -> bool:
+    """Run Botasaurus's documented Cloudflare detector/solver bounded by budget_sec.
+
+    Returns True when the worker thread exited cleanly (driver is safe for exclusive
+    caller access), or False if the worker thread is still alive after stop + join.
+    """
     if budget_sec < 1.5:
-        return
+        return True
     try:
         from botasaurus_driver.solve_cloudflare_captcha import bypass_if_detected
     except Exception:
-        return
+        return True
 
     guard = _BypassGuard(driver)
     done = threading.Event()
@@ -69,11 +73,13 @@ def _run_bounded_cloudflare_bypass(driver: Any, budget_sec: float, deadline: flo
 
     thread = threading.Thread(target=_worker, daemon=True)
     thread.start()
-    if not done.wait(timeout=budget_sec):
-        guard.stop()
-        join_budget = min(2.5, max(0.0, deadline - time.monotonic()))
-        if join_budget > 0:
-            thread.join(timeout=join_budget)
+    if done.wait(timeout=budget_sec):
+        return True
+    guard.stop()
+    join_budget = min(2.5, max(0.0, deadline - time.monotonic()))
+    if join_budget > 0:
+        thread.join(timeout=join_budget)
+    return not thread.is_alive()
 
 
 def _eval_botasaurus_snapshot_js(driver: Any, rem_sec: float) -> Any:
@@ -424,15 +430,31 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             if int(captured["status"]) <= 0 and len(partial_html) < 200:
                 raise
 
-        # Run Botasaurus's built-in Cloudflare bypass bounded within remaining settle budget.
-        reserve_sec = min(3.0, timeout_sec * 0.15)
-        bypass_budget = min(CHALLENGE_SETTLE_MAX_SEC, max(0.0, deadline - reserve_sec - time.monotonic()))
-        _run_bounded_cloudflare_bypass(driver, bypass_budget, deadline)
-
         snap = _read_botasaurus_snapshot(driver, captured, deadline)
 
-        # Bounded challenge-settle loop within timeout_ms for JS challenges.
+        # Share ONE bounded challenge-settle budget across Botasaurus's Cloudflare bypass
+        # and the JS challenge settle loop. Never touch `driver` concurrently if the
+        # background bypass worker did not exit cleanly before its deadline.
+        reserve_sec = min(3.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
+        needs_bypass = (
+            looks_like_challenge(
+                snap["status"],
+                snap["headers"],
+                snap["title"],
+                snap["html"],
+                snap["inner_text"] if snap["has_inner_text"] else None,
+            )
+            or int(snap["status"]) in (403, 429, 503)
+            or (snap["has_inner_text"] and len(str(snap["inner_text"] or "")) < 500)
+        )
+        if needs_bypass and time.monotonic() < settle_deadline:
+            bypass_budget = max(0.0, settle_deadline - time.monotonic())
+            if not _run_bounded_cloudflare_bypass(driver, bypass_budget, deadline):
+                raise TimeoutError("botasaurus cloudflare bypass exceeded scrape deadline")
+            if time.monotonic() < deadline - 0.1:
+                snap = _read_botasaurus_snapshot(driver, captured, deadline)
+
         while time.monotonic() < settle_deadline and looks_like_challenge(
             snap["status"],
             snap["headers"],

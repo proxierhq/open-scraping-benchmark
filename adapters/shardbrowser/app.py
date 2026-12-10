@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -25,25 +27,33 @@ SHARDX_CACHE = os.environ.get("SHARDX_CACHE", "/opt/shardx")
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
-    sdk = ShardX(cache_dir=SHARDX_CACHE)
-    profile = sdk.create_profile(platform="Windows")
-    if req.proxy_url:
-        profile = profile.with_override(
-            timezone="auto",
-            navigator={"language": "auto"},
-            geolocation={"mode": "auto"},
-        )
-
-    launch_kwargs: dict[str, Any] = {
-        "cdp": True,
-        "headless": False,
-        "extra_args": ["--no-sandbox", "--disable-dev-shm-usage"],
-    }
-    if req.proxy_url:
-        launch_kwargs["proxy"] = req.proxy_url
+    inherited_profiles_dir = os.environ.get("SHARDX_ATTEMPT_PROFILES_DIR", "").strip()
+    owns_profiles_dir = not inherited_profiles_dir
+    attempt_profiles_dir = (
+        inherited_profiles_dir
+        if inherited_profiles_dir
+        else tempfile.mkdtemp(prefix="shardx-attempt-")
+    )
 
     bsess: Any = None
     try:
+        sdk = ShardX(cache_dir=SHARDX_CACHE, profiles_dir=attempt_profiles_dir)
+        profile = sdk.create_profile(platform="Windows")
+        if req.proxy_url:
+            profile = profile.with_override(
+                timezone="auto",
+                navigator={"language": "auto"},
+                geolocation={"mode": "auto"},
+            )
+
+        launch_kwargs: dict[str, Any] = {
+            "cdp": True,
+            "headless": False,
+            "extra_args": ["--no-sandbox", "--disable-dev-shm-usage"],
+        }
+        if req.proxy_url:
+            launch_kwargs["proxy"] = req.proxy_url
+
         bsess = sdk.launch(profile, **launch_kwargs)
         if not getattr(bsess, "cdp_url", None):
             raise RuntimeError("CDP endpoint unavailable — shardx failed to expose remote-debugging port")
@@ -74,15 +84,22 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 bsess.stop()
             except Exception:
                 pass
+        if owns_profiles_dir:
+            shutil.rmtree(attempt_profiles_dir, ignore_errors=True)
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
-    return run_scrape_in_subprocess(
-        os.path.abspath(__file__),
-        req,
-        adapter_slug="shardbrowser",
-        grace_sec=8.0,
-    )
+    attempt_profiles_dir = tempfile.mkdtemp(prefix="shardx-attempt-")
+    try:
+        return run_scrape_in_subprocess(
+            os.path.abspath(__file__),
+            req,
+            adapter_slug="shardbrowser",
+            grace_sec=8.0,
+            extra_env={"SHARDX_ATTEMPT_PROFILES_DIR": attempt_profiles_dir},
+        )
+    finally:
+        shutil.rmtree(attempt_profiles_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

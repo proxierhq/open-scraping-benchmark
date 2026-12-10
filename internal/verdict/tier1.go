@@ -187,9 +187,13 @@ func ClassifyTier1(input Input) Tier1Result {
 	// Low visible-text-to-body density on large HTML shells (e.g. heavy JS challenge
 	// wrappers with minimal rendered text) escalates to Tier 2 as ambiguous.
 	// Skip escalation when the page already carries substantial visible text (>=2000 chars)
-	// alongside a real title: modern 1-3 MB React/Next.js pages routinely embed large inline
-	// JSON/SVG state without being challenge shells.
-	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && !(uncappedRunes >= strongRenderedTextPassRunes && hasTitle) {
+	// alongside a real title AND text provenance is rendered DOM text (or an HTTP-only client
+	// that has no JS renderer): modern 1-3 MB React/Next.js pages routinely embed large inline
+	// JSON/SVG state without being challenge shells, while hidden-DOM HTML fallback on a browser
+	// must NOT bypass low-ratio inspection.
+	provenStrongText := uncappedRunes >= strongRenderedTextPassRunes && hasTitle &&
+		(input.VisibleTextIsRendered || input.ContenderKind == "http" || (input.ContenderKind == "" && len(input.ScreenshotBytes) == 0))
+	if isHTML && input.BodyBytes >= minHTMLTextRatioBodyBytes && !provenStrongText {
 		ratio := float64(uncappedRunes) / float64(input.BodyBytes)
 		if ratio < minHTMLVisibleTextRatio {
 			fallback := VerdictPass

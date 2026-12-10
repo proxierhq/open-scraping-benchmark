@@ -1243,7 +1243,7 @@ if __name__ == "__main__":
             self.assertEqual(body["title"], "Blank Shell")
             self.assertEqual(body["visible_text_sample"], "")
             self.assertEqual(body["body_bytes"], len(hidden_html.encode("utf-8")))
-            self.assertNotIn("visible_text_is_rendered", body)
+            self.assertIs(body["visible_text_is_rendered"], True)
         finally:
             srv.shutdown()
             srv.server_close()

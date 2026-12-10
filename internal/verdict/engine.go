@@ -28,6 +28,7 @@ const (
 
 func hasStrongRenderedPageEvidence(input Input, effectiveRunes int) bool {
 	return input.HTTPStatus == 200 &&
+		input.VisibleTextIsRendered &&
 		strings.TrimSpace(SanitizeVisibleText(input.Title, 300)) != "" &&
 		effectiveRunes >= strongRenderedBlankPassRunes &&
 		input.BodyBytes >= strongRenderedBlankPassBytes

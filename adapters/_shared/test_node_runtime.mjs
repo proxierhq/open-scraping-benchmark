@@ -954,7 +954,7 @@ test("rendered innerText is preferred over hidden-DOM raw HTML boilerplate acros
     assert.equal(body.title, "Blank Shell");
     assert.equal(body.visible_text_sample, "");
     assert.equal(body.body_bytes, Buffer.byteLength(hiddenBoilerplateHtml, "utf8"));
-    assert.equal("visible_text_is_rendered" in body, false);
+    assert.equal(body.visible_text_is_rendered, true);
   } finally {
     await close();
   }
@@ -1446,4 +1446,61 @@ test("navigateAndCapturePlaywright captures viewport PNG without passing animati
   );
   assert.deepEqual(res.screenshot_bytes, Buffer.from("NODE_PNG"));
   assert.notEqual(seenScreenshotOpts?.animations, "disabled");
+});
+
+test("visible_text_chars counts Unicode code points (not UTF-16 code units) and emits visible_text_is_rendered", async () => {
+  const { createAdapterServer, extractHtmlMetadata } = await import("./node_runtime.mjs");
+  const emojiText = "😀".repeat(1000);
+  const meta = extractHtmlMetadata(`<html><head><title>Emoji</title></head><body>${emojiText}</body></html>`);
+  assert.equal(meta.visibleTextChars, 1000);
+
+  const srv = createAdapterServer({
+    adapterSlug: "test-provenance",
+    supportsScreenshots: false,
+    cgroupPaths: ["/nonexistent"],
+    scrapeFn: async (req) => {
+      if (req.url.includes("unrendered")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          title: "Fallback",
+          content_type: "text/html",
+          body_bytes: 1_200_000,
+          html: `<html><head><title>Fallback</title></head><body>${emojiText}</body></html>`,
+          visible_text_is_rendered: false,
+        };
+      }
+      return {
+        http_status: 200,
+        final_url: req.url,
+        title: "Rendered",
+        content_type: "text/html",
+        body_bytes: 1_200_000,
+        visible_text_sample: emojiText,
+        visible_text_chars: 1000,
+        visible_text_is_rendered: true,
+      };
+    },
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = srv.address();
+    const r1 = await fetch(`http://127.0.0.1:${port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/rendered", timeout_ms: 5000 }),
+    }).then((r) => r.json());
+    assert.equal(r1.visible_text_chars, 1000);
+    assert.equal(r1.visible_text_is_rendered, true);
+
+    const r2 = await fetch(`http://127.0.0.1:${port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/unrendered", timeout_ms: 5000 }),
+    }).then((r) => r.json());
+    assert.equal(r2.visible_text_chars, 1000);
+    assert.equal(r2.visible_text_is_rendered, false);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });

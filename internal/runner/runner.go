@@ -795,20 +795,22 @@ func (r *Runner) executeAttempt(
 	}
 
 	vRes := r.verdictEngine.Evaluate(ctx, verdict.Input{
-		TargetURL:           dispatchURL,
-		FinalURL:            resp.FinalURL,
-		HTTPStatus:          resp.HTTPStatus,
-		Title:               resp.Title,
-		ContentType:         resp.ContentType,
-		BodyBytes:           resp.BodyBytes,
-		VisibleTextSample:   resp.VisibleTextSample,
-		VisibleTextChars:    resp.VisibleTextChars,
-		HeadersSubset:       resp.HeadersSubset,
-		ErrorKind:           resp.ErrorKind,
-		ErrorMessage:        resp.ErrorMessage,
-		IsLiveUnknownDomain: run.RunType == "live",
-		ScreenshotBytes:     screenshotBytes,
-		EvidenceQuality:     preEvidenceQuality,
+		TargetURL:             dispatchURL,
+		FinalURL:              resp.FinalURL,
+		HTTPStatus:            resp.HTTPStatus,
+		Title:                 resp.Title,
+		ContentType:           resp.ContentType,
+		BodyBytes:             resp.BodyBytes,
+		VisibleTextSample:     resp.VisibleTextSample,
+		VisibleTextChars:      resp.VisibleTextChars,
+		VisibleTextIsRendered: resp.VisibleTextIsRendered,
+		ContenderKind:         contender.Kind,
+		HeadersSubset:         resp.HeadersSubset,
+		ErrorKind:             resp.ErrorKind,
+		ErrorMessage:          resp.ErrorMessage,
+		IsLiveUnknownDomain:   run.RunType == "live",
+		ScreenshotBytes:       screenshotBytes,
+		EvidenceQuality:       preEvidenceQuality,
 	})
 
 	now := r.now().UTC()
@@ -924,11 +926,39 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	if resp == nil {
 		return false
 	}
+	// Never retry permanent proxy authentication (HTTP 407) or configuration failures.
 	if resp.HTTPStatus == 407 {
-		return true
+		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(resp.ErrorKind)) {
-	case "proxy", "proxy_error", "proxy_auth", "proxy_connect_error":
+	kind := strings.ToLower(strings.TrimSpace(resp.ErrorKind))
+	if kind == "proxy_auth" {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(resp.ErrorMessage))
+	for _, permanent := range []string{
+		"407",
+		"proxy authentication",
+		"authentication required",
+		"proxy_auth",
+		"invalid proxy",
+		"unsupported proxy",
+		"malformed",
+		"empty proxy_url",
+		"missing hostname",
+		"missing valid port",
+		"invalid authority",
+		"invalid hostname",
+		"contains whitespace",
+		"refusing to open",
+		"cannot guarantee",
+		"without upstream-accepted egress",
+	} {
+		if strings.Contains(msg, permanent) {
+			return false
+		}
+	}
+	switch kind {
+	case "proxy", "proxy_error", "proxy_connect_error":
 		return true
 	}
 	return false
