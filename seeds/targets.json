@@ -875,6 +875,13 @@
     "enabled": true
   },
   {
+    "domain": "bankrate.com",
+    "url": "https://www.bankrate.com/mortgages/mortgage-rates/",
+    "category": "finance",
+    "anti_bot": "AWS WAF",
+    "enabled": true
+  },
+  {
     "domain": "coingecko.com",
     "url": "https://www.coingecko.com/en/coins/bitcoin",
     "category": "finance",

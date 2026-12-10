@@ -102,8 +102,8 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTargetsFile(%s) error: %v", targetsPath, err)
 	}
-	if len(targets) != 149 {
-		t.Fatalf("targets count = %d, want 149", len(targets))
+	if len(targets) != 150 {
+		t.Fatalf("targets count = %d, want 150", len(targets))
 	}
 
 	retiredDomains := map[string]bool{
