@@ -13,6 +13,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import threading
 import time
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -179,10 +180,12 @@ def _lookup_exit_ip_geo(
 
     Uses an explicit HTTP CONNECT tunnel (or explicit proxy HTTPConnection when use_tls=False
     in unit tests) rather than urllib ProxyHandler so NO_PROXY environment variables can never
-    bypass the proxy into a direct connection, and enforces a strict total wall-clock deadline
-    across connect, handshake, headers, and chunked body reads.
+    bypass the proxy into a direct connection. Runs inside a daemon thread supervised by a
+    hard wall-clock timeout that forcefully closes the underlying socket on expiry so slow
+    CONNECT headers, TLS handshakes, response headers, or body drips can never exceed
+    timeout_sec.
     """
-    if not canonical_proxy or timeout_sec <= 0.1:
+    if not canonical_proxy or timeout_sec <= 0.05:
         return None
     parsed = urlsplit(canonical_proxy)
     scheme = parsed.scheme.lower()
@@ -190,6 +193,8 @@ def _lookup_exit_ip_geo(
         return None
 
     geo_deadline = time.monotonic() + timeout_sec
+    proxy_host = parsed.hostname
+    proxy_port = parsed.port
     proxy_headers: dict[str, str] = {}
     if parsed.username is not None:
         user = unquote(parsed.username)
@@ -197,76 +202,103 @@ def _lookup_exit_ip_geo(
         token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
         proxy_headers["Proxy-Authorization"] = f"Basic {token}"
 
-    conn: http.client.HTTPConnection | None = None
-    try:
-        rem = geo_deadline - time.monotonic()
-        if rem <= 0.05:
-            return None
-        if use_tls:
-            conn = http.client.HTTPSConnection(
-                parsed.hostname,
-                parsed.port,
-                timeout=rem,
-                context=ssl.create_default_context(),
-            )
-            conn.set_tunnel(target_host, target_port, headers=proxy_headers or None)
-            req_target = target_path
-            req_headers = {"Host": target_host, "Connection": "close"}
-        else:
-            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=rem)
-            req_target = f"http://{target_host}:{target_port}{target_path}"
-            req_headers = {"Host": target_host, "Connection": "close", **proxy_headers}
+    done = threading.Event()
+    result_holder: dict[str, Any] = {"geo": None, "conn": None}
 
-        conn.connect()
-        if conn.sock is not None:
-            rem = geo_deadline - time.monotonic()
-            if rem <= 0.02:
-                return None
-            conn.sock.settimeout(rem)
-        conn.request("GET", req_target, headers=req_headers)
-        if conn.sock is not None:
-            rem = geo_deadline - time.monotonic()
-            if rem <= 0.02:
-                return None
-            conn.sock.settimeout(rem)
-        resp = conn.getresponse()
-        if resp.status != 200:
-            return None
-
-        chunks: list[bytes] = []
-        total = 0
-        while total < _GEO_LOOKUP_MAX_BYTES:
-            rem = geo_deadline - time.monotonic()
-            if rem <= 0.0:
-                return None
-            sock = conn.sock
-            if sock is not None:
-                sock.settimeout(rem)
-            chunk = resp.read1(min(1024, _GEO_LOOKUP_MAX_BYTES - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-
-        if time.monotonic() > geo_deadline:
-            return None
-        data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
-        tz = str(data.get("timezone") or "").strip()
-        loc = str(data.get("loc") or "").strip()
-        if tz and "," in loc:
-            lat_s, lon_s = (p.strip() for p in loc.split(",", 1))
-            float(lat_s)
-            float(lon_s)
-            return tz, f"{lat_s},{lon_s}"
-    except Exception:
-        return None
-    finally:
-        if conn is not None:
+    def _close_active_conn() -> None:
+        conn = result_holder.get("conn")
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
             try:
-                conn.close()
-            except Exception:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
                 pass
-    return None
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _worker() -> None:
+        try:
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            if use_tls:
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    proxy_host,
+                    proxy_port,
+                    timeout=rem,
+                    context=ssl.create_default_context(),
+                )
+                conn.set_tunnel(target_host, target_port, headers=proxy_headers or None)
+                req_target = target_path
+                req_headers = {"Host": target_host, "Connection": "close"}
+            else:
+                conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=rem)
+                req_target = f"http://{target_host}:{target_port}{target_path}"
+                req_headers = {"Host": target_host, "Connection": "close", **proxy_headers}
+            result_holder["conn"] = conn
+
+            conn.connect()
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            if conn.sock is not None:
+                conn.sock.settimeout(rem)
+            conn.request("GET", req_target, headers=req_headers)
+            rem = geo_deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            if conn.sock is not None:
+                conn.sock.settimeout(rem)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return
+
+            chunks: list[bytes] = []
+            total = 0
+            while total < _GEO_LOOKUP_MAX_BYTES:
+                rem = geo_deadline - time.monotonic()
+                if rem <= 0.0:
+                    return
+                if conn.sock is not None:
+                    conn.sock.settimeout(rem)
+                chunk = resp.read1(min(1024, _GEO_LOOKUP_MAX_BYTES - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+
+            if time.monotonic() > geo_deadline:
+                return
+            data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+            tz = str(data.get("timezone") or "").strip()
+            loc = str(data.get("loc") or "").strip()
+            if tz and "," in loc:
+                lat_s, lon_s = (p.strip() for p in loc.split(",", 1))
+                float(lat_s)
+                float(lon_s)
+                result_holder["geo"] = (tz, f"{lat_s},{lon_s}")
+        except Exception:
+            return
+        finally:
+            _close_active_conn()
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    wait_rem = max(0.0, geo_deadline - time.monotonic())
+    if not done.wait(timeout=wait_rem):
+        _close_active_conn()
+        thread.join(timeout=0.05)
+        return None
+    return result_holder.get("geo")
 
 
 def _pick_free_port() -> int:

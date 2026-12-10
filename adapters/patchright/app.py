@@ -26,7 +26,13 @@ from _shared.py_runtime import (
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
     proxy_cfg = parse_proxy_url(req.proxy_url)
-    profile_dir = tempfile.mkdtemp(prefix="patchright-profile-")
+    inherited_profile_dir = os.environ.get("PATCHRIGHT_PROFILE_DIR", "").strip()
+    owns_profile_dir = not inherited_profile_dir
+    profile_dir = (
+        inherited_profile_dir
+        if inherited_profile_dir
+        else tempfile.mkdtemp(prefix="patchright-profile-")
+    )
     launch_kwargs: dict[str, Any] = {
         "user_data_dir": profile_dir,
         "channel": "chrome",
@@ -63,16 +69,22 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 except Exception:
                     pass
     finally:
-        shutil.rmtree(profile_dir, ignore_errors=True)
+        if owns_profile_dir:
+            shutil.rmtree(profile_dir, ignore_errors=True)
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
-    return run_scrape_in_subprocess(
-        os.path.abspath(__file__),
-        req,
-        adapter_slug="patchright",
-        grace_sec=8.0,
-    )
+    profile_dir = tempfile.mkdtemp(prefix="patchright-profile-")
+    try:
+        return run_scrape_in_subprocess(
+            os.path.abspath(__file__),
+            req,
+            adapter_slug="patchright",
+            grace_sec=8.0,
+            extra_env={"PATCHRIGHT_PROFILE_DIR": profile_dir},
+        )
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

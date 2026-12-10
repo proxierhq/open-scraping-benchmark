@@ -934,21 +934,24 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	if kind == "proxy_auth" {
 		return false
 	}
+	switch kind {
+	case "proxy", "proxy_error", "proxy_connect_error":
+	default:
+		return false
+	}
 	msg := strings.ToLower(strings.TrimSpace(resp.ErrorMessage))
+	if msg == "" {
+		return true
+	}
 	for _, permanent := range []string{
 		"407",
 		"proxy authentication",
 		"authentication required",
 		"proxy_auth",
+		"proxy_url",
 		"invalid proxy",
 		"unsupported proxy",
 		"malformed",
-		"empty proxy_url",
-		"missing hostname",
-		"missing valid port",
-		"invalid authority",
-		"invalid hostname",
-		"contains whitespace",
 		"refusing to open",
 		"cannot guarantee",
 		"without upstream-accepted egress",
@@ -957,9 +960,31 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 			return false
 		}
 	}
-	switch kind {
-	case "proxy", "proxy_error", "proxy_connect_error":
-		return true
+	for _, transient := range []string{
+		"502",
+		"503",
+		"504",
+		"bad gateway",
+		"tunnel",
+		"proxyconnect",
+		"proxy_connection_failed",
+		"tunnel_connection_failed",
+		"socks_connection_failed",
+		"connection reset",
+		"connection refused",
+		"broken pipe",
+		"eof",
+		"timed out",
+		"timeout",
+		"temporary",
+		"reset by peer",
+		"dial ",
+		"unreachable",
+		"failed to connect",
+	} {
+		if strings.Contains(msg, transient) {
+			return true
+		}
 	}
 	return false
 }

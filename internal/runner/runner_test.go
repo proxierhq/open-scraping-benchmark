@@ -2794,6 +2794,8 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
 		{name: "proxy_auth error kind", resp: adapter.ScrapeResponse{ErrorKind: "proxy_auth", ErrorMessage: "proxy credentials rejected"}, want: false},
 		{name: "invalid proxy_url config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "unsupported proxy_url scheme: ftp"}, want: false},
+		{name: "obscura proxy_url path config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy_url must not contain a path, query, or fragment"}, want: false},
+		{name: "unknown non-transient proxy message", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "invalid configuration flag"}, want: false},
 		{name: "firecrawl fail-closed config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "self-hosted firecrawl cannot guarantee per-request proxy_url routing"}, want: false},
 	} {
 		if got := isRetryableProxyError(&tc.resp); got != tc.want {

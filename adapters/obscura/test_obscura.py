@@ -360,6 +360,53 @@ class TestObscuraProxyGating(unittest.TestCase):
         self.assertEqual(len(seen_req), 1)
         self.assertIn(b"Proxy-Authorization: Basic ", seen_req[0])
 
+        # 3. Slow-dripped CONNECT response headers in production TLS tunnel mode must
+        # also terminate strictly within the wall-clock deadline.
+        connect_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        connect_srv.bind(("127.0.0.1", 0))
+        connect_srv.listen(1)
+        connect_port = connect_srv.getsockname()[1]
+
+        def serve_slow_connect() -> None:
+            try:
+                conn, _ = connect_srv.accept()
+                try:
+                    conn.recv(4096)
+                    for line in (
+                        b"HTTP/1.1 200 Connection Established\r\n",
+                        b"X-Drip-1: a\r\n",
+                        b"X-Drip-2: b\r\n",
+                        b"X-Drip-3: c\r\n",
+                        b"X-Drip-4: d\r\n",
+                        b"X-Drip-5: e\r\n",
+                        b"X-Drip-6: f\r\n",
+                        b"X-Drip-7: g\r\n",
+                        b"\r\n",
+                    ):
+                        conn.sendall(line)
+                        _time.sleep(0.08)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            finally:
+                connect_srv.close()
+
+        t3 = _threading.Thread(target=serve_slow_connect, daemon=True)
+        t3.start()
+        started_c = _time.monotonic()
+        res_c = _lookup_exit_ip_geo(
+            f"http://user:pass@127.0.0.1:{connect_port}",
+            timeout_sec=0.2,
+            target_host="ipinfo.io",
+            target_port=443,
+            use_tls=True,
+        )
+        elapsed_c = _time.monotonic() - started_c
+        t3.join(timeout=2.0)
+        self.assertIsNone(res_c)
+        self.assertLess(elapsed_c, 0.35, f"slow CONNECT headers exceeded wall-clock bound: {elapsed_c:.2f}s")
+
 
 if __name__ == "__main__":
     unittest.main()

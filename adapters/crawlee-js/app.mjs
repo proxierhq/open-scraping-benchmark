@@ -63,15 +63,27 @@ async function scrape(req) {
         deadlineMs,
       });
     },
-    async failedRequestHandler({ page, response }, error) {
-      // If Crawlee aborted after a real HTTP response (e.g. 403/429/503 or load timeout
-      // on a page whose DOM already loaded), capture the response cleanly instead of throwing.
-      const activePage = page || trackedPage;
+    async failedRequestHandler(ctx, error) {
+      // In Crawlee 4.0.0, `ctx.response` is a throwing getter when navigation fails
+      // before returning a response. Access `page` and `response` defensively so
+      // tracker-based partial recovery and original error propagation never crash.
+      let activePage = trackedPage;
+      let resp = null;
+      try {
+        if (ctx?.page) activePage = ctx.page;
+      } catch {
+        // Keep trackedPage fallback.
+      }
+      try {
+        resp = ctx?.response ?? null;
+      } catch {
+        resp = null;
+      }
       if (activePage && tracker && tracker.status > 0) {
         try {
           captured = await navigateAndCapturePlaywright(activePage, req, {
             skipGoto: true,
-            initialResponse: response,
+            initialResponse: resp,
             tracker,
             deadlineMs,
           });
@@ -87,7 +99,11 @@ async function scrape(req) {
   try {
     await crawler.run([req.url]);
   } finally {
-    await crawler.teardown().catch(() => {});
+    if (typeof crawler.destroy === "function") {
+      await crawler.destroy().catch(() => {});
+    } else {
+      await crawler.teardown().catch(() => {});
+    }
   }
 
   if (captured) {

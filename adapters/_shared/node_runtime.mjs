@@ -285,7 +285,7 @@ function decodeHtmlEntities(input) {
   });
 }
 
-function countCodePointsAndSlice(text, limit) {
+export function countCodePointsAndSlice(text, limit) {
   const s = String(text || "");
   let cpLen = 0;
   let cutIdx = s.length;
@@ -1679,7 +1679,10 @@ export async function navigateAndCapturePlaywright(
   let visibleTextChars;
   if (snapshot.hasInnerText) {
     visibleTextSample = snapshot.innerText;
-    visibleTextChars = Math.max(visibleTextSample.length, Number(snapshot.innerTextLen || 0) || 0);
+    visibleTextChars = Math.max(
+      countCodePointsAndSlice(visibleTextSample, 0).codePoints,
+      Number(snapshot.innerTextLen || 0) || 0,
+    );
   } else {
     const extracted = extractHtmlMetadata(snapshot.html, DEFAULT_VISIBLE_TEXT_CHARS);
     visibleTextSample = extracted.visibleTextSample;

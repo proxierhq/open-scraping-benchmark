@@ -1449,10 +1449,49 @@ test("navigateAndCapturePlaywright captures viewport PNG without passing animati
 });
 
 test("visible_text_chars counts Unicode code points (not UTF-16 code units) and emits visible_text_is_rendered", async () => {
-  const { createAdapterServer, extractHtmlMetadata } = await import("./node_runtime.mjs");
+  const { createAdapterServer, extractHtmlMetadata, navigateAndCapturePlaywright } = await import("./node_runtime.mjs");
   const emojiText = "😀".repeat(1000);
   const meta = extractHtmlMetadata(`<html><head><title>Emoji</title></head><body>${emojiText}</body></html>`);
   assert.equal(meta.visibleTextChars, 1000);
+
+  // Verify navigateAndCapturePlaywright itself reports 1000 code points (never 2000 UTF-16 units).
+  const mainFrame = {};
+  const listeners = [];
+  const emojiPage = {
+    mainFrame: () => mainFrame,
+    url: () => "https://example.com/emoji",
+    on(ev, fn) {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto() {
+      const r = {
+        status: () => 200,
+        url: () => "https://example.com/emoji",
+        headers: () => ({ "content-type": "text/html" }),
+        request: () => ({ resourceType: () => "document", frame: () => mainFrame }),
+      };
+      for (const fn of listeners) fn(r);
+      return r;
+    },
+    async waitForLoadState() {},
+    async evaluate(fn, arg) {
+      // Simulate browser evaluation with real code-point counter.
+      return {
+        html: `<html><head><title>Emoji</title></head><body>${emojiText}</body></html>`,
+        innerText: emojiText,
+        innerTextLen: 1000,
+        title: "Emoji",
+        url: "https://example.com/emoji",
+      };
+    },
+  };
+  const navRes = await navigateAndCapturePlaywright(
+    emojiPage,
+    { url: "https://example.com/emoji", proxy_url: "", timeout_ms: 8000, capture_screenshot: false },
+    { maxChallengeSettleMs: 0 },
+  );
+  assert.equal(navRes.visible_text_chars, 1000);
+  assert.equal(navRes.visible_text_is_rendered, true);
 
   const srv = createAdapterServer({
     adapterSlug: "test-provenance",

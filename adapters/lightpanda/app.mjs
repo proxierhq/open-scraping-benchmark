@@ -9,6 +9,7 @@ import {
   CHALLENGE_SETTLE_MAX_MS,
   DEFAULT_VISIBLE_TEXT_CHARS,
   attachMainFrameResponseTracker,
+  countCodePointsAndSlice,
   extractHtmlMetadata,
   filterHeadersSubset,
   isTimeoutError,
@@ -254,8 +255,11 @@ export function createLightpandaScrapeFn({
         ? String(snapshot.innerText || "")
         : fallbackMeta.visibleTextSample;
       const visibleTextChars = renderedTextAvailable
-        ? Number(snapshot.innerTextLen || visibleTextSample.length)
-        : Number(fallbackMeta.visibleTextChars || visibleTextSample.length);
+        ? Math.max(
+            countCodePointsAndSlice(visibleTextSample, 0).codePoints,
+            Number(snapshot.innerTextLen || 0) || 0,
+          )
+        : Number(fallbackMeta.visibleTextChars || countCodePointsAndSlice(visibleTextSample, 0).codePoints);
 
       return {
         http_status: snapshot.httpStatus,
