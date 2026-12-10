@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
 DEFAULT_BIND_ADDR = "127.0.0.1:8090"
-DEFAULT_TIMEOUT_MS = 30000
+DEFAULT_TIMEOUT_MS = 60000
 DEFAULT_SAMPLE_INTERVAL_SEC = 0.025
 MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
 DEFAULT_VISIBLE_TEXT_CHARS = 4000
@@ -145,6 +145,7 @@ class ScrapeResult:
     content_type: str = ""
     body_bytes: int = 0
     visible_text_sample: str = ""
+    visible_text_chars: int = 0
     headers_subset: dict[str, str] = field(default_factory=dict)
     error_kind: str = ""
     error_message: str = ""
@@ -283,6 +284,7 @@ class _MetadataHTMLParser(HTMLParser):
         self._title_parts: list[str] = []
         self._text_parts: list[str] = []
         self._text_len = 0
+        self._total_visible_chars = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_lower = tag.lower()
@@ -305,6 +307,11 @@ class _MetadataHTMLParser(HTMLParser):
             if sum(len(p) for p in self._title_parts) < MAX_TITLE_CHARS * 2:
                 self._title_parts.append(data)
             return
+        collapsed = _WHITESPACE_RE.sub(" ", data).strip()
+        if collapsed:
+            if self._total_visible_chars > 0:
+                self._total_visible_chars += 1
+            self._total_visible_chars += len(collapsed)
         if self._text_len >= self._max_text_chars * 2:
             return
         self._text_parts.append(data)
@@ -317,22 +324,34 @@ class _MetadataHTMLParser(HTMLParser):
         visible_text = _WHITESPACE_RE.sub(" ", raw_text).strip()[: self._max_text_chars]
         return title, visible_text
 
+    def total_visible_chars(self) -> int:
+        return self._total_visible_chars
+
+
+def extract_html_metadata_with_count(
+    html_text: str,
+    max_text_chars: int = DEFAULT_VISIBLE_TEXT_CHARS,
+) -> tuple[str, str, int]:
+    """Extract collapsed <title>, truncated visible text sample, and untruncated visible char count."""
+    if not html_text:
+        return "", "", 0
+    parser = _MetadataHTMLParser(max_text_chars=max(1, max_text_chars))
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+    title, visible_text = parser.result()
+    return title, visible_text, max(len(visible_text), parser.total_visible_chars())
+
 
 def extract_html_metadata(
     html_text: str,
     max_text_chars: int = DEFAULT_VISIBLE_TEXT_CHARS,
 ) -> tuple[str, str]:
     """Extract collapsed <title> and visible body text (ignoring script/style/noscript)."""
-    if not html_text:
-        return "", ""
-    parser = _MetadataHTMLParser(max_text_chars=max(1, max_text_chars))
-    try:
-        parser.feed(html_text)
-        parser.close()
-    except Exception:
-        # Fallback for severely broken HTML fragments.
-        pass
-    return parser.result()
+    title, visible_text, _ = extract_html_metadata_with_count(html_text, max_text_chars=max_text_chars)
+    return title, visible_text
 
 
 def is_webp_bytes(raw: bytes | bytearray) -> bool:
@@ -573,6 +592,7 @@ def _build_scrape_response(
             content_type=str(raw_result.get("content_type", "") or ""),
             body_bytes=int(raw_result.get("body_bytes", 0) or 0),
             visible_text_sample=str(raw_result.get("visible_text_sample", "") or ""),
+            visible_text_chars=int(raw_result.get("visible_text_chars", 0) or 0),
             headers_subset=filter_headers_subset(raw_result.get("headers_subset"), req.proxy_url),
             error_kind=str(raw_result.get("error_kind", "") or ""),
             error_message=str(raw_result.get("error_message", "") or ""),
@@ -586,15 +606,20 @@ def _build_scrape_response(
 
     title = res.title
     visible_text = res.visible_text_sample
-    if res.html and (not title or (not visible_text and not res.visible_text_is_rendered)):
-        extracted_title, extracted_text = extract_html_metadata(res.html)
+    visible_text_chars = int(res.visible_text_chars or 0)
+    if res.html and (not title or (not visible_text and not res.visible_text_is_rendered) or (visible_text_chars <= 0 and not res.visible_text_is_rendered)):
+        extracted_title, extracted_text, extracted_chars = extract_html_metadata_with_count(res.html)
         if not title:
             title = extracted_title
         if not visible_text and not res.visible_text_is_rendered:
             visible_text = extracted_text
+        if visible_text_chars <= 0 and not res.visible_text_is_rendered:
+            visible_text_chars = extracted_chars
 
     title = _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS]
-    visible_text = _WHITESPACE_RE.sub(" ", visible_text).strip()[:DEFAULT_VISIBLE_TEXT_CHARS]
+    normalized_visible = _WHITESPACE_RE.sub(" ", visible_text).strip()
+    visible_text_chars = max(visible_text_chars, len(normalized_visible))
+    visible_text = normalized_visible[:DEFAULT_VISIBLE_TEXT_CHARS]
 
     body_bytes = int(res.body_bytes)
     if body_bytes <= 0 and res.html:
@@ -615,6 +640,7 @@ def _build_scrape_response(
         "content_type": content_type,
         "body_bytes": body_bytes,
         "visible_text_sample": visible_text,
+        "visible_text_chars": visible_text_chars,
         "headers_subset": headers_subset,
         "timing_ms": max(1, int(timing_ms)),
         "peak_memory_mb": peak_memory_mb,
@@ -839,7 +865,7 @@ def serve_adapter(
 # Shared browser navigation, challenge-settle & final-response helpers
 # ---------------------------------------------------------------------------
 
-CHALLENGE_SETTLE_MAX_SEC = 12.0
+CHALLENGE_SETTLE_MAX_SEC = 18.0
 _CHALLENGE_STATUSES = frozenset({202, 403, 405, 429, 503})
 _CHALLENGE_HEADERS = frozenset(
     {
@@ -898,13 +924,14 @@ RENDERED_SNAPSHOT_PLAYWRIGHT_JS = f"""() => {{
   const docEl = document.documentElement;
   const body = document.body;
   const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
-  const rawText = hasBodyInnerText ? body.innerText : null;
+  const normText = hasBodyInnerText ? body.innerText.replace(/\\s+/g, " ").trim() : null;
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
   return {{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
-    innerText: rawText === null ? null : rawText.replace(/\\s+/g, " ").trim().slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
+    innerText: normText === null ? null : normText.slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
+    innerTextLen: normText === null ? 0 : normText.length,
     title: typeof document.title === "string" ? document.title : "",
     url: locHref,
   }};
@@ -914,13 +941,14 @@ RENDERED_SNAPSHOT_CDP_JS = f"""(() => {{
   const docEl = document.documentElement;
   const body = document.body;
   const hasBodyInnerText = Boolean(body && typeof body.innerText === "string");
-  const rawText = hasBodyInnerText ? body.innerText : null;
+  const normText = hasBodyInnerText ? body.innerText.replace(/\\s+/g, " ").trim() : null;
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
   return JSON.stringify({{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
-    innerText: rawText === null ? null : rawText.replace(/\\s+/g, " ").trim().slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
+    innerText: normText === null ? null : normText.slice(0, {DEFAULT_VISIBLE_TEXT_CHARS}),
+    innerTextLen: normText === null ? 0 : normText.length,
     title: typeof document.title === "string" ? document.title : "",
     url: locHref,
   }});
@@ -949,7 +977,13 @@ def parse_rendered_snapshot_payload(
     html_text = html_val if isinstance(html_val, str) else ""
     raw_inner = data.get("innerText")
     has_inner_text = isinstance(raw_inner, str)
-    inner_text = _WHITESPACE_RE.sub(" ", raw_inner).strip()[:limit] if has_inner_text else ""
+    norm_inner = _WHITESPACE_RE.sub(" ", raw_inner).strip() if has_inner_text else ""
+    inner_text = norm_inner[:limit]
+    raw_inner_len = data.get("innerTextLen")
+    try:
+        inner_text_len = max(len(norm_inner), int(raw_inner_len or 0))
+    except (TypeError, ValueError):
+        inner_text_len = len(norm_inner)
     raw_title = data.get("title")
     title = _WHITESPACE_RE.sub(" ", raw_title).strip()[:MAX_TITLE_CHARS] if isinstance(raw_title, str) else ""
     raw_url = data.get("url")
@@ -957,6 +991,7 @@ def parse_rendered_snapshot_payload(
     return {
         "html": html_text,
         "inner_text": inner_text,
+        "inner_text_len": inner_text_len,
         "has_inner_text": has_inner_text,
         "title": title,
         "url": url,
@@ -1404,6 +1439,7 @@ def run_scrape_in_subprocess(
                     content_type=str(r.get("content_type") or ""),
                     body_bytes=int(r.get("body_bytes") or 0),
                     visible_text_sample=str(r.get("visible_text_sample") or ""),
+                    visible_text_chars=int(r.get("visible_text_chars") or 0),
                     headers_subset=headers_subset,
                     error_kind=str(r.get("error_kind") or ""),
                     error_message=scrub_proxy_credentials(str(r.get("error_message") or ""), req.proxy_url),
@@ -1471,6 +1507,7 @@ def run_worker_cli(worker_fn: Callable[[ScrapeRequest], ScrapeResult], argv: Seq
                 "content_type": str(res.content_type or ""),
                 "body_bytes": int(res.body_bytes or 0),
                 "visible_text_sample": str(res.visible_text_sample or ""),
+                "visible_text_chars": int(res.visible_text_chars or 0),
                 "headers_subset": dict(res.headers_subset or {}),
                 "error_kind": str(res.error_kind or ""),
                 "error_message": scrub_proxy_credentials(str(res.error_message or ""), req.proxy_url),
@@ -2027,8 +2064,9 @@ def navigate_and_capture_playwright_sync(
     html_text = snapshot["html"]
     if snapshot["has_inner_text"]:
         visible_text_sample = snapshot["inner_text"]
+        visible_text_chars = int(snapshot.get("inner_text_len") or len(visible_text_sample))
     else:
-        _, visible_text_sample = extract_html_metadata(html_text)
+        _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
 
     return ScrapeResult(
         http_status=int(snapshot["http_status"]),
@@ -2037,6 +2075,7 @@ def navigate_and_capture_playwright_sync(
         content_type=headers_subset.get("content-type", ""),
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
         visible_text_sample=visible_text_sample,
+        visible_text_chars=visible_text_chars,
         visible_text_is_rendered=bool(snapshot["has_inner_text"]),
         headers_subset=headers_subset,
         html=html_text,
@@ -2279,8 +2318,9 @@ async def navigate_and_capture_playwright_async(
     html_text = snapshot["html"]
     if snapshot["has_inner_text"]:
         visible_text_sample = snapshot["inner_text"]
+        visible_text_chars = int(snapshot.get("inner_text_len") or len(visible_text_sample))
     else:
-        _, visible_text_sample = extract_html_metadata(html_text)
+        _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
 
     return ScrapeResult(
         http_status=int(snapshot["http_status"]),
@@ -2289,6 +2329,7 @@ async def navigate_and_capture_playwright_async(
         content_type=headers_subset.get("content-type", ""),
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
         visible_text_sample=visible_text_sample,
+        visible_text_chars=visible_text_chars,
         visible_text_is_rendered=bool(snapshot["has_inner_text"]),
         headers_subset=headers_subset,
         html=html_text,

@@ -1,2 +1,2 @@
-clearcote==0.64.0
+clearcote==0.73.0
 Pillow>=11.0,<13.0

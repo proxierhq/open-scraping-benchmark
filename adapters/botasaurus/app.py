@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import os
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -15,7 +16,7 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     is_navigation_in_flight_error,
     is_timeout_error,
@@ -24,6 +25,55 @@ from _shared.py_runtime import (
     resolve_package_version,
     serve_adapter,
 )
+
+
+class _BypassStopped(Exception):
+    """Raised when the bounded Cloudflare bypass runs out of scrape budget."""
+
+
+class _BypassGuard:
+    """Proxy around Driver that aborts any further driver calls once stopped."""
+
+    def __init__(self, driver: Any) -> None:
+        self._driver = driver
+        self._stopped = threading.Event()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def __getattr__(self, name: str) -> Any:
+        if self._stopped.is_set():
+            raise _BypassStopped("botasaurus cloudflare bypass stopped at deadline")
+        return getattr(self._driver, name)
+
+
+def _run_bounded_cloudflare_bypass(driver: Any, budget_sec: float, deadline: float) -> None:
+    """Run Botasaurus's documented Cloudflare detector/solver bounded by budget_sec."""
+    if budget_sec < 1.5:
+        return
+    try:
+        from botasaurus_driver.solve_cloudflare_captcha import bypass_if_detected
+    except Exception:
+        return
+
+    guard = _BypassGuard(driver)
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            bypass_if_detected(guard)
+        except Exception:
+            pass
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    if not done.wait(timeout=budget_sec):
+        guard.stop()
+        join_budget = min(2.5, max(0.0, deadline - time.monotonic()))
+        if join_budget > 0:
+            thread.join(timeout=join_budget)
 
 
 def _eval_botasaurus_snapshot_js(driver: Any, rem_sec: float) -> Any:
@@ -154,6 +204,7 @@ def _read_botasaurus_snapshot(
             parsed = {
                 "html": html_val,
                 "inner_text": "",
+                "inner_text_len": 0,
                 "has_inner_text": False,
                 "title": title_val,
                 "url": url_val,
@@ -356,8 +407,12 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         nav_timeout = deadline - time.monotonic()
         if nav_timeout <= 0:
             raise TimeoutError("botasaurus scrape exceeded timeout_ms before navigation")
+        nav_fn = getattr(driver, "google_get", None)
         try:
-            driver.get(req.url, timeout=nav_timeout)
+            if callable(nav_fn):
+                nav_fn(req.url, bypass_cloudflare=False, timeout=nav_timeout)
+            else:
+                driver.get(req.url, timeout=nav_timeout)
         except Exception as exc:
             if not is_timeout_error(exc):
                 raise
@@ -369,10 +424,14 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             if int(captured["status"]) <= 0 and len(partial_html) < 200:
                 raise
 
+        # Run Botasaurus's built-in Cloudflare bypass bounded within remaining settle budget.
+        reserve_sec = min(3.0, timeout_sec * 0.15)
+        bypass_budget = min(CHALLENGE_SETTLE_MAX_SEC, max(0.0, deadline - reserve_sec - time.monotonic()))
+        _run_bounded_cloudflare_bypass(driver, bypass_budget, deadline)
+
         snap = _read_botasaurus_snapshot(driver, captured, deadline)
 
-        # Bounded challenge-settle loop (up to 12s within timeout_ms) for JS challenges.
-        reserve_sec = min(2.0, timeout_sec * 0.15)
+        # Bounded challenge-settle loop within timeout_ms for JS challenges.
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
             snap["status"],
@@ -402,11 +461,11 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             final_url = str(snap["cap_url"] or req.url)
 
         has_inner_text = bool(snap["has_inner_text"])
-        visible_text_sample = (
-            str(snap["inner_text"] or "")
-            if has_inner_text
-            else extract_html_metadata(html_text)[1]
-        )
+        if has_inner_text:
+            visible_text_sample = str(snap["inner_text"] or "")
+            visible_text_chars = int(snap.get("inner_text_len") or len(visible_text_sample))
+        else:
+            _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
 
         return ScrapeResult(
             http_status=int(snap["status"]),
@@ -415,6 +474,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             content_type=content_type,
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
             visible_text_sample=visible_text_sample,
+            visible_text_chars=visible_text_chars,
             visible_text_is_rendered=has_inner_text,
             headers_subset=headers_subset,
             html=html_text,

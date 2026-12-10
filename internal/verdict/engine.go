@@ -1,6 +1,9 @@
 package verdict
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // Engine orchestrates the hybrid two-tier verdict pipeline:
 //   - Tier 1 deterministic rules run on every attempt.
@@ -19,26 +22,40 @@ func NewEngine(judge SemanticJudge) *Engine {
 
 const (
 	minJevSoftWallConfirmConfidence = 0.55
+	strongRenderedBlankPassRunes    = 2000
+	strongRenderedBlankPassBytes    = 100_000
 )
+
+func hasStrongRenderedPageEvidence(input Input, effectiveRunes int) bool {
+	return input.HTTPStatus == 200 &&
+		strings.TrimSpace(SanitizeVisibleText(input.Title, 300)) != "" &&
+		effectiveRunes >= strongRenderedBlankPassRunes &&
+		input.BodyBytes >= strongRenderedBlankPassBytes
+}
 
 // Evaluate classifies a scrape attempt and always returns a valid Result without
 // failing the scrape attempt.
 func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	t1 := ClassifyTier1(input)
 	visualQuality, evidenceQuality := resolveEvidenceQualities(input, t1.UncappedRunes)
+	strongRendered := hasStrongRenderedPageEvidence(input, t1.UncappedRunes)
 
 	// Downgrade Tier 1 pass or ambiguous fallback to blocked when visual screenshot
-	// sanity detects a blank canvas or empty-body shell so Tier 2 can review (and
-	// fallback or pure Tier 1 mode always blocks).
+	// sanity detects a blank canvas or empty-body shell — EXCEPT when Tier 1 already
+	// confirmed strong rendered HTTP-200 DOM evidence (substantial visible text + real
+	// title + zero WAF/soft-wall signals), where an Xvfb blank frame is a compositor
+	// capture glitch rather than an anti-bot block.
 	if (t1.Outcome == Tier1Pass || t1.Outcome == Tier1Ambiguous) && evidenceQuality.IsBlankOrEmptyBody() {
-		wasPass := t1.Outcome == Tier1Pass || t1.FallbackVerdict == VerdictPass
-		t1.Outcome = Tier1Ambiguous
-		t1.FallbackVerdict = VerdictBlocked
-		if wasPass {
-			if evidenceQuality == EvidenceDegradedBlank {
-				t1.Reason = "screenshot_blank_ambiguous"
-			} else {
-				t1.Reason = "screenshot_empty_body_ambiguous"
+		if !(t1.Outcome == Tier1Pass && strongRendered) {
+			wasPass := t1.Outcome == Tier1Pass || t1.FallbackVerdict == VerdictPass
+			t1.Outcome = Tier1Ambiguous
+			t1.FallbackVerdict = VerdictBlocked
+			if wasPass {
+				if evidenceQuality == EvidenceDegradedBlank {
+					t1.Reason = "screenshot_blank_ambiguous"
+				} else {
+					t1.Reason = "screenshot_empty_body_ambiguous"
+				}
 			}
 		}
 	}
@@ -98,10 +115,10 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 		isChallengeFlag := decision.IsBlockedOrChallenge != nil && *decision.IsBlockedOrChallenge
 
 		switch {
-		case evidenceQuality == EvidenceDegradedBlank:
+		case evidenceQuality == EvidenceDegradedBlank && !strongRendered:
 			finalVerdict = VerdictBlocked
 			reason = "evidence_blank_downgraded"
-		case evidenceQuality == EvidenceDegradedEmptyBody:
+		case evidenceQuality == EvidenceDegradedEmptyBody && !strongRendered:
 			finalVerdict = VerdictBlocked
 			reason = "evidence_empty_body_downgraded"
 		case isChallengeFlag:
@@ -111,7 +128,7 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 			// Empty visible text cannot pass unless the screenshot itself was visually verified.
 			finalVerdict = VerdictBlocked
 			reason = "jev_empty_shell_override"
-		case hasConf && confVal < minJevSoftWallConfirmConfidence && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
+		case hasConf && confVal < minJevSoftWallConfirmConfidence && !strongRendered && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
 			finalVerdict = VerdictBlocked
 			reason = "jev_low_confidence_override"
 		}

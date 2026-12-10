@@ -22,7 +22,7 @@
   },
   {
     "domain": "united.com",
-    "url": "https://www.united.com/en/us/flights",
+    "url": "https://www.united.com/en/us/fly/travel/baggage.html",
     "category": "travel",
     "anti_bot": "Akamai",
     "enabled": true
@@ -414,7 +414,7 @@
   },
   {
     "domain": "saksfifthavenue.com",
-    "url": "https://www.saksfifthavenue.com/product/loewe-striped-slim-zip-front-top-0400026423433.html",
+    "url": "https://www.saksfifthavenue.com/c/women-s-apparel",
     "category": "retail",
     "anti_bot": "DataDome",
     "enabled": true
@@ -932,7 +932,7 @@
   },
   {
     "domain": "consumeraffairs.com",
-    "url": "https://www.consumeraffairs.com/internet/",
+    "url": "https://www.consumeraffairs.com/cell_phones/",
     "category": "reviews",
     "anti_bot": "PerimeterX",
     "enabled": true

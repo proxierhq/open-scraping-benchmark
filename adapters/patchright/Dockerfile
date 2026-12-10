@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY patchright/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt \
-    && patchright install --with-deps chromium \
+    && patchright install --with-deps chrome \
     && rm -rf /var/lib/apt/lists/*
 
 COPY _shared/__init__.py _shared/py_runtime.py _shared/entrypoint-xvfb.sh /app/_shared/
@@ -25,6 +25,7 @@ COPY patchright/app.py /app/app.py
 
 RUN chmod +x /app/_shared/entrypoint-xvfb.sh \
     && useradd --create-home --shell /bin/sh adapter \
+    && mkdir -p /ms-playwright \
     && chown -R adapter:adapter /app /ms-playwright
 
 USER adapter

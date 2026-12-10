@@ -1,2 +1,2 @@
-seleniumbase==4.59.2
+seleniumbase==4.60.1
 Pillow>=11.0,<13.0

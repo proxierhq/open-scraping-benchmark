@@ -1,9 +1,10 @@
 /**
- * Crawlee adapter (PlaywrightCrawler headless default).
+ * Crawlee adapter (PlaywrightCrawler with BrowserPool fingerprints, headed via Xvfb).
  */
 
 import { Configuration, PlaywrightCrawler, ProxyConfiguration } from "crawlee";
 import {
+  DEFAULT_TIMEOUT_MS,
   attachMainFrameResponseTracker,
   navigateAndCapturePlaywright,
   resolvePackageVersion,
@@ -11,10 +12,10 @@ import {
 } from "./_shared/node_runtime.mjs";
 
 async function scrape(req) {
-  const timeoutMs = Math.max(5000, Number(req.timeout_ms) || 30000);
+  const timeoutMs = Math.max(5000, Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS);
   const deadlineMs = Date.now() + timeoutMs;
   const timeoutSecs = Math.max(5, Math.ceil(timeoutMs / 1000));
-  const memoryMbytes = Number.parseInt(process.env.CRAWLEE_MEMORY_MBYTES || "1800", 10) || 1800;
+  const memoryMbytes = Number.parseInt(process.env.CRAWLEE_MEMORY_MBYTES || "3600", 10) || 3600;
   const config = new Configuration({
     persistStorage: false,
     memoryMbytes,
@@ -31,9 +32,12 @@ async function scrape(req) {
 
   const crawler = new PlaywrightCrawler(
     {
-      headless: true,
+      headless: false,
       maxConcurrency: 1,
       maxRequestRetries: 0,
+      maxSessionRotations: 0,
+      retryOnBlocked: false,
+      sessionPoolOptions: { blockedStatusCodes: [] },
       useSessionPool: false,
       navigationTimeoutSecs: timeoutSecs,
       requestHandlerTimeoutSecs: timeoutSecs + 15,

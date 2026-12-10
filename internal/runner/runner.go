@@ -93,6 +93,11 @@ func DefaultAdapterURLResolver(mode, mockURL, liveTemplate string) AdapterURLFun
 	}
 }
 
+const (
+	defaultMaxProxyRetries = 2
+	defaultProxyRetryDelay = 300 * time.Millisecond
+)
+
 // Options configures a Runner instance.
 type Options struct {
 	Store             RunStore
@@ -107,6 +112,8 @@ type Options struct {
 	SnapshotPublisher SnapshotPublisher
 	RunnerMode        string
 	AttemptTimeoutMS  int
+	MaxProxyRetries   int
+	ProxyRetryDelay   time.Duration
 	Now               func() time.Time
 	Logger            *log.Logger
 }
@@ -127,6 +134,8 @@ type Runner struct {
 	snapshotPublisher SnapshotPublisher
 	runnerMode        string
 	attemptTimeoutMS  int
+	maxProxyRetries   int
+	proxyRetryDelay   time.Duration
 	now               func() time.Time
 	logger            *log.Logger
 }
@@ -164,6 +173,18 @@ func New(opts Options) (*Runner, error) {
 	if timeoutMS <= 0 {
 		timeoutMS = adapter.DefaultTimeoutMS
 	}
+	maxProxyRetries := opts.MaxProxyRetries
+	if maxProxyRetries < 0 {
+		maxProxyRetries = 0
+	} else if maxProxyRetries == 0 {
+		maxProxyRetries = defaultMaxProxyRetries
+	}
+	proxyRetryDelay := opts.ProxyRetryDelay
+	if proxyRetryDelay < 0 {
+		proxyRetryDelay = 0
+	} else if proxyRetryDelay == 0 {
+		proxyRetryDelay = defaultProxyRetryDelay
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -182,6 +203,8 @@ func New(opts Options) (*Runner, error) {
 		snapshotPublisher: opts.SnapshotPublisher,
 		runnerMode:        mode,
 		attemptTimeoutMS:  timeoutMS,
+		maxProxyRetries:   maxProxyRetries,
+		proxyRetryDelay:   proxyRetryDelay,
 		now:               nowFn,
 		logger:            opts.Logger,
 	}, nil
@@ -708,95 +731,39 @@ func (r *Runner) executeAttempt(
 		dispatchURL = normURL
 	}
 
-	var upstreamProxyURL string
-	if r.proxySessions != nil {
-		var err error
-		upstreamProxyURL, _, err = r.proxySessions.NextSession()
-		if err != nil {
-			return nil, false, fmt.Errorf("runner: generate proxy session: %w", err)
-		}
+	var (
+		resp             *adapter.ScrapeResponse
+		elapsedMS        int
+		upstreamProxyURL string
+		adapterProxyURL  string
+	)
+	maxTries := 1
+	if run.RunType == "daily" && r.proxySessions != nil && r.maxProxyRetries > 0 {
+		maxTries = 1 + r.maxProxyRetries
 	}
-
-	var adapterProxyURL string
-	if r.runnerMode == "live" {
-		if err := validateLiveEgressProxy(r.liveEgressProxy); err != nil {
+	for tryIdx := 0; tryIdx < maxTries; tryIdx++ {
+		if tryIdx > 0 && r.proxyRetryDelay > 0 {
+			timer := time.NewTimer(r.proxyRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, false, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		var err error
+		resp, elapsedMS, upstreamProxyURL, adapterProxyURL, err = r.invokeAttemptOnce(ctx, contender, baseURL, target, dispatchURL)
+		if err != nil {
 			return nil, false, err
 		}
-		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
-		if err != nil {
-			return nil, false, fmt.Errorf("runner: register egress proxy session: %w", err)
-		}
-		defer cleanup()
-		parsedEgress, parseErr := url.Parse(strings.TrimSpace(egressURL))
-		if parseErr != nil || (parsedEgress.Scheme != "http" && parsedEgress.Scheme != "https") {
-			return nil, false, errors.New("runner: egress proxy returned invalid session URL")
-		}
-		if addrErr := ValidateLiveEgressAddr(parsedEgress.Host); addrErr != nil {
-			return nil, false, fmt.Errorf("runner: egress proxy returned invalid session host: %w", addrErr)
-		}
-		adapterProxyURL = egressURL
-	} else if r.liveEgressProxy != nil {
-		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
-		if err != nil {
-			return nil, false, fmt.Errorf("runner: register egress proxy session: %w", err)
-		}
-		defer cleanup()
-		adapterProxyURL = egressURL
-	} else {
-		adapterProxyURL = upstreamProxyURL
-	}
-
-	scrapeReq := adapter.ScrapeRequest{
-		URL:               dispatchURL,
-		ProxyURL:          adapterProxyURL,
-		TimeoutMS:         r.attemptTimeoutMS,
-		CaptureScreenshot: contender.SupportsScreenshots,
-	}
-
-	start := time.Now()
-	resp, scrapeErr := r.adapterClient.Scrape(ctx, baseURL, scrapeReq)
-	elapsedMS := int(time.Since(start).Milliseconds())
-
-	if adapterProxyURL != "" && r.liveEgressProxy != nil {
-		var infraErr error
-		if targetChecker, ok := r.liveEgressProxy.(interface {
-			SessionInfraErrorForTarget(string, string, ...string) error
-		}); ok {
-			targetHosts := []string{target.Domain}
-			if parsedDisp, err := url.Parse(dispatchURL); err == nil && parsedDisp.Hostname() != "" {
-				targetHosts = append(targetHosts, parsedDisp.Hostname())
+		if tryIdx+1 < maxTries && isRetryableProxyError(resp) {
+			if r.logger != nil {
+				r.logger.Printf("runner: retrying %s on %q after transient proxy error (try %d/%d)",
+					contender.Slug, target.Domain, tryIdx+1, maxTries)
 			}
-			if resp != nil && strings.TrimSpace(resp.FinalURL) != "" {
-				if parsedFinal, err := url.Parse(strings.TrimSpace(resp.FinalURL)); err == nil && parsedFinal.Hostname() != "" {
-					targetHosts = append(targetHosts, parsedFinal.Hostname())
-				}
-			}
-			failedErrText := ""
-			if scrapeErr != nil {
-				failedErrText = scrapeErr.Error()
-			} else if resp != nil && strings.TrimSpace(resp.ErrorKind) != "" {
-				failedErrText = resp.ErrorMessage
-			}
-			infraErr = targetChecker.SessionInfraErrorForTarget(adapterProxyURL, failedErrText, targetHosts...)
-		} else if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok {
-			infraErr = checker.SessionInfraError(adapterProxyURL)
+			continue
 		}
-		if infraErr != nil {
-			return nil, false, fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
-		}
-	}
-
-	if scrapeErr != nil {
-		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
-		}
-		errMsg := scrubPotentialSecret(scrubPotentialSecret(scrapeErr.Error(), upstreamProxyURL), adapterProxyURL)
-		resp = &adapter.ScrapeResponse{
-			TimingMS:     elapsedMS,
-			MemoryScope:  contender.MemoryScope,
-			ErrorKind:    "adapter_error",
-			ErrorMessage: errMsg,
-		}
+		break
 	}
 
 	timingMS := resp.TimingMS
@@ -835,6 +802,7 @@ func (r *Runner) executeAttempt(
 		ContentType:         resp.ContentType,
 		BodyBytes:           resp.BodyBytes,
 		VisibleTextSample:   resp.VisibleTextSample,
+		VisibleTextChars:    resp.VisibleTextChars,
 		HeadersSubset:       resp.HeadersSubset,
 		ErrorKind:           resp.ErrorKind,
 		ErrorMessage:        resp.ErrorMessage,
@@ -950,6 +918,121 @@ func (r *Runner) executeAttempt(
 	}
 
 	return &pubAtt, inserted, nil
+}
+
+func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.HTTPStatus == 407 {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(resp.ErrorKind)) {
+	case "proxy", "proxy_error", "proxy_auth", "proxy_connect_error":
+		return true
+	}
+	return false
+}
+
+func (r *Runner) invokeAttemptOnce(
+	ctx context.Context,
+	contender db.Contender,
+	baseURL string,
+	target runTarget,
+	dispatchURL string,
+) (*adapter.ScrapeResponse, int, string, string, error) {
+	var upstreamProxyURL string
+	if r.proxySessions != nil {
+		var err error
+		upstreamProxyURL, _, err = r.proxySessions.NextSession()
+		if err != nil {
+			return nil, 0, "", "", fmt.Errorf("runner: generate proxy session: %w", err)
+		}
+	}
+
+	var adapterProxyURL string
+	if r.runnerMode == "live" {
+		if err := validateLiveEgressProxy(r.liveEgressProxy); err != nil {
+			return nil, 0, "", "", err
+		}
+		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
+		if err != nil {
+			return nil, 0, "", "", fmt.Errorf("runner: register egress proxy session: %w", err)
+		}
+		defer cleanup()
+		parsedEgress, parseErr := url.Parse(strings.TrimSpace(egressURL))
+		if parseErr != nil || (parsedEgress.Scheme != "http" && parsedEgress.Scheme != "https") {
+			return nil, 0, "", "", errors.New("runner: egress proxy returned invalid session URL")
+		}
+		if addrErr := ValidateLiveEgressAddr(parsedEgress.Host); addrErr != nil {
+			return nil, 0, "", "", fmt.Errorf("runner: egress proxy returned invalid session host: %w", addrErr)
+		}
+		adapterProxyURL = egressURL
+	} else if r.liveEgressProxy != nil {
+		egressURL, cleanup, err := r.liveEgressProxy.RegisterSession(upstreamProxyURL)
+		if err != nil {
+			return nil, 0, "", "", fmt.Errorf("runner: register egress proxy session: %w", err)
+		}
+		defer cleanup()
+		adapterProxyURL = egressURL
+	} else {
+		adapterProxyURL = upstreamProxyURL
+	}
+
+	scrapeReq := adapter.ScrapeRequest{
+		URL:               dispatchURL,
+		ProxyURL:          adapterProxyURL,
+		TimeoutMS:         r.attemptTimeoutMS,
+		CaptureScreenshot: contender.SupportsScreenshots,
+	}
+
+	start := time.Now()
+	resp, scrapeErr := r.adapterClient.Scrape(ctx, baseURL, scrapeReq)
+	elapsedMS := int(time.Since(start).Milliseconds())
+
+	if adapterProxyURL != "" && r.liveEgressProxy != nil {
+		var infraErr error
+		if targetChecker, ok := r.liveEgressProxy.(interface {
+			SessionInfraErrorForTarget(string, string, ...string) error
+		}); ok {
+			targetHosts := []string{target.Domain}
+			if parsedDisp, err := url.Parse(dispatchURL); err == nil && parsedDisp.Hostname() != "" {
+				targetHosts = append(targetHosts, parsedDisp.Hostname())
+			}
+			if resp != nil && strings.TrimSpace(resp.FinalURL) != "" {
+				if parsedFinal, err := url.Parse(strings.TrimSpace(resp.FinalURL)); err == nil && parsedFinal.Hostname() != "" {
+					targetHosts = append(targetHosts, parsedFinal.Hostname())
+				}
+			}
+			failedErrText := ""
+			if scrapeErr != nil {
+				failedErrText = scrapeErr.Error()
+			} else if resp != nil && strings.TrimSpace(resp.ErrorKind) != "" {
+				failedErrText = resp.ErrorMessage
+			}
+			infraErr = targetChecker.SessionInfraErrorForTarget(adapterProxyURL, failedErrText, targetHosts...)
+		} else if checker, ok := r.liveEgressProxy.(interface{ SessionInfraError(string) error }); ok {
+			infraErr = checker.SessionInfraError(adapterProxyURL)
+		}
+		if infraErr != nil {
+			return nil, 0, "", "", fmt.Errorf("runner: egress proxy infrastructure error for %q: %w", target.Domain, infraErr)
+		}
+	}
+
+	if scrapeErr != nil {
+		if ctx.Err() != nil {
+			return nil, 0, "", "", ctx.Err()
+		}
+		errMsg := scrubPotentialSecret(scrubPotentialSecret(scrapeErr.Error(), upstreamProxyURL), adapterProxyURL)
+		resp = &adapter.ScrapeResponse{
+			TimingMS:     elapsedMS,
+			MemoryScope:  contender.MemoryScope,
+			ErrorKind:    "adapter_error",
+			ErrorMessage: errMsg,
+		}
+	}
+
+	return resp, elapsedMS, upstreamProxyURL, adapterProxyURL, nil
 }
 
 func buildDailySnapshot(

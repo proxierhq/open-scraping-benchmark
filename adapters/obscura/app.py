@@ -14,14 +14,14 @@ import subprocess
 import time
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener, urlopen
 
 from _shared.py_runtime import (
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     looks_like_challenge,
     parse_rendered_snapshot_payload,
@@ -32,6 +32,8 @@ from _shared.py_runtime import (
 
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_GEO_LOOKUP_URL = "https://ipinfo.io/json"
+_GEO_LOOKUP_TIMEOUT_SEC = 3.0
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$"
 )
@@ -157,6 +159,34 @@ def build_serve_command(
     ]
     _append_proxy_flags(cmd, req.proxy_url, allowed_private_proxy_hosts)
     return cmd
+
+
+def _lookup_exit_ip_geo(canonical_proxy: str, timeout_sec: float = _GEO_LOOKUP_TIMEOUT_SEC) -> tuple[str, str] | None:
+    """Best-effort exit-IP timezone and geolocation lookup through the attempt's proxy.
+
+    Returns (timezone, "lat,lon") on success, or None if unavailable/timed out.
+    """
+    if not canonical_proxy or timeout_sec <= 0.2:
+        return None
+    scheme = urlsplit(canonical_proxy).scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    try:
+        opener = build_opener(ProxyHandler({"http": canonical_proxy, "https": canonical_proxy}))
+        with opener.open(_GEO_LOOKUP_URL, timeout=timeout_sec) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            data = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
+        tz = str(data.get("timezone") or "").strip()
+        loc = str(data.get("loc") or "").strip()
+        if tz and "," in loc:
+            lat_s, lon_s = (p.strip() for p in loc.split(",", 1))
+            float(lat_s)
+            float(lon_s)
+            return tz, f"{lat_s},{lon_s}"
+    except Exception:
+        return None
+    return None
 
 
 def _pick_free_port() -> int:
@@ -446,6 +476,7 @@ def _read_obscura_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
             parsed = {
                 "html": str((html_r.get("result") or {}).get("value") or ""),
                 "inner_text": "",
+                "inner_text_len": 0,
                 "has_inner_text": False,
                 "title": str((title_r.get("result") or {}).get("value") or ""),
                 "url": str((url_r.get("result") or {}).get("value") or ""),
@@ -479,9 +510,10 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
     rendered_text_available = bool(snap.get("has_inner_text"))
     if rendered_text_available:
         visible_text_sample = str(snap.get("inner_text") or "")
+        visible_text_chars = int(snap.get("inner_text_len") or len(visible_text_sample))
         visible_text_is_rendered = True
     else:
-        visible_text_sample = extract_html_metadata(html_text)[1]
+        _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
         visible_text_is_rendered = False
 
     return ScrapeResult(
@@ -491,6 +523,7 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
         content_type=content_type,
         body_bytes=len(html_text.encode("utf-8", errors="replace")),
         visible_text_sample=visible_text_sample,
+        visible_text_chars=visible_text_chars,
         visible_text_is_rendered=visible_text_is_rendered,
         headers_subset=headers_subset,
         html=html_text,
@@ -536,6 +569,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + timeout_sec
     port = _pick_free_port()
 
+    canonical_proxy = ""
+    if req.proxy_url:
+        try:
+            canonical_proxy, _ = validate_proxy_url(req.proxy_url)
+        except ValueError as exc:
+            return ScrapeResult(
+                http_status=0,
+                final_url=req.url,
+                error_kind="proxy_error",
+                error_message=scrub_proxy_credentials(str(exc), req.proxy_url),
+            )
+
     try:
         cmd = build_serve_command(req, port)
     except ValueError as exc:
@@ -546,8 +591,16 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             error_message=scrub_proxy_credentials(str(exc), req.proxy_url),
         )
 
+    proc_env = dict(os.environ)
+    proc_env["OBSCURA_NAV_TIMEOUT_MS"] = str(int(timeout_sec * 1000))
+    if canonical_proxy and (deadline - time.monotonic()) > 10.0:
+        geo = _lookup_exit_ip_geo(canonical_proxy, timeout_sec=min(_GEO_LOOKUP_TIMEOUT_SEC, deadline - time.monotonic() - 8.0))
+        if geo is not None:
+            proc_env["OBSCURA_TIMEZONE"], proc_env["OBSCURA_GEOLOCATION"] = geo
+
     proc = subprocess.Popen(
         cmd,
+        env=proc_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         start_new_session=True,

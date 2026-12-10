@@ -757,6 +757,94 @@ func TestEngineScreenshotSanityAndTier2Guards(t *testing.T) {
 			t.Errorf("jevState.VisibleTextRatio = %v, want positive ratio", gotState.VisibleTextRatio)
 		}
 	})
+
+	t.Run("large real HTTP-200 page with >=2000 visible chars passes Tier 1 without low_text_ratio escalation", func(t *testing.T) {
+		spy := &spyJudge{
+			decision: JudgeDecision{
+				Verdict: VerdictBlocked,
+				Model:   "jev-1.14.0",
+			},
+		}
+		engine := NewEngine(spy)
+		sample := strings.Repeat("Product listing details, reviews, specifications and price summary. ", 60) // ~4080 runes
+		res := engine.Evaluate(context.Background(), Input{
+			TargetURL:         "https://shop.example.com/item",
+			FinalURL:          "https://shop.example.com/item",
+			HTTPStatus:        200,
+			Title:             "Oxford Shirt | Shop",
+			ContentType:       "text/html; charset=utf-8",
+			BodyBytes:         1_850_000,
+			VisibleTextSample: sample,
+			VisibleTextChars:  12_500,
+		})
+		if spy.calls.Load() != 0 {
+			t.Fatalf("expected Tier 2 judge not to be invoked for rich 1.85MB page, got %d calls", spy.calls.Load())
+		}
+		if res.Verdict != VerdictPass || res.Reason != "ok_content_threshold" {
+			t.Fatalf("got (%q, %q), want (pass, ok_content_threshold)", res.Verdict, res.Reason)
+		}
+	})
+
+	t.Run("large HTTP-200 JS challenge shell with thin visible text still escalates as low_text_ratio_ambiguous", func(t *testing.T) {
+		t1 := ClassifyTier1(Input{
+			TargetURL:         "https://shop.example.com/item",
+			HTTPStatus:        200,
+			Title:             "Shop",
+			ContentType:       "text/html",
+			BodyBytes:         1_200_000,
+			VisibleTextSample: strings.Repeat("Loading application shell please wait ", 6), // ~228 runes (< 2000)
+			VisibleTextChars:  228,
+		})
+		if t1.Outcome != Tier1Ambiguous || t1.FallbackVerdict != VerdictBlocked || t1.Reason != "low_text_ratio_ambiguous" {
+			t.Fatalf("got (%q, %q, %q), want (ambiguous, blocked, low_text_ratio_ambiguous)", t1.Outcome, t1.FallbackVerdict, t1.Reason)
+		}
+	})
+
+	t.Run("strong rendered 1.2MB HTTP-200 page with blank Xvfb frame preserves pass and records degraded_blank", func(t *testing.T) {
+		spy := &spyJudge{
+			decision: JudgeDecision{
+				Verdict: VerdictBlocked,
+				Model:   "jev-1.14.0",
+			},
+		}
+		engine := NewEngine(spy)
+		res := engine.Evaluate(context.Background(), Input{
+			TargetURL:         "https://www.imdb.com/chart/top/",
+			FinalURL:          "https://www.imdb.com/chart/top/",
+			HTTPStatus:        200,
+			Title:             "IMDb Top 250 movies",
+			ContentType:       "text/html",
+			BodyBytes:         1_250_000,
+			VisibleTextSample: strings.Repeat("The Shawshank Redemption 1994 9.3 The Godfather 1972 9.2 ", 50),
+			VisibleTextChars:  4_500,
+			ScreenshotBytes:   blankWebP,
+		})
+		if res.Verdict != VerdictPass || res.EvidenceQuality != EvidenceDegradedBlank {
+			t.Fatalf("got (%q, %q, %q), want (pass, degraded_blank)", res.Verdict, res.Reason, res.EvidenceQuality)
+		}
+	})
+
+	t.Run("Jev receives up to 2000 runes of visible text and true VisibleTextChars", func(t *testing.T) {
+		longSample := strings.Repeat("Cookie banner text. ", 30) + "REAL_PRODUCT_CATALOG_BODY " + strings.Repeat("Item description. ", 80)
+		req := buildJevRequest("jev-1.14.0", Input{
+			TargetURL:         "https://shop.example.com/catalog",
+			HTTPStatus:        200,
+			Title:             "Catalog",
+			ContentType:       "text/html",
+			BodyBytes:         200_000,
+			VisibleTextSample: longSample,
+			VisibleTextChars:  8_000,
+		}, "")
+		if !strings.Contains(req.State.VisibleTextSample, "REAL_PRODUCT_CATALOG_BODY") {
+			t.Fatalf("Jev sample truncated before main body: len=%d", len(req.State.VisibleTextSample))
+		}
+		if req.State.VisibleTextChars != 8_000 {
+			t.Fatalf("VisibleTextChars = %d, want 8000", req.State.VisibleTextChars)
+		}
+		if req.State.VisibleTextRatio == nil || *req.State.VisibleTextRatio != 0.04 {
+			t.Fatalf("VisibleTextRatio = %v, want 0.04", req.State.VisibleTextRatio)
+		}
+	})
 }
 
 func decodeTestJSON(r *http.Request, dst any) error {

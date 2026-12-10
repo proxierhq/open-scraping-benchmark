@@ -23,8 +23,8 @@ function makeFakeChild() {
 test("lightpanda preserves positive caller timeouts below 5000ms", async () => {
   assert.equal(resolveTimeoutMs(500), 500);
   assert.equal(resolveTimeoutMs(1200), 1200);
-  assert.equal(resolveTimeoutMs(0), 30000);
-  assert.equal(resolveTimeoutMs(-10), 30000);
+  assert.equal(resolveTimeoutMs(0), 60000);
+  assert.equal(resolveTimeoutMs(-10), 60000);
 
   let seenConnectOpts = null;
   let seenGotoOpts = null;

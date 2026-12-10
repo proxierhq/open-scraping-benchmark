@@ -1,8 +1,9 @@
-"""Clearcote browser adapter (keyless BSD-3 community open build, headed via Xvfb)."""
+"""Clearcote browser adapter (keyless BSD-3 community open build, headed via Xvfb, geoip, seeded persona)."""
 
 from __future__ import annotations
 
 import os
+import secrets
 import sys
 import time
 from typing import Any
@@ -21,35 +22,57 @@ from _shared.py_runtime import (
 )
 
 
+def _is_transient_geoip_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return any(tok in msg for tok in ("geoip", "exit ip", "region", "proxy", "502", "503", "timed out"))
+
+
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
     proxy_cfg = parse_proxy_url(req.proxy_url)
     launch_kwargs: dict[str, Any] = {
+        "fingerprint": secrets.token_hex(8),
         "headless": False,
+        "geoip": bool(proxy_cfg),
         "args": ["--no-sandbox", "--disable-dev-shm-usage"],
     }
     if proxy_cfg:
         launch_kwargs["proxy"] = proxy_cfg
 
-    browser = launch(**launch_kwargs)
-    context = None
-    try:
-        context = browser.new_context(
-            no_viewport=True,
-            ignore_https_errors=True,
-        )
-        page = context.new_page()
-        return navigate_and_capture_playwright_sync(page, req, deadline=deadline)
-    finally:
-        if context is not None:
-            try:
-                context.close()
-            except Exception:
-                pass
+    last_exc: BaseException | None = None
+    for attempt in range(2):
+        browser = None
         try:
-            browser.close()
-        except Exception:
-            pass
+            browser = launch(**launch_kwargs)
+            # Call browser.new_page() directly so Clearcote preserves its persona-matched
+            # viewport, timezone, locale, and fingerprint surface intact.
+            page = browser.new_page()
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                raise TimeoutError(f"clearcote exceeded timeout_ms={req.timeout_ms}")
+            attempt_req = ScrapeRequest(
+                url=req.url,
+                proxy_url=req.proxy_url,
+                timeout_ms=rem_ms,
+                capture_screenshot=req.capture_screenshot,
+            )
+            return navigate_and_capture_playwright_sync(page, attempt_req, deadline=deadline)
+        except Exception as exc:
+            last_exc = exc
+            remaining = deadline - time.monotonic()
+            if attempt == 0 and proxy_cfg and _is_transient_geoip_error(exc) and remaining > 12.0:
+                time.sleep(0.5)
+                continue
+            raise
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:

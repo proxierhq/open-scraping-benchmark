@@ -29,11 +29,12 @@ def _is_geo_timezone_error(exc: BaseException) -> bool:
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
-    # In invisible-playwright 0.62.0, headless=True runs the real headed Firefox
+    # In invisible-playwright 0.63+, headless=True runs the real headed Firefox
     # rendering path on a private managed Xvfb surface (never -headless).
     launch_kwargs: dict[str, Any] = {
         "headless": True,
         "humanize": True,
+        "extra_prefs": {"invisible_firefox.usage_ping.enabled": False},
     }
     if proxy_cfg:
         launch_kwargs["proxy"] = proxy_cfg

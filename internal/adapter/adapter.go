@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	DefaultTimeoutMS     = 30000
+	DefaultTimeoutMS     = 60000
 	DefaultMemoryScope   = "container_cgroup"
 	maxResponseBodyBytes = 16 << 20 // 16 MiB safety bound for response JSON + optional WebP
 	maxHealthBodyBytes   = 16 << 10 // 16 KiB safety bound for GET /healthz JSON
@@ -70,6 +70,7 @@ type ScrapeResponse struct {
 	ContentType       string            `json:"content_type"`
 	BodyBytes         int64             `json:"body_bytes"`
 	VisibleTextSample string            `json:"visible_text_sample"`
+	VisibleTextChars  int               `json:"visible_text_chars,omitempty"`
 	HeadersSubset     map[string]string `json:"headers_subset"`
 	TimingMS          int               `json:"timing_ms"`
 	PeakMemoryMB      *float64          `json:"peak_memory_mb,omitempty"`
@@ -86,12 +87,12 @@ type Client struct {
 
 // NewClient constructs an adapter HTTP client that always rejects HTTP redirects
 // so POST /scrape payloads (including proxy credentials) are never replayed to
-// another host. If httpClient is nil, a default client with a 60s timeout is used.
+// another host. If httpClient is nil, a default client with a 90s timeout is used.
 func NewClient(httpClient *http.Client) *Client {
 	var cloned http.Client
 	if httpClient == nil {
 		cloned = http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: 90 * time.Second,
 		}
 	} else {
 		cloned = *httpClient

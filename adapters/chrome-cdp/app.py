@@ -22,7 +22,7 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     is_navigation_in_flight_error,
     looks_like_challenge,
@@ -293,6 +293,7 @@ def _read_cdp_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
             parsed = {
                 "html": str((html_res.get("result") or {}).get("value") or ""),
                 "inner_text": "",
+                "inner_text_len": 0,
                 "has_inner_text": False,
                 "title": title_val,
                 "url": url_val,
@@ -528,11 +529,11 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             final_url = str(snap["cdp_url"] or req.url)
 
         has_inner_text = bool(snap["has_inner_text"])
-        visible_text_sample = (
-            str(snap["inner_text"] or "")
-            if has_inner_text
-            else extract_html_metadata(html_text)[1]
-        )
+        if has_inner_text:
+            visible_text_sample = str(snap["inner_text"] or "")
+            visible_text_chars = int(snap.get("inner_text_len") or len(visible_text_sample))
+        else:
+            _, visible_text_sample, visible_text_chars = extract_html_metadata_with_count(html_text)
 
         return ScrapeResult(
             http_status=int(snap["status"]),
@@ -541,6 +542,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             content_type=headers_subset.get("content-type", ""),
             body_bytes=len(html_text.encode("utf-8", errors="replace")),
             visible_text_sample=visible_text_sample,
+            visible_text_chars=visible_text_chars,
             visible_text_is_rendered=has_inner_text,
             headers_subset=headers_subset,
             html=html_text,

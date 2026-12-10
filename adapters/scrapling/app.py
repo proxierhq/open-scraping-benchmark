@@ -1,4 +1,4 @@
-"""Scrapling StealthyFetcher browser adapter."""
+"""Scrapling StealthyFetcher browser adapter (headed via Xvfb, Cloudflare solver, WebRTC guard)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
     attach_main_frame_response_tracker,
-    extract_html_metadata,
+    extract_html_metadata_with_count,
     filter_headers_subset,
     is_timeout_error,
     navigate_and_capture_playwright_sync,
@@ -77,6 +77,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     return
                 dcl_snapshot["html"] = html
                 dcl_snapshot["inner_text"] = str(snap.get("inner_text") or "")
+                dcl_snapshot["inner_text_len"] = int(snap.get("inner_text_len") or len(dcl_snapshot["inner_text"]))
                 dcl_snapshot["has_inner_text"] = bool(snap.get("has_inner_text", False))
                 dcl_snapshot["title"] = title
                 dcl_snapshot["url"] = resolved_url
@@ -121,7 +122,10 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     # multi-attempt retries (retries=1) and compute fetch timeout AFTER browser startup
     # so navigation never consumes teardown grace past the caller's deadline.
     session_kwargs: dict[str, Any] = {
-        "headless": True,
+        "headless": False,
+        "solve_cloudflare": True,
+        "google_search": True,
+        "block_webrtc": True,
         "network_idle": False,
         "retries": 1,
         "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
@@ -150,11 +154,11 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             if not content_type:
                 content_type = "text/html; charset=utf-8"
             rescued_has_inner = bool(dcl_snapshot["has_inner_text"])
-            rescued_visible = (
-                str(dcl_snapshot["inner_text"] or "")
-                if rescued_has_inner
-                else extract_html_metadata(rescued_html)[1]
-            )
+            if rescued_has_inner:
+                rescued_visible = str(dcl_snapshot["inner_text"] or "")
+                rescued_chars = int(dcl_snapshot.get("inner_text_len") or len(rescued_visible))
+            else:
+                _, rescued_visible, rescued_chars = extract_html_metadata_with_count(rescued_html)
             return ScrapeResult(
                 http_status=rescued_status,
                 final_url=rescued_url,
@@ -162,6 +166,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 content_type=content_type,
                 body_bytes=len(rescued_html.encode("utf-8", errors="replace")),
                 visible_text_sample=rescued_visible,
+                visible_text_chars=rescued_chars,
                 visible_text_is_rendered=rescued_has_inner,
                 headers_subset=headers_subset,
                 html=rescued_html,
