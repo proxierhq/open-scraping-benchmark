@@ -1,2 +1,2 @@
-scrapling[fetchers]==0.5.2
+scrapling[fetchers]==0.5.3
 Pillow>=11.0,<13.0

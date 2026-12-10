@@ -1,2 +1,2 @@
-zendriver==0.18.0
+zendriver==0.20.0
 Pillow>=11.0,<13.0

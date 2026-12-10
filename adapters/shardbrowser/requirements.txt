@@ -1,2 +1,2 @@
-shardx==0.1.9
+shardx==2.1.8
 Pillow>=11.0,<13.0
