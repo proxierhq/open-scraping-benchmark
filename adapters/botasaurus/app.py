@@ -38,6 +38,9 @@ class _DriverBusyTimeoutError(TimeoutError):
     """Raised when a driver call stayed blocked in a background thread past its budget."""
 
 
+_WORKER_DRIVER_BUSY = False
+
+
 class _BypassGuard:
     """Proxy around Driver that aborts any further driver calls once stopped."""
 
@@ -391,6 +394,8 @@ def _capture_botasaurus_screenshot_and_sync(
 
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
+    global _WORKER_DRIVER_BUSY
+    _WORKER_DRIVER_BUSY = False
     driver_kwargs: dict[str, Any] = {
         "headless": False,
         "window_size": (1280, 720),
@@ -570,7 +575,9 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             screenshot_bytes=screenshot_bytes,
         )
     finally:
-        if not driver_busy:
+        if driver_busy:
+            _WORKER_DRIVER_BUSY = True
+        else:
             try:
                 driver.close()
             except Exception:
@@ -591,5 +598,13 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
 if __name__ == "__main__":
     if "--worker" in sys.argv:
-        raise SystemExit(run_worker_cli(_scrape_in_worker))
+        rc = run_worker_cli(_scrape_in_worker)
+        if _WORKER_DRIVER_BUSY:
+            # Skip Botasaurus's atexit browser cleanup when a background driver call
+            # is still blocked so we never race driver.close(); the parent supervisor
+            # terminates the entire process group immediately after worker exit.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(rc)
+        raise SystemExit(rc)
     serve_adapter("botasaurus", scrape, supports_screenshots=True, tool_version=resolve_package_version("botasaurus-driver"))

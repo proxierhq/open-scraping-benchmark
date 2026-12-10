@@ -302,10 +302,17 @@ class TestObscuraProxyGating(unittest.TestCase):
                         b"Connection: close\r\n"
                         b"Transfer-Encoding: chunked\r\n"
                         b"Content-Type: application/json\r\n\r\n"
-                        b"1"
                     )
                     conn.settimeout(0.05)
+                    # Continuously drip hex digits without ever sending CRLF so http.client's
+                    # chunk-header readline() keeps resetting any socket inactivity timeout and
+                    # stays blocked until our timeout handler explicitly closes the retained socket.
                     for _ in range(30):
+                        try:
+                            conn.sendall(b"0")
+                        except OSError:
+                            peer_closed.set()
+                            return
                         try:
                             data = conn.recv(1)
                             if data == b"":
