@@ -2126,7 +2126,7 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
-	const retiredShot = "dddddddddddddddddddddddddddddddd"
+	retiredShot := "dddddddddddddddddddddddddddddddd"
 	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
 		RunID:         run.ID,
 		ContenderSlug: contenders[0].Slug,
@@ -2135,7 +2135,7 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 		Verdict:       "blocked",
 		VerdictSource: "tier1",
 		TimingMS:      500,
-		ScreenshotID:  retiredShot,
+		ScreenshotID:  &retiredShot,
 	}); err != nil {
 		t.Fatalf("InsertAttemptIdempotent: %v", err)
 	}
