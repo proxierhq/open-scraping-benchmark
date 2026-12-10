@@ -135,8 +135,8 @@ func ClassifyTier1(input Input) Tier1Result {
 		return makeResult(Tier1Error, VerdictError, "http_204_no_content")
 	}
 
-	// Soft-wall keywords on HTTP 2xx without hard CAPTCHA/WAF markers -> ambiguous.
-	if hasSoftWallSignals(lowerTitle, lowerText) {
+	// Soft-wall keywords or short error/unavailable interstitials on HTTP 2xx -> ambiguous.
+	if hasSoftWallSignals(lowerTitle, lowerText) || isShortUnavailableOrErrorPage(lowerTitle, lowerText, input.BodyBytes, uncappedRunes) {
 		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
 	}
 
@@ -404,14 +404,39 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		"please verify you are a human",
 		"confirm you are human",
 		"are you a robot",
+		"are you a person or a robot",
 		"robot or human",
 	) || (isChallengeSized && containsAny(lowerText,
 		"verify you are human",
 		"please verify you are a human",
 		"confirm you are human",
 		"are you a robot",
+		"are you a person or a robot",
 		"robot or human",
 	)) {
+		return "bot_wall_human_verification", true
+	}
+	if isChallengeSized &&
+		containsAny(lowerText,
+			"por seguridad, completa este paso",
+			"estamos haciendo una revisión de seguridad",
+			"estamos haciendo una revision de seguridad",
+		) &&
+		(strings.Contains(lowerTitle, "seguridad") ||
+			containsAny(lowerText, "recaptcha", "captcha", "no soy un robot", "trace id", "trace-id")) {
+		return "bot_wall_human_verification", true
+	}
+	if isChallengeSized &&
+		strings.Contains(lowerText, "para continuar, ingresa a tu cuenta") &&
+		containsAny(lowerText, "trace-id:", "trace id:") {
+		return "bot_wall_interstitial", true
+	}
+	if isChallengeSized &&
+		containsAny(lowerText,
+			"confirm you're a real fan",
+			"confirm you\u2019re a real fan",
+		) &&
+		containsAny(lowerText, "bot", "authenticity") {
 		return "bot_wall_human_verification", true
 	}
 	if strings.Contains(lowerTitle, "enable javascript and cookies to continue") ||
@@ -553,7 +578,22 @@ func hasSoftWallSignals(lowerTitle, lowerText string) bool {
 		"cookies are disabled",
 		"sign in to continue",
 		"log in to continue",
+		"para continuar, ingresa a tu cuenta",
 	)
+}
+
+func isShortUnavailableOrErrorPage(lowerTitle, lowerText string, bodyBytes int64, uncappedRunes int) bool {
+	if uncappedRunes < maxGenericCaptchaPassRunes &&
+		strings.Contains(lowerText, "this page is currently unavailable") &&
+		(lowerTitle == "" || containsAny(lowerText, "please try again", "we're sorry", "we\u2019re sorry")) {
+		return true
+	}
+	if bodyBytes < 100_000 &&
+		uncappedRunes < strongRenderedTextPassRunes &&
+		strings.Contains(lowerText, "oops! something went wrong. please try again") {
+		return true
+	}
+	return false
 }
 
 func classifyErrorKind(kind string) string {

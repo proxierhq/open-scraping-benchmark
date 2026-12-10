@@ -2982,6 +2982,79 @@ if __name__ == "__main__":
             else:
                 sys.modules["crawl4ai"] = prev_c4
 
+    def test_classify_error_kind_proxy_tunnel_and_geoip_errors(self) -> None:
+        from _shared.py_runtime import classify_error_kind
+
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://example.com")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                ConnectionError("Failed to perform, curl: (7) CONNECT tunnel failed, response 502")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError("GeoipError: geoip: could not resolve the proxy's region")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError("GeoTimezoneError: could not discover the egress IP through the proxy")
+            ),
+            "proxy_error",
+        )
+        # Ordinary page navigation timeouts must remain timeout, not proxy_error.
+        self.assertEqual(
+            classify_error_kind(TimeoutError("Page.goto: Timeout 60000ms exceeded")),
+            "timeout",
+        )
+
+    def test_read_rendered_snapshot_preserves_full_inner_text_len(self) -> None:
+        import asyncio
+        from _shared.py_runtime import read_rendered_snapshot_async, read_rendered_snapshot_sync
+
+        long_text = "x" * 7500
+
+        class SyncPage:
+            url = "https://example.com/long"
+
+            def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><title>Long</title><body>" + long_text + "</body></html>",
+                    "innerText": long_text[:4000],
+                    "innerTextLen": len(long_text),
+                    "hasInnerText": True,
+                    "title": "Long",
+                    "url": self.url,
+                }
+
+        class AsyncPage:
+            url = "https://example.com/long"
+
+            async def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><title>Long</title><body>" + long_text + "</body></html>",
+                    "innerText": long_text[:4000],
+                    "innerTextLen": len(long_text),
+                    "hasInnerText": True,
+                    "title": "Long",
+                    "url": self.url,
+                }
+
+        sync_snap = read_rendered_snapshot_sync(SyncPage(), max_text_chars=4000)
+        self.assertEqual(sync_snap["inner_text_len"], 7500)
+        self.assertEqual(len(sync_snap["inner_text"]), 4000)
+
+        async_snap = asyncio.run(read_rendered_snapshot_async(AsyncPage(), max_text_chars=4000))
+        self.assertEqual(async_snap["inner_text_len"], 7500)
+        self.assertEqual(len(async_snap["inner_text"]), 4000)
+
 
 if __name__ == "__main__":
     unittest.main()

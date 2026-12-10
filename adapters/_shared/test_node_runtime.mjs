@@ -6,6 +6,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import {
+  classifyErrorKind,
   createAdapterServer,
   encodeScreenshotWebpB64,
   extractHtmlMetadata,
@@ -1542,4 +1543,19 @@ test("visible_text_chars counts Unicode code points (not UTF-16 code units) and 
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
+});
+
+test("classifyErrorKind classifies explicit proxy tunnel failures ahead of generic timeouts", () => {
+  assert.equal(
+    classifyErrorKind(new Error("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://example.com")),
+    "proxy_error"
+  );
+  assert.equal(
+    classifyErrorKind(new Error("CONNECT tunnel failed, response 502 (timeout waiting for tunnel)")),
+    "proxy_error"
+  );
+  assert.equal(
+    classifyErrorKind(new Error("Navigation timed out after 60000ms")),
+    "timeout"
+  );
 });

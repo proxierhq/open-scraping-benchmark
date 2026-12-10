@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
@@ -756,6 +757,7 @@ func (r *Runner) executeAttempt(
 		if err != nil {
 			return nil, false, err
 		}
+		normalizeChromeProxyErrorResponse(resp)
 		if tryIdx+1 < maxTries && isRetryableProxyError(resp) {
 			if r.logger != nil {
 				r.logger.Printf("runner: retrying %s on %q after transient proxy error (try %d/%d)",
@@ -974,6 +976,11 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		"proxy_connection_failed",
 		"tunnel_connection_failed",
 		"socks_connection_failed",
+		"geoiperror",
+		"geotimezoneerror",
+		"egress ip through the proxy",
+		"proxy's region",
+		"proxy\u2019s region",
 		"connection reset",
 		"connection refused",
 		"broken pipe",
@@ -991,6 +998,58 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		}
 	}
 	return false
+}
+
+// detectChromeProxyErrorCode identifies Chromium's built-in proxy/tunnel error page
+// (chrome-error://chromewebdata or short "This site can't be reached" DOM carrying an
+// explicit ERR_TUNNEL/PROXY/SOCKS_CONNECTION_FAILED code) when an adapter returns it
+// as a page body rather than raising a transport error.
+func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
+	if resp == nil || strings.TrimSpace(resp.ErrorKind) != "" || resp.HTTPStatus == 407 {
+		return ""
+	}
+	lowerFinalURL := strings.ToLower(strings.TrimSpace(resp.FinalURL))
+	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, 1000)
+	effectiveRunes := utf8.RuneCountInString(sample)
+	if resp.VisibleTextChars > effectiveRunes {
+		effectiveRunes = resp.VisibleTextChars
+	}
+	lowerText := strings.ToLower(sample)
+	isChromeErrorURL := strings.HasPrefix(lowerFinalURL, "chrome-error://")
+	isChromeErrorDOM := (resp.HTTPStatus == 0 || resp.HTTPStatus == 200) &&
+		effectiveRunes > 0 && effectiveRunes < 500 &&
+		(strings.Contains(lowerText, "this site can't be reached") || strings.Contains(lowerText, "this site can\u2019t be reached")) &&
+		(strings.Contains(lowerText, "the webpage at ") || strings.Contains(lowerText, "might be temporarily down"))
+	if !isChromeErrorURL && !isChromeErrorDOM {
+		return ""
+	}
+	for _, code := range []string{
+		"err_tunnel_connection_failed",
+		"err_proxy_connection_failed",
+		"err_socks_connection_failed",
+	} {
+		if strings.Contains(lowerText, code) {
+			return strings.ToUpper(code)
+		}
+	}
+	return ""
+}
+
+func normalizeChromeProxyErrorResponse(resp *adapter.ScrapeResponse) {
+	code := detectChromeProxyErrorCode(resp)
+	if code == "" {
+		return
+	}
+	resp.HTTPStatus = 0
+	resp.Title = ""
+	resp.ContentType = ""
+	resp.BodyBytes = 0
+	resp.VisibleTextSample = ""
+	resp.VisibleTextChars = 0
+	resp.VisibleTextIsRendered = false
+	resp.ScreenshotWebPB64 = ""
+	resp.ErrorKind = "proxy_error"
+	resp.ErrorMessage = "chrome error page: net::" + code
 }
 
 func (r *Runner) invokeAttemptOnce(

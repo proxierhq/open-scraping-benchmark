@@ -443,10 +443,22 @@ export async function encodeScreenshotWebpB64(
   }
 }
 
+const EXPLICIT_PROXY_ERROR_TOKENS = [
+  "err_tunnel_connection_failed",
+  "err_proxy_connection_failed",
+  "err_socks_connection_failed",
+  "connect tunnel failed",
+  "tunnel connection failed",
+  "proxyconnect",
+];
+
 export function classifyErrorKind(err) {
   const name = String(err?.name || "").toLowerCase();
   const msg = String(err?.message || err || "").toLowerCase();
   const combined = `${name} ${msg}`;
+  if (EXPLICIT_PROXY_ERROR_TOKENS.some((token) => combined.includes(token))) {
+    return "proxy_error";
+  }
   if (combined.includes("timeout") || combined.includes("timed out") || name === "aborterror") {
     return "timeout";
   }

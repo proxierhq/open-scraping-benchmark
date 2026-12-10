@@ -2791,6 +2791,8 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		want bool
 	}{
 		{name: "transient tunnel connect failure", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "tunnel connect failed: 502 Bad Gateway"}, want: true},
+		{name: "transient geoip proxy discovery timeout", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "TimeoutError: GeoipError: geoip: could not resolve the proxy's region"}, want: true},
+		{name: "transient geotimezone egress discovery timeout", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "TimeoutError: GeoTimezoneError: could not discover the egress IP through the proxy"}, want: true},
 		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
 		{name: "proxy_auth error kind", resp: adapter.ScrapeResponse{ErrorKind: "proxy_auth", ErrorMessage: "proxy credentials rejected"}, want: false},
 		{name: "invalid proxy_url config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "unsupported proxy_url scheme: ftp"}, want: false},
@@ -2803,4 +2805,62 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 			t.Errorf("isRetryableProxyError(%s) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
+	t.Run("retries chrome ERR_TUNNEL_CONNECTION_FAILED page and succeeds", func(t *testing.T) {
+		chromeErr := adapter.ScrapeResponse{
+			HTTPStatus:            200,
+			FinalURL:              "https://dest.example.net/listing",
+			Title:                 "dest.example.net",
+			ContentType:           "text/html",
+			BodyBytes:             252190,
+			VisibleTextSample:     "This site can\u2019t be reached The webpage at https://dest.example.net/listing might be temporarily down or it may have moved permanently to a new web address. ERR_TUNNEL_CONNECTION_FAILED",
+			VisibleTextChars:      195,
+			VisibleTextIsRendered: true,
+		}
+		normalizeChromeProxyErrorResponse(&chromeErr)
+		if chromeErr.ErrorKind != "proxy_error" || !strings.Contains(chromeErr.ErrorMessage, "ERR_TUNNEL_CONNECTION_FAILED") {
+			t.Fatalf("normalized chrome error = (%q, %q), want proxy_error with ERR_TUNNEL_CONNECTION_FAILED", chromeErr.ErrorKind, chromeErr.ErrorMessage)
+		}
+		if chromeErr.HTTPStatus != 0 || chromeErr.BodyBytes != 0 || chromeErr.VisibleTextSample != "" {
+			t.Fatalf("normalized chrome error should clear stale page payload, got status=%d bytes=%d text=%q", chromeErr.HTTPStatus, chromeErr.BodyBytes, chromeErr.VisibleTextSample)
+		}
+		if !isRetryableProxyError(&chromeErr) {
+			t.Fatalf("normalized chrome proxy error must be retryable")
+		}
+	})
+
+	t.Run("long article discussing chrome tunnel error is not normalized", func(t *testing.T) {
+		article := adapter.ScrapeResponse{
+			HTTPStatus:            200,
+			FinalURL:              "https://docs.example.org/troubleshooting/chrome-errors",
+			Title:                 "Fixing Chrome Proxy Errors",
+			ContentType:           "text/html",
+			BodyBytes:             48000,
+			VisibleTextSample:     "This site can't be reached The webpage at https://example.com might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED occurs when a proxy rejects CONNECT. " + strings.Repeat("Detailed troubleshooting steps for browser network diagnostics and proxy tunnel configuration. ", 8),
+			VisibleTextChars:      950,
+			VisibleTextIsRendered: true,
+		}
+		normalizeChromeProxyErrorResponse(&article)
+		if article.ErrorKind != "" || article.HTTPStatus != 200 {
+			t.Fatalf("article should not be normalized, got error_kind=%q status=%d", article.ErrorKind, article.HTTPStatus)
+		}
+	})
+
+	t.Run("HTTP 407 and server 403 error pages are never rewritten as chrome proxy errors", func(t *testing.T) {
+		for _, code := range []int{403, 407} {
+			resp := adapter.ScrapeResponse{
+				HTTPStatus:        code,
+				FinalURL:          "https://dest.example.net/",
+				Title:             "dest.example.net",
+				VisibleTextSample: "This site can't be reached The webpage at https://dest.example.net/ might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
+				VisibleTextChars:  130,
+			}
+			normalizeChromeProxyErrorResponse(&resp)
+			if resp.ErrorKind != "" || resp.HTTPStatus != code {
+				t.Fatalf("HTTP %d should not be normalized, got error_kind=%q status=%d", code, resp.ErrorKind, resp.HTTPStatus)
+			}
+		}
+	})
 }

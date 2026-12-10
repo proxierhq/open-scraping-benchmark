@@ -1298,3 +1298,149 @@ func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.
 		t.Fatalf("UncappedRunes = %d, want > %d", got.UncappedRunes, DefaultVisibleTextMaxRunes)
 	}
 }
+
+func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
+	t.Run("human verification person or robot interstitial blocked", func(t *testing.T) {
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://travel.example.net/flights",
+			FinalURL:          "https://travel.example.net/flights",
+			HTTPStatus:        200,
+			Title:             "Travel Search",
+			ContentType:       "text/html",
+			BodyBytes:         7800,
+			VisibleTextSample: "Are you a person or a robot? Please don't take this personally - some scripts and bots are remarkably lifelike these days!",
+		})
+		if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_human_verification" {
+			t.Fatalf("got (%q, %q), want (blocked, bot_wall_human_verification)", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("long article quoting person or robot phrase still passes", func(t *testing.T) {
+		body := strings.Repeat("Editorial analysis of automated web traffic and accessibility standards. ", 12) +
+			"Are you a person or a robot? This prompt is commonly displayed by interstitial gates."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://blog.example.org/bot-prompts",
+			FinalURL:          "https://blog.example.org/bot-prompts",
+			HTTPStatus:        200,
+			Title:             "Bot Prompt Study",
+			ContentType:       "text/html",
+			BodyBytes:         24000,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("spanish security captcha and trace-id login gate blocked", func(t *testing.T) {
+		captcha := ClassifyTier1(Input{
+			TargetURL:         "https://shop.example.mx/items",
+			FinalURL:          "https://shop.example.mx/items",
+			HTTPStatus:        200,
+			Title:             "Seguridad — Tienda",
+			ContentType:       "text/html",
+			BodyBytes:         71000,
+			VisibleTextSample: "Por seguridad, completa este paso. No soy un robot reCAPTCHA. Trace ID: 31b5fec9-af8c-4289-ba69-1c15b8ba7350",
+		})
+		if captcha.Outcome != Tier1Blocked || captcha.Reason != "bot_wall_human_verification" {
+			t.Fatalf("spanish captcha got (%q, %q), want (blocked, bot_wall_human_verification)", captcha.Outcome, captcha.Reason)
+		}
+
+		review := ClassifyTier1(Input{
+			TargetURL:         "https://shop.example.mx/items",
+			FinalURL:          "https://shop.example.mx/items",
+			HTTPStatus:        200,
+			Title:             "Seguridad — Tienda",
+			ContentType:       "text/html",
+			BodyBytes:         5250,
+			VisibleTextSample: "Estamos haciendo una revisión de seguridad. Solo toma unos segundos. Protegido por reCAPTCHA.",
+		})
+		if review.Outcome != Tier1Blocked || review.Reason != "bot_wall_human_verification" {
+			t.Fatalf("spanish review got (%q, %q), want (blocked, bot_wall_human_verification)", review.Outcome, review.Reason)
+		}
+
+		loginWall := ClassifyTier1(Input{
+			TargetURL:         "https://shop.example.mx/items",
+			FinalURL:          "https://shop.example.mx/items",
+			HTTPStatus:        200,
+			Title:             "Tienda",
+			ContentType:       "text/html",
+			BodyBytes:         24200,
+			VisibleTextSample: "¡Hola! Para continuar, ingresa a tu cuenta Soy nuevo Ya tengo cuenta trace-id: 2274ddd7-390e-434a-96ea-23b4b52e6939",
+		})
+		if loginWall.Outcome != Tier1Blocked || loginWall.Reason != "bot_wall_interstitial" {
+			t.Fatalf("spanish login gate got (%q, %q), want (blocked, bot_wall_interstitial)", loginWall.Outcome, loginWall.Reason)
+		}
+	})
+
+	t.Run("real fan bot spinner blocked", func(t *testing.T) {
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://tickets.example.com/concerts",
+			FinalURL:          "https://tickets.example.com/concerts",
+			HTTPStatus:        200,
+			Title:             "Tickets",
+			ContentType:       "text/html",
+			BodyBytes:         12000,
+			VisibleTextSample: "We're big on 100% authenticity. Confirm you're a real fan, not a click-happy bot trying to beat the crowd.",
+		})
+		if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_human_verification" {
+			t.Fatalf("got (%q, %q), want (blocked, bot_wall_human_verification)", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("short unavailable and oops error pages escalate as ambiguous without affecting rich product or finance pages", func(t *testing.T) {
+		unavail := ClassifyTier1(Input{
+			TargetURL:         "https://retail.example.com/c/electronics",
+			FinalURL:          "https://retail.example.com/c/electronics",
+			HTTPStatus:        200,
+			Title:             "",
+			ContentType:       "text/html",
+			BodyBytes:         7429,
+			VisibleTextSample: "skip to main content skip to footer Ship to 33860 We're sorry! This page is currently unavailable. Please try again later.",
+		})
+		if unavail.Outcome != Tier1Ambiguous || unavail.FallbackVerdict != VerdictBlocked || unavail.Reason != "http_200_soft_block_ambiguous" {
+			t.Fatalf("short unavailable got (%q, %q, %q), want (ambiguous, blocked, http_200_soft_block_ambiguous)", unavail.Outcome, unavail.FallbackVerdict, unavail.Reason)
+		}
+
+		oops := ClassifyTier1(Input{
+			TargetURL:         "https://tickets.example.com/concerts",
+			FinalURL:          "https://tickets.example.com/concerts",
+			HTTPStatus:        200,
+			Title:             "Concert Tickets",
+			ContentType:       "text/html",
+			BodyBytes:         47902,
+			VisibleTextSample: "Oops! Something went wrong. Please try again. Top destination for ticket buyers and resellers. No events within your filters. " + strings.Repeat("Footer links and legal disclaimer text. ", 8),
+		})
+		if oops.Outcome != Tier1Ambiguous || oops.FallbackVerdict != VerdictBlocked || oops.Reason != "http_200_soft_block_ambiguous" {
+			t.Fatalf("short oops got (%q, %q, %q), want (ambiguous, blocked, http_200_soft_block_ambiguous)", oops.Outcome, oops.FallbackVerdict, oops.Reason)
+		}
+
+		outOfStockProduct := ClassifyTier1(Input{
+			TargetURL:         "https://store.example.com/dp/B00001",
+			FinalURL:          "https://store.example.com/dp/B00001",
+			HTTPStatus:        200,
+			Title:             "Example Laptop 16-inch - Electronics",
+			ContentType:       "text/html",
+			BodyBytes:         1_150_000,
+			VisibleTextChars:  2800,
+			VisibleTextSample: "Visit the Brand Store Example Laptop 16-inch 4.7 out of 5 stars (384). Currently unavailable. We don't know when or if this item will be back in stock. " + strings.Repeat("Detailed technical specifications and customer reviews. ", 10),
+		})
+		if outOfStockProduct.Outcome != Tier1Pass {
+			t.Fatalf("out-of-stock product got (%q, %q), want pass", outOfStockProduct.Outcome, outOfStockProduct.Reason)
+		}
+
+		financePage := ClassifyTier1(Input{
+			TargetURL:         "https://finance.example.com/markets/",
+			FinalURL:          "https://finance.example.com/markets/",
+			HTTPStatus:        200,
+			Title:             "Markets: World Indexes, Futures, Bonds",
+			ContentType:       "text/html",
+			BodyBytes:         1_170_000,
+			VisibleTextChars:  4500,
+			VisibleTextSample: "Oops, something went wrong Skip to navigation Skip to main content Markets Overview S&P 500 Dow 30 Nasdaq Russell 2000 " + strings.Repeat("Global equity quotes and bond yields updated live. ", 10),
+		})
+		if financePage.Outcome != Tier1Pass {
+			t.Fatalf("finance page with sidebar widget error got (%q, %q), want pass", financePage.Outcome, financePage.Reason)
+		}
+	})
+}

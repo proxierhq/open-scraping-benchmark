@@ -428,16 +428,33 @@ def encode_screenshot_webp_b64(
         return ""
 
 
+_EXPLICIT_PROXY_ERROR_TOKENS = (
+    "err_tunnel_connection_failed",
+    "err_proxy_connection_failed",
+    "err_socks_connection_failed",
+    "connect tunnel failed",
+    "tunnel connection failed",
+    "proxyconnect",
+    "geoiperror",
+    "geotimezoneerror",
+    "egress ip through the proxy",
+    "proxy's region",
+    "proxy\u2019s region",
+)
+
+
 def classify_error_kind(exc: BaseException) -> str:
     """Classify an exception into a normalized adapter error_kind string."""
-    if isinstance(exc, TimeoutError):
-        return "timeout"
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
     combined = f"{name} {msg}"
+    if any(token in combined for token in _EXPLICIT_PROXY_ERROR_TOKENS):
+        return "proxy_error"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
     if "timeout" in combined or "timed out" in combined:
         return "timeout"
-    if "proxy" in combined or "407" in combined or "tunnel connection failed" in combined:
+    if "proxy" in combined or "407" in combined or "tunnel" in combined:
         return "proxy_error"
     if any(
         token in combined
@@ -1685,6 +1702,7 @@ def read_rendered_snapshot_sync(
                     return {
                         "html": html_val,
                         "inner_text": parsed["inner_text"],
+                        "inner_text_len": parsed["inner_text_len"],
                         "has_inner_text": parsed["has_inner_text"],
                         "title": parsed["title"],
                         "url": url_val,
@@ -1749,6 +1767,7 @@ def read_rendered_snapshot_sync(
     return {
         "html": html_text,
         "inner_text": "",
+        "inner_text_len": 0,
         "has_inner_text": False,
         "title": _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS],
         "url": _read_page_url_safe(page),
@@ -1801,6 +1820,7 @@ async def read_rendered_snapshot_async(
                     return {
                         "html": html_val,
                         "inner_text": parsed["inner_text"],
+                        "inner_text_len": parsed["inner_text_len"],
                         "has_inner_text": parsed["has_inner_text"],
                         "title": parsed["title"],
                         "url": url_val,
@@ -1853,6 +1873,7 @@ async def read_rendered_snapshot_async(
     return {
         "html": html_text,
         "inner_text": "",
+        "inner_text_len": 0,
         "has_inner_text": False,
         "title": _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS],
         "url": _read_page_url_safe(page),
