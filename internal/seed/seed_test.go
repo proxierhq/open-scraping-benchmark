@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/proxierhq/open-scraping-benchmark/internal/db"
 )
 
 func TestLoadRepositorySeeds(t *testing.T) {
@@ -98,34 +100,110 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTargetsFile(%s) error: %v", targetsPath, err)
 	}
-	if len(targets) != 121 {
-		t.Fatalf("targets count = %d, want 121", len(targets))
+	if len(targets) != 150 {
+		t.Fatalf("targets count = %d, want 150", len(targets))
 	}
 
-	localeRootRe := regexp.MustCompile(`^/([a-z]{2}([-_][a-z]{2})?(/[a-z]{2})?)(/(home|index\.html?|english))?$`)
+	retiredDomains := map[string]bool{
+		"kidsfootlocker.com":        true,
+		"champssports.com":          true,
+		"nordstromrack.com":         true,
+		"safeway.com":               true,
+		"commercialtrucktrader.com": true,
+		"equipmenttrader.com":       true,
+		"aerotrader.com":            true,
+		"atvtrader.com":             true,
+		"hotpads.com":               true,
+		"apartmentguide.com":        true,
+		"alamo.com":                 true,
+		"budget.com":                true,
+		"bedbathandbeyond.com":      true,
+		"jcpenney.com":              true,
+	}
+	allowedAntiBots := map[string]bool{
+		"Akamai":      true,
+		"AWS WAF":     true,
+		"Cloudflare":  true,
+		"Custom":      true,
+		"DataDome":    true,
+		"Imperva":     true,
+		"Kasada":      true,
+		"PerimeterX":  true,
+		"Unprotected": true,
+	}
+	antiBotCounts := make(map[string]int, len(allowedAntiBots))
+
+	localeRootRe := regexp.MustCompile(`^/([a-z]{2}(?:[-_][a-z]{2})?(?:/[a-z]{2})?)(?:/(?:home(?:\.html?)?|homepage\.do|index(?:\.[a-z0-9]+)?|default(?:\.[a-z0-9]+)?|english))?$`)
 	bannedRootPaths := map[string]bool{
 		"":                           true,
 		"/home":                      true,
+		"/home.html":                 true,
 		"/homepage.do":               true,
 		"/index.html":                true,
 		"/index.htm":                 true,
 		"/about":                     true,
 		"/wiki/wiktionary:main_page": true,
 	}
-	for _, sample := range []string{"", "/", "/fr/", "/fr-fr/", "/en-au/", "/us/en", "/en-us/home", "/us/english", "/homePage.do", "/about"} {
+	for _, sample := range []string{
+		"",
+		"/",
+		"/fr/",
+		"/fr-fr/",
+		"/en-au/",
+		"/us/en",
+		"/en-us/home",
+		"/en-us/home.html",
+		"/en-us/index.html",
+		"/en-us/index.htm",
+		"/us/en/index.html",
+		"/us/english",
+		"/homePage.do",
+		"/about",
+	} {
 		norm := strings.ToLower(strings.TrimRight(sample, "/"))
 		if !bannedRootPaths[norm] && !localeRootRe.MatchString(norm) {
 			t.Fatalf("locale/homepage guard failed to reject %q", sample)
 		}
 	}
+	for _, badURL := range []string{
+		"https://user:pass@example.com/products",
+		"https://example.com/products?token=secret",
+		"https://example.com/products?api_key=abc123",
+	} {
+		if _, err := db.ValidateTargetURL(badURL); err == nil {
+			t.Fatalf("db.ValidateTargetURL(%q) succeeded, want error", badURL)
+		}
+	}
 	for _, tgt := range targets {
+		if retiredDomains[tgt.Domain] {
+			t.Errorf("retired duplicate target %q must not appear in seeds/targets.json", tgt.Domain)
+		}
+		if !allowedAntiBots[tgt.AntiBot] {
+			t.Errorf("target %q uses unexpected anti_bot %q", tgt.Domain, tgt.AntiBot)
+		}
+		antiBotCounts[tgt.AntiBot]++
+		if _, err := db.ValidateTargetURL(tgt.URL); err != nil {
+			t.Errorf("target %q failed db.ValidateTargetURL(%q): %v", tgt.Domain, tgt.URL, err)
+		}
 		u, err := url.Parse(tgt.URL)
 		if err != nil {
 			t.Fatalf("target %q invalid url %q: %v", tgt.Domain, tgt.URL, err)
 		}
+		if u.Scheme != "https" {
+			t.Errorf("target %q url %q must use https scheme", tgt.Domain, tgt.URL)
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != tgt.Domain && !strings.HasSuffix(host, "."+tgt.Domain) {
+			t.Errorf("target %q url host %q does not match domain", tgt.Domain, host)
+		}
 		normPath := strings.ToLower(strings.TrimRight(u.Path, "/"))
 		if bannedRootPaths[normPath] || localeRootRe.MatchString(normPath) {
 			t.Errorf("target %q uses bare homepage/locale-root URL %q; expected real-world inner page URL", tgt.Domain, tgt.URL)
+		}
+	}
+	for vendor := range allowedAntiBots {
+		if antiBotCounts[vendor] < 5 {
+			t.Errorf("anti_bot %q count = %d, want >= 5 targets (minimum cohort size)", vendor, antiBotCounts[vendor])
 		}
 	}
 }
