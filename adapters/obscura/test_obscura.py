@@ -283,8 +283,9 @@ class TestObscuraProxyGating(unittest.TestCase):
         import time as _time
         from unittest import mock as _mock
 
-        # 1. Slow-drip proxy response must terminate within total wall-clock timeout_sec
-        # AND close the peer socket promptly (even with Connection: close clearing conn.sock).
+        # 1. Incomplete chunked header with Connection: close keeps http.client blocked inside
+        # readline() after conn.sock has been cleared; timeout cleanup must still close the peer
+        # socket promptly within total wall-clock timeout_sec.
         drip_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         drip_srv.bind(("127.0.0.1", 0))
         drip_srv.listen(1)
@@ -299,16 +300,12 @@ class TestObscuraProxyGating(unittest.TestCase):
                     conn.sendall(
                         b"HTTP/1.1 200 OK\r\n"
                         b"Connection: close\r\n"
-                        b"Content-Type: application/json\r\n"
-                        b"Content-Length: 500\r\n\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Content-Type: application/json\r\n\r\n"
+                        b"1"
                     )
                     conn.settimeout(0.05)
                     for _ in range(30):
-                        try:
-                            conn.sendall(b" ")
-                        except OSError:
-                            peer_closed.set()
-                            return
                         try:
                             data = conn.recv(1)
                             if data == b"":
@@ -330,14 +327,14 @@ class TestObscuraProxyGating(unittest.TestCase):
         with _mock.patch.dict(_os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
             res = _lookup_exit_ip_geo(
                 f"http://user:pass@127.0.0.1:{drip_port}",
-                timeout_sec=0.25,
+                timeout_sec=0.2,
                 target_host="ipinfo.io",
                 target_port=80,
                 use_tls=False,
             )
         elapsed = _time.monotonic() - started
         self.assertIsNone(res)
-        self.assertLess(elapsed, 0.45, f"slow-drip geo lookup exceeded wall-clock bound: {elapsed:.2f}s")
+        self.assertLess(elapsed, 0.35, f"incomplete chunk header geo lookup exceeded wall-clock bound: {elapsed:.2f}s")
         self.assertTrue(peer_closed.wait(timeout=0.3), "peer socket was not closed promptly after geo timeout")
         t1.join(timeout=2.0)
 

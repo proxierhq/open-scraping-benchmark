@@ -34,6 +34,10 @@ class _BypassStopped(Exception):
     """Raised when the bounded Cloudflare bypass runs out of scrape budget."""
 
 
+class _DriverBusyTimeoutError(TimeoutError):
+    """Raised when a driver call stayed blocked in a background thread past its budget."""
+
+
 class _BypassGuard:
     """Proxy around Driver that aborts any further driver calls once stopped."""
 
@@ -164,6 +168,7 @@ def _read_botasaurus_snapshot(
     deadline: float,
     *,
     allow_unbounded_fallback: bool = True,
+    hard_bound: bool = False,
 ) -> dict[str, Any]:
     """Read an atomic single-eval JS snapshot paired with main-frame status/headers."""
     for attempt in range(2):
@@ -181,8 +186,31 @@ def _read_botasaurus_snapshot(
             or (hasattr(driver, "run_js") and callable(getattr(driver, "run_js", None)))
         ):
             try:
-                raw = _eval_botasaurus_snapshot_js(driver, rem)
+                if hard_bound:
+                    done = threading.Event()
+                    outcome: dict[str, Any] = {}
+
+                    def _eval_worker() -> None:
+                        try:
+                            outcome["value"] = _eval_botasaurus_snapshot_js(driver, rem)
+                        except BaseException as exc:
+                            outcome["error"] = exc
+                        finally:
+                            done.set()
+
+                    worker = threading.Thread(target=_eval_worker, daemon=True)
+                    worker.start()
+                    wait_sec = max(0.0, deadline - time.monotonic())
+                    if not done.wait(timeout=wait_sec):
+                        raise _DriverBusyTimeoutError("botasaurus settle snapshot exceeded settle_deadline")
+                    if "error" in outcome:
+                        raise outcome["error"]
+                    raw = outcome.get("value")
+                else:
+                    raw = _eval_botasaurus_snapshot_js(driver, rem)
                 parsed = parse_rendered_snapshot_payload(raw)
+            except _DriverBusyTimeoutError:
+                raise
             except Exception as exc:
                 if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
                     sleep_s = min(0.25, deadline - time.monotonic())
@@ -466,9 +494,17 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 driver_busy = True
                 raise TimeoutError("botasaurus cloudflare bypass exceeded scrape deadline")
             if time.monotonic() < settle_deadline - 0.1:
-                next_snap = _read_botasaurus_snapshot(
-                    driver, captured, settle_deadline, allow_unbounded_fallback=False
-                )
+                try:
+                    next_snap = _read_botasaurus_snapshot(
+                        driver,
+                        captured,
+                        settle_deadline,
+                        allow_unbounded_fallback=False,
+                        hard_bound=True,
+                    )
+                except _DriverBusyTimeoutError:
+                    driver_busy = True
+                    raise
                 if next_snap.get("html") or next_snap.get("has_inner_text"):
                     snap = next_snap
 
@@ -485,9 +521,17 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             time.sleep(sleep_s)
             if time.monotonic() >= settle_deadline - 0.05:
                 break
-            next_snap = _read_botasaurus_snapshot(
-                driver, captured, settle_deadline, allow_unbounded_fallback=False
-            )
+            try:
+                next_snap = _read_botasaurus_snapshot(
+                    driver,
+                    captured,
+                    settle_deadline,
+                    allow_unbounded_fallback=False,
+                    hard_bound=True,
+                )
+            except _DriverBusyTimeoutError:
+                driver_busy = True
+                raise
             if next_snap.get("html") or next_snap.get("has_inner_text"):
                 snap = next_snap
 
