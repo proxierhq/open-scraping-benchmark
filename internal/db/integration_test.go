@@ -2048,17 +2048,29 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 
 	pool := openDisposableTestPool(t, dsn)
 
-	// 1. Apply migrations through 0012 on a fresh database (must succeed cleanly).
-	applied, err := db.Migrate(ctx, pool)
+	// 1. Apply migrations strictly up through 0011 (pre-0012 upgrade state).
+	pre0012 := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrations.FS, ".")
 	if err != nil {
-		t.Fatalf("db.Migrate: %v", err)
+		t.Fatalf("read migrations.FS: %v", err)
 	}
-	if applied < 12 {
-		t.Fatalf("applied migrations = %d, want >= 12", applied)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") || entry.Name() >= "0012_" {
+			continue
+		}
+		data, readErr := fs.ReadFile(migrations.FS, entry.Name())
+		if readErr != nil {
+			t.Fatalf("read %s: %v", entry.Name(), readErr)
+		}
+		pre0012[entry.Name()] = &fstest.MapFile{Data: data}
+	}
+	if _, err := db.MigrateFS(ctx, pool, pre0012); err != nil {
+		t.Fatalf("apply pre-0012 migrations: %v", err)
 	}
 
-	// 2. Seed pre-v2 state: insert the 14 retired domains as enabled plus nordstrom.com as F5/Shape,
-	//    and attach a historical attempt to one retired target to verify historical data survives.
+	// 2. Seed pre-v2 state at schema 0011: insert the 14 retired domains as enabled,
+	//    set nordstrom.com to F5/Shape, and persist a historical daily run with an attempt,
+	//    screenshot reference, and contender rollup referencing a retired domain.
 	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
 	if err != nil {
 		t.Fatalf("LoadContendersFile: %v", err)
@@ -2114,6 +2126,7 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
+	const retiredShot = "dddddddddddddddddddddddddddddddd"
 	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
 		RunID:         run.ID,
 		ContenderSlug: contenders[0].Slug,
@@ -2122,45 +2135,77 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 		Verdict:       "blocked",
 		VerdictSource: "tier1",
 		TimingMS:      500,
+		ScreenshotID:  retiredShot,
 	}); err != nil {
 		t.Fatalf("InsertAttemptIdempotent: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.run_contender_rollups
+			(run_id, contender_slug, total_attempts, pass_count, blocked_count, error_count, success_rate)
+		VALUES ($1, $2, 1, 0, 1, 0, 0.0)
+	`, run.ID, contenders[0].Slug); err != nil {
+		t.Fatalf("insert historical rollup: %v", err)
+	}
 
-	// 3. Re-execute 0012 SQL twice to verify full upgrade behavior and idempotency.
-	sql0012, err := fs.ReadFile(migrations.FS, "0012_retire_duplicate_targets_v2.sql")
+	// 3. Apply migration 0012 through db.Migrate (real production upgrade path).
+	applied, err := db.Migrate(ctx, pool)
 	if err != nil {
-		t.Fatalf("read 0012_retire_duplicate_targets_v2.sql: %v", err)
+		t.Fatalf("db.Migrate (0012): %v", err)
 	}
-	for i := 0; i < 2; i++ {
-		if _, err := pool.Exec(ctx, string(sql0012)); err != nil {
-			t.Fatalf("exec 0012 pass %d: %v", i+1, err)
-		}
+	if applied != 1 {
+		t.Fatalf("applied migrations = %d, want 1", applied)
 	}
 
-	// 4. Verify all 14 retired domains are disabled, nordstrom.com is Custom,
-	//    historical attempt is preserved, and active targets equal exactly 150.
-	var enabledRetired int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.targets WHERE domain = ANY($1) AND enabled = TRUE`, retiredDomains).Scan(&enabledRetired); err != nil {
-		t.Fatalf("count enabled retired: %v", err)
+	// 4. Verify all 14 retired rows exist and are disabled, nordstrom.com is Custom,
+	//    historical attempt + screenshot reference + rollup survive, and active targets = 150.
+	var totalRetired, disabledRetired int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE enabled = FALSE)
+		FROM bench.targets
+		WHERE domain = ANY($1)
+	`, retiredDomains).Scan(&totalRetired, &disabledRetired); err != nil {
+		t.Fatalf("query retired targets: %v", err)
 	}
-	if enabledRetired != 0 {
-		t.Errorf("enabled retired domains = %d, want 0", enabledRetired)
+	if totalRetired != len(retiredDomains) || disabledRetired != len(retiredDomains) {
+		t.Errorf("retired targets total=%d disabled=%d, want %d/%d", totalRetired, disabledRetired, len(retiredDomains), len(retiredDomains))
 	}
 
 	var nordstromBot string
-	if err := pool.QueryRow(ctx, `SELECT anti_bot FROM bench.targets WHERE domain = 'nordstrom.com'`).Scan(&nordstromBot); err != nil {
-		t.Fatalf("query nordstrom anti_bot: %v", err)
+	var nordstromUpdatedAt time.Time
+	if err := pool.QueryRow(ctx, `SELECT anti_bot, updated_at FROM bench.targets WHERE domain = 'nordstrom.com'`).Scan(&nordstromBot, &nordstromUpdatedAt); err != nil {
+		t.Fatalf("query nordstrom row: %v", err)
 	}
 	if nordstromBot != "Custom" {
 		t.Errorf("nordstrom.com anti_bot = %q, want %q", nordstromBot, "Custom")
 	}
 
-	var preservedAttempts int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.attempts WHERE target_id = $1`, retiredID).Scan(&preservedAttempts); err != nil {
-		t.Fatalf("count preserved attempts: %v", err)
+	var retiredUpdatedBefore time.Time
+	if err := pool.QueryRow(ctx, `SELECT MAX(updated_at) FROM bench.targets WHERE domain = ANY($1)`, retiredDomains).Scan(&retiredUpdatedBefore); err != nil {
+		t.Fatalf("query retired updated_at before rerun: %v", err)
 	}
-	if preservedAttempts != 1 {
-		t.Errorf("preserved historical attempts = %d, want 1", preservedAttempts)
+
+	var preservedShot string
+	if err := pool.QueryRow(ctx, `SELECT screenshot_id FROM bench.attempts WHERE target_id = $1 AND run_id = $2`, retiredID, run.ID).Scan(&preservedShot); err != nil {
+		t.Fatalf("query preserved historical attempt: %v", err)
+	}
+	if preservedShot != retiredShot {
+		t.Errorf("preserved screenshot_id = %q, want %q", preservedShot, retiredShot)
+	}
+
+	var preservedRollups int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.run_contender_rollups WHERE run_id = $1 AND contender_slug = $2`, run.ID, contenders[0].Slug).Scan(&preservedRollups); err != nil {
+		t.Fatalf("query preserved historical rollups: %v", err)
+	}
+	if preservedRollups != 1 {
+		t.Errorf("preserved historical rollups = %d, want 1", preservedRollups)
+	}
+
+	var pendingDeletions int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM bench.pending_screenshot_deletions WHERE screenshot_id = $1`, retiredShot).Scan(&pendingDeletions); err != nil {
+		t.Fatalf("query pending_screenshot_deletions: %v", err)
+	}
+	if pendingDeletions != 0 {
+		t.Errorf("pending_screenshot_deletions for retired attempt = %d, want 0", pendingDeletions)
 	}
 
 	activeTargets, err := store.ListTargets(ctx, true)
@@ -2169,5 +2214,29 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 	}
 	if len(activeTargets) != 150 {
 		t.Errorf("active targets count = %d, want 150", len(activeTargets))
+	}
+
+	// 5. Re-executing 0012 SQL must be a strict no-op (updated_at unchanged on all touched rows).
+	time.Sleep(15 * time.Millisecond)
+	sql0012, err := fs.ReadFile(migrations.FS, "0012_retire_duplicate_targets_v2.sql")
+	if err != nil {
+		t.Fatalf("read 0012_retire_duplicate_targets_v2.sql: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sql0012)); err != nil {
+		t.Fatalf("re-execute 0012_retire_duplicate_targets_v2.sql: %v", err)
+	}
+
+	var retiredUpdatedAfter, nordstromUpdatedAfter time.Time
+	if err := pool.QueryRow(ctx, `SELECT MAX(updated_at) FROM bench.targets WHERE domain = ANY($1)`, retiredDomains).Scan(&retiredUpdatedAfter); err != nil {
+		t.Fatalf("query retired updated_at after rerun: %v", err)
+	}
+	if !retiredUpdatedAfter.Equal(retiredUpdatedBefore) {
+		t.Errorf("retired updated_at changed on rerun: before=%v after=%v", retiredUpdatedBefore, retiredUpdatedAfter)
+	}
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM bench.targets WHERE domain = 'nordstrom.com'`).Scan(&nordstromUpdatedAfter); err != nil {
+		t.Fatalf("query nordstrom updated_at after rerun: %v", err)
+	}
+	if !nordstromUpdatedAfter.Equal(nordstromUpdatedAt) {
+		t.Errorf("nordstrom updated_at changed on rerun: before=%v after=%v", nordstromUpdatedAt, nordstromUpdatedAfter)
 	}
 }

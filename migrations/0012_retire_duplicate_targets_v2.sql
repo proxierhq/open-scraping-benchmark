@@ -23,7 +23,7 @@ WHERE domain IN (
   AND enabled = TRUE;
 
 -- Fold the lone remaining F5/Shape target into Custom so every active
--- anti-bot bucket represents a statistically meaningful cohort (>= 5 sites).
+-- anti-bot bucket meets the minimum cohort size (>= 5 sites).
 UPDATE bench.targets
 SET anti_bot = 'Custom',
     updated_at = NOW()
