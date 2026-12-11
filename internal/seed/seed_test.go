@@ -79,8 +79,8 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			if c.License != "MIT AND Apache-2.0 (pinned 0.62.0)" {
 				t.Errorf("invisible-playwright license = %q, want %q", c.License, "MIT AND Apache-2.0 (pinned 0.62.0)")
 			}
-			if c.Notes == nil || !strings.Contains(*c.Notes, "0.62.0") || !strings.Contains(*c.Notes, "PolyForm Noncommercial") {
-				t.Errorf("invisible-playwright notes must document 0.62.0 pin and PolyForm Noncommercial change, got %v", c.Notes)
+			if c.Notes == nil || !strings.Contains(*c.Notes, "0.62.0") || !strings.Contains(*c.Notes, "invisible-core 72.86.0") || !strings.Contains(*c.Notes, "PolyForm Noncommercial") || !strings.Contains(*c.Notes, "MPL-2.0") {
+				t.Errorf("invisible-playwright notes must document 0.62.0 pin, invisible-core 72.86.0, PolyForm Noncommercial, and Firefox MPL-2.0, got %v", c.Notes)
 			}
 			if !c.LiveTestEnabled {
 				t.Errorf("invisible-playwright live_test_enabled = false, want true")
