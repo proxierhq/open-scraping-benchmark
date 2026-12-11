@@ -450,6 +450,22 @@ _EXPLICIT_PROXY_ERROR_TOKENS = (
 )
 
 
+_HTML_IGNORED_CONTAINER_TAGS = frozenset(
+    (
+        "script",
+        "style",
+        "template",
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+    )
+)
+
+
 class _ChromeNeterrorParser(HTMLParser):
     """Minimal HTML parser detecting Chromium's built-in proxy neterror DOM elements."""
 
@@ -458,16 +474,24 @@ class _ChromeNeterrorParser(HTMLParser):
         self.has_neterror_body = False
         self.has_main_frame_error = False
         self.error_code = ""
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
+        self._in_plaintext = False
         self._in_error_code_div = 0
         self._error_code_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        if t in ("script", "style", "template"):
-            self._skip_depth += 1
+        if self._in_plaintext:
             return
-        if self._skip_depth > 0:
+        t = tag.lower()
+        if self._skip_stack:
+            if t == "template" and self._skip_stack[-1] == "template":
+                self._skip_stack.append("template")
+            return
+        if t == "plaintext":
+            self._in_plaintext = True
+            return
+        if t in _HTML_IGNORED_CONTAINER_TAGS:
+            self._skip_stack.append(t)
             return
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         if t == "body":
@@ -485,12 +509,12 @@ class _ChromeNeterrorParser(HTMLParser):
                 self._error_code_parts = []
 
     def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t in ("script", "style", "template"):
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
+        if self._in_plaintext:
             return
-        if self._skip_depth > 0:
+        t = tag.lower()
+        if self._skip_stack:
+            if t == self._skip_stack[-1]:
+                self._skip_stack.pop()
             return
         if t == "div" and self._in_error_code_div > 0:
             self._in_error_code_div -= 1
@@ -500,7 +524,7 @@ class _ChromeNeterrorParser(HTMLParser):
                     self.error_code = candidate
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and self._in_error_code_div == 1:
+        if not self._in_plaintext and not self._skip_stack and self._in_error_code_div == 1:
             self._error_code_parts.append(data)
 
 

@@ -445,6 +445,17 @@ export async function encodeScreenshotWebpB64(
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
 const HTML_ASCII_WS_RE = /[ \t\n\f\r]+/;
+const HTML_RAW_OR_RCDATA_TAGS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+]);
 const CHROME_PROXY_ERROR_CODES = [
   "ERR_TUNNEL_CONNECTION_FAILED",
   "ERR_PROXY_CONNECTION_FAILED",
@@ -539,7 +550,13 @@ function scanChromeNeterrorHtml(html) {
     }
     const tagName = src.slice(nameStart, p).toLowerCase();
     if (!tagName) {
-      i = lt + 1;
+      if (isClosing) {
+        // Per HTML end-tag-open state: `</` not followed by an ASCII alpha enters bogus comment state until `>`.
+        const gt = src.indexOf(">", p);
+        i = gt === -1 ? n : gt + 1;
+      } else {
+        i = lt + 1;
+      }
       continue;
     }
 
@@ -610,7 +627,10 @@ function scanChromeNeterrorHtml(html) {
       continue;
     }
 
-    if (!isClosing && !selfClosing && (tagName === "script" || tagName === "style")) {
+    if (!isClosing && !selfClosing && tagName === "plaintext") {
+      break;
+    }
+    if (!isClosing && !selfClosing && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
       skipRawTag = tagName;
       continue;
     }

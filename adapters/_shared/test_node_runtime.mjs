@@ -1637,6 +1637,27 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
           html: '<html><body class="neterror"><div.example-widget id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div.example-widget></body></html>',
         };
       }
+      if (req.url.includes("bogus-end-tag")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><head><title>Docs</title></head><body></1 <body class="neterror">><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
+      if (req.url.includes("textarea-example")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><head><title>Docs</title></head><body><textarea><body class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></textarea></body></html>',
+        };
+      }
+      if (req.url.includes("xmp-example")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><head><title>Docs</title></head><body><xmp><body class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></xmp></body></html>',
+        };
+      }
       return {
         http_status: 200,
         final_url: req.url,
@@ -1659,7 +1680,7 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
       assert.equal(rErr.visible_text_sample, "");
     }
 
-    for (const pathSuffix of ["docs", "data-attr", "hyphen-class", "quoted-gt-decoy", "nbsp-class", "malformed-slash", "dotted-tag"]) {
+    for (const pathSuffix of ["docs", "data-attr", "hyphen-class", "quoted-gt-decoy", "nbsp-class", "malformed-slash", "dotted-tag", "bogus-end-tag", "textarea-example", "xmp-example"]) {
       const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
         method: "POST",
         headers: { "content-type": "application/json" },
