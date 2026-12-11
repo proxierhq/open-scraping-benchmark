@@ -455,7 +455,11 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 			"confirm you're a real fan",
 			"confirm you\u2019re a real fan",
 		) &&
-		containsAny(lowerText, "bot", "authenticity") {
+		containsAny(lowerText,
+			"click-happy bot",
+			"not a bot",
+			"100% authenticity",
+		) {
 		return "bot_wall_human_verification", true
 	}
 	if strings.Contains(lowerTitle, "enable javascript and cookies to continue") ||

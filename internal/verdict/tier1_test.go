@@ -1559,6 +1559,24 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		}
 	})
 
+	t.Run("ordinary ticket giveaway with real fan and word both still passes", func(t *testing.T) {
+		body := "Enter our summer concert ticket sweepstakes by answering two quick album questions. " +
+			"Confirm you're a real fan and submit both answers before Friday evening for a chance to win " +
+			"front-row passes, backstage merchandise bundles, and early venue entry."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://tickets.example.com/giveaway",
+			FinalURL:          "https://tickets.example.com/giveaway",
+			HTTPStatus:        200,
+			Title:             "Summer Concert Trivia Giveaway",
+			ContentType:       "text/html",
+			BodyBytes:         5200,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
 	t.Run("short unavailable page escalates as ambiguous without affecting rich product or widget-error pages", func(t *testing.T) {
 		unavail := ClassifyTier1(Input{
 			TargetURL:         "https://retail.example.com/c/electronics",

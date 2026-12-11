@@ -1019,6 +1019,47 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 	isIdentOrHostChar := func(ch byte) bool {
 		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
 	}
+	isIPv6Continuation := func(idx int) bool {
+		if idx >= len(s) || s[idx] != ':' {
+			return false
+		}
+		if idx+1 < len(s) && s[idx+1] == ':' {
+			return true
+		}
+		j := idx + 1
+		for j < len(s) && j < idx+5 && isHex(s[j]) {
+			j++
+		}
+		if j == idx+1 {
+			return false
+		}
+		return j < len(s) && (s[j] == ':' || s[j] == ']')
+	}
+	isDialTarget := func(beforeWord string) bool {
+		b := strings.TrimRight(beforeWord, " \t")
+		for _, d := range []string{"dial tcp", "dial tcp4", "dial tcp6", "dial udp", "dial udp4", "dial udp6", "dial ip", "lookup"} {
+			if strings.HasSuffix(b, d) {
+				prev := len(b) - len(d) - 1
+				if prev < 0 || !isIdentOrHostChar(b[prev]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasExplicit403Suffix := func(suffix string) bool {
+		for _, sf := range []string{
+			"forbidden",
+			"proxy",
+			"denied",
+			"not allowed",
+		} {
+			if strings.HasPrefix(suffix, sf) {
+				return true
+			}
+		}
+		return false
+	}
 	for offset := 0; offset < len(s); {
 		idx := strings.Index(s[offset:], "403")
 		if idx == -1 {
@@ -1028,11 +1069,13 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 		end := start + 3
 		beforeHexOrDot := start > 0 && (isHex(s[start-1]) || s[start-1] == '.')
 		afterHex := end < len(s) && isHex(s[end])
-		afterIPv6Colon := end+1 < len(s) && s[end] == ':' && (s[end+1] == ':' || isHex(s[end+1]))
+		afterIPv6Colon := isIPv6Continuation(end)
 		afterDotDigit := end+1 < len(s) && s[end] == '.' && isDigit(s[end+1])
 		if !beforeHexOrDot && !afterHex && !afterIPv6Colon && !afterDotDigit {
 			prefix := strings.TrimRight(s[:start], " \t")
 			suffix := strings.TrimLeft(s[end:], " \t:")
+			adjacentColonBefore := start > 0 && s[start-1] == ':'
+			adjacentColonAfter := end < len(s) && s[end] == ':'
 			for _, p := range []string{
 				"response",
 				"response:",
@@ -1053,23 +1096,20 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 				if strings.HasSuffix(prefix, p) {
 					prevIdx := len(prefix) - len(p) - 1
 					if prevIdx < 0 || !isIdentOrHostChar(prefix[prevIdx]) {
+						if adjacentColonBefore && isDialTarget(prefix[:len(prefix)-len(p)]) {
+							continue
+						}
+						if adjacentColonBefore && adjacentColonAfter && !hasExplicit403Suffix(suffix) {
+							continue
+						}
 						return true
 					}
 				}
 			}
 			// Require non-colon before 403 for suffix-only matches like "403 forbidden"
 			// so host:403 cannot match even if followed by unexpected text.
-			if start == 0 || s[start-1] != ':' {
-				for _, sf := range []string{
-					"forbidden",
-					"proxy",
-					"denied",
-					"not allowed",
-				} {
-					if strings.HasPrefix(suffix, sf) {
-						return true
-					}
-				}
+			if !adjacentColonBefore && hasExplicit403Suffix(suffix) {
+				return true
 			}
 		}
 		offset = start + 1
