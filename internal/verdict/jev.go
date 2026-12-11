@@ -473,18 +473,19 @@ func buildJevRequest(model string, input Input, sanitizedText string) jevRequest
 		Questions: map[string]jevQuestion{
 			"verdict": {
 				Type: "choice",
-				Instructions: "Classify the scrape attempt outcome from the page metadata, visible text sample, visible text count/ratio, Tier 1 reason, and screenshot evidence_quality. " +
-					"Routine cookie preference banners, GDPR notices, or header 'Sign in / Log in' links on a page that also contains genuine site content are NOT blocking walls (classify as pass). " +
-					"Classify button-click interstitials (e.g. 'continue shopping', 'verify device'), full-page login/consent walls that replace or hide main content, and unrendered/blank/empty-body shells (empty or thin visible_text_sample with degraded_blank/degraded_empty_body) as blocked, never pass.",
+				Instructions: "You are judging whether an automated web scraping engine reached the real target page without being stopped by anti-bot defenses. " +
+					"Evaluate the HTTP status, page metadata, visible text sample, visible text count/ratio, Tier 1 reason, and screenshot evidence_quality. " +
+					"Classify as pass whenever the scraper reached the genuine site and retrieved the real page that an ordinary unauthenticated human browser receives — including legitimate application-level resource states such as a private, invite-only, restricted, or banned community, subreddit, profile, or repository notice rendered inside the real site UI (e.g. 'r/foo is private', 'This community is private and only approved members can view', 'This account is private'), empty listing/search results, or pages with routine cookie preference banners, GDPR notices, or header 'Sign in / Log in' links alongside real site content. " +
+					"Classify as blocked ONLY when anti-bot defenses or access walls intercepted the request: WAF/network-security denials, CAPTCHAs, human-verification challenges (e.g. 'prove your humanity', 'complete the challenge below', 'verify you are human'), button-click interstitials (e.g. 'continue shopping', 'verify device'), full-page login/consent walls that hide public content behind an auth redirect or modal, rate-limit walls, or unrendered/blank/empty-body shells (empty or thin visible_text_sample with degraded_blank/degraded_empty_body).",
 				Criteria: map[string]string{
-					string(VerdictPass):    "Target page returned genuine, substantive expected content (even if a routine cookie banner or header sign-in button also appears) without an anti-bot block, CAPTCHA, button-click interstitial, or full-page wall replacing main content.",
-					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, anti-bot or button-click interstitial (e.g. 'continue shopping', 'verify device'), full-page login/consent wall hiding main content, rate-limit wall, or returned an unrendered/blank/empty-body shell without substantive page content (empty visible_text_sample or degraded_blank/degraded_empty_body).",
+					string(VerdictPass):    "Scraper bypassed anti-bot defenses and retrieved the genuine target page an unauthenticated human browser receives — including real site pages with substantive content, legitimate private/restricted/banned/empty resource notices rendered inside the real site UI (e.g. a private subreddit or private profile), or pages showing a routine cookie banner or header sign-in button alongside real site content.",
+					string(VerdictBlocked): "Request was blocked or challenged by a WAF, CAPTCHA, human-verification or anti-bot challenge (e.g. 'prove your humanity', 'blocked by network security'), button-click interstitial (e.g. 'continue shopping', 'verify device'), full-page login/consent wall hiding public content, rate-limit wall, or returned an unrendered/blank/empty-body shell without substantive page content (empty visible_text_sample or degraded_blank/degraded_empty_body).",
 					string(VerdictError):   "Attempt failed due to transport failure, broken origin, 404/410 missing resource, or non-anti-bot server error.",
 				},
 			},
 			"is_blocked_or_challenge": {
 				Type:         "noul",
-				Instructions: "The response is an anti-bot block, WAF denial, CAPTCHA, button-click interstitial, full-page login/consent wall replacing main content, or unrendered blank/empty-body challenge shell (false for real pages that merely display a cookie banner or header sign-in link).",
+				Instructions: "True ONLY if the response is an anti-bot block, WAF/network-security denial, CAPTCHA, human-verification challenge, button-click interstitial, full-page login/consent wall hiding public content, or unrendered blank/empty-body challenge shell. False for real target pages that an unauthenticated human browser normally sees, including private/restricted/banned community or profile notices rendered inside the real site UI, or pages that merely display a cookie banner or header sign-in link.",
 			},
 		},
 	}

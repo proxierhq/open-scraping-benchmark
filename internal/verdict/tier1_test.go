@@ -1677,4 +1677,45 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 			t.Fatalf("out-of-stock product got (%q, %q), want pass", outOfStockProduct.Outcome, outOfStockProduct.Reason)
 		}
 	})
+
+	t.Run("reddit prove your humanity is hard blocked while private subreddit escalates to tier2", func(t *testing.T) {
+		botWall := ClassifyTier1(Input{
+			TargetURL:         "https://reddit.com/r/scrape",
+			FinalURL:          "https://www.reddit.com/r/scrape/",
+			HTTPStatus:        200,
+			Title:             "Reddit - Prove your humanity",
+			ContentType:       "text/html",
+			BodyBytes:         169_810,
+			VisibleTextSample: "Prove your humanity We're committed to safety and security. But not for bots. Complete the challenge below and let us know you're a real person.",
+		})
+		if botWall.Outcome != Tier1Blocked || botWall.Reason != "bot_wall_human_verification" {
+			t.Fatalf("reddit bot wall got (%q, %q), want (blocked, bot_wall_human_verification)", botWall.Outcome, botWall.Reason)
+		}
+
+		privateSub := ClassifyTier1(Input{
+			TargetURL:         "https://reddit.com/r/scrape",
+			FinalURL:          "https://www.reddit.com/r/scrape/",
+			HTTPStatus:        200,
+			Title:             "Reddit - The heart of the internet",
+			ContentType:       "text/html",
+			BodyBytes:         398_973,
+			VisibleTextSample: "Skip to main content Sign Up Log In Expand user menu Browse Other Communities Sign up r/scrape is private Like r/peeling but with tools This community is private and only approved members can view and take part in its discussions.",
+		})
+		if privateSub.Outcome != Tier1Ambiguous {
+			t.Fatalf("private subreddit got (%q, %q), want ambiguous for Tier 2 Jev", privateSub.Outcome, privateSub.Reason)
+		}
+
+		richEditorial := ClassifyTier1(Input{
+			TargetURL:         "https://news.example.com/essays/prove-your-humanity",
+			FinalURL:          "https://news.example.com/essays/prove-your-humanity",
+			HTTPStatus:        200,
+			Title:             "Why modern websites make you prove your humanity online",
+			ContentType:       "text/html",
+			BodyBytes:         12_000,
+			VisibleTextSample: strings.Repeat("Long editorial essay examining how web authentication evolved over two decades. ", 12),
+		})
+		if richEditorial.Outcome != Tier1Pass {
+			t.Fatalf("rich editorial with 'prove your humanity' title got (%q, %q), want pass", richEditorial.Outcome, richEditorial.Reason)
+		}
+	})
 }
