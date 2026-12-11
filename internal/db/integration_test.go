@@ -2341,3 +2341,108 @@ func TestMigration0013RetireSecGov(t *testing.T) {
 		t.Errorf("sec.gov updated_at changed on rerun: before=%v after=%v", updatedBefore, updatedAfter)
 	}
 }
+
+func TestMigration0014PinInvisiblePlaywright0620(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+
+	// 1. Apply migrations strictly up through 0013.
+	pre0014 := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("read migrations.FS: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") || entry.Name() >= "0014_" {
+			continue
+		}
+		data, readErr := fs.ReadFile(migrations.FS, entry.Name())
+		if readErr != nil {
+			t.Fatalf("read %s: %v", entry.Name(), readErr)
+		}
+		pre0014[entry.Name()] = &fstest.MapFile{Data: data}
+	}
+	if _, err := db.MigrateFS(ctx, pool, pre0014); err != nil {
+		t.Fatalf("apply pre-0014 migrations: %v", err)
+	}
+
+	// 2. Seed contenders/targets and restore pre-0014 invisible-playwright metadata.
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	targets, err := seed.LoadTargetsFile("../../seeds/targets.json")
+	if err != nil {
+		t.Fatalf("LoadTargetsFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, targets); err != nil {
+		t.Fatalf("seed.UpsertAll: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE bench.contenders
+		SET version_pin = NULL,
+		    license = 'MIT / MPL-2.0',
+		    notes = 'MIT wrapper with MPL-2.0 patched Firefox binary and open C++ patches.'
+		WHERE slug = 'invisible-playwright'
+	`); err != nil {
+		t.Fatalf("restore pre-0014 invisible-playwright row: %v", err)
+	}
+
+	// 3. Apply migration 0014 via db.Migrate.
+	applied, err := db.Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("db.Migrate (0014): %v", err)
+	}
+	if applied < 1 {
+		t.Fatalf("applied migrations = %d, want >= 1", applied)
+	}
+
+	var versionPin, notes *string
+	var license string
+	var enabled, liveTestEnabled bool
+	var updatedBefore time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT version_pin, license, notes, enabled, live_test_enabled, updated_at
+		FROM bench.contenders
+		WHERE slug = 'invisible-playwright'
+	`).Scan(&versionPin, &license, &notes, &enabled, &liveTestEnabled, &updatedBefore); err != nil {
+		t.Fatalf("query invisible-playwright: %v", err)
+	}
+	const wantNotes = "Pinned to 0.62.0, the last MIT AND Apache-2.0 release (invisible-core 72.86.0). 0.63.1+ is PolyForm Noncommercial (source-available). Patched Firefox binary MPL-2.0."
+	if versionPin == nil || *versionPin != "0.62.0" {
+		t.Errorf("invisible-playwright version_pin = %v, want \"0.62.0\"", versionPin)
+	}
+	if license != "MIT AND Apache-2.0 (pinned 0.62.0)" {
+		t.Errorf("invisible-playwright license = %q, want %q", license, "MIT AND Apache-2.0 (pinned 0.62.0)")
+	}
+	if notes == nil || *notes != wantNotes {
+		t.Errorf("invisible-playwright notes = %v, want %q", notes, wantNotes)
+	}
+	if !enabled || !liveTestEnabled {
+		t.Errorf("invisible-playwright enabled=%v live_test_enabled=%v, want true/true", enabled, liveTestEnabled)
+	}
+
+	// 4. Re-executing 0014 SQL must be a strict no-op with updated_at unchanged.
+	time.Sleep(15 * time.Millisecond)
+	sql0014, err := fs.ReadFile(migrations.FS, "0014_pin_invisible_playwright_0620.sql")
+	if err != nil {
+		t.Fatalf("read 0014_pin_invisible_playwright_0620.sql: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sql0014)); err != nil {
+		t.Fatalf("re-execute 0014_pin_invisible_playwright_0620.sql: %v", err)
+	}
+	var updatedAfter time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM bench.contenders WHERE slug = 'invisible-playwright'`).Scan(&updatedAfter); err != nil {
+		t.Fatalf("query invisible-playwright updated_at after rerun: %v", err)
+	}
+	if !updatedAfter.Equal(updatedBefore) {
+		t.Errorf("invisible-playwright updated_at changed on rerun: before=%v after=%v", updatedBefore, updatedAfter)
+	}
+}

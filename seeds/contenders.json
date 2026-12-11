@@ -200,10 +200,10 @@
     "headed": true,
     "supports_screenshots": true,
     "memory_scope": "container_cgroup",
-    "license": "MIT / MPL-2.0",
+    "license": "MIT AND Apache-2.0 (pinned 0.62.0)",
     "repo_url": "https://github.com/oss-invisible/playwright",
-    "version_pin": null,
-    "notes": "MIT wrapper with MPL-2.0 patched Firefox binary and open C++ patches.",
+    "version_pin": "0.62.0",
+    "notes": "Pinned to 0.62.0, the last MIT AND Apache-2.0 release (invisible-core 72.86.0). 0.63.1+ is PolyForm Noncommercial (source-available). Patched Firefox binary MPL-2.0.",
     "enabled": true,
     "live_test_enabled": true
   },

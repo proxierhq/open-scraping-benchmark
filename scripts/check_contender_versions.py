@@ -560,7 +560,7 @@ def format_pr_summary(bumps: list[VersionBump], warnings: list[str], cooldown_ho
     lines = [
         "## Proposed Contender Version Updates",
         "",
-        f"Automated daily check across PyPI, npm, crates.io, and GitHub Releases enforcing a **>={cooldown_hours:g}-hour release cooldown** (CloakBrowser remains strictly frozen at `0.6.5`).",
+        f"Automated daily check across PyPI, npm, crates.io, and GitHub Releases enforcing a **>={cooldown_hours:g}-hour release cooldown** (frozen contenders remain pinned).",
         "",
         "| Contender | Source | Current | Proposed | Published (UTC) | Age | Release |",
         "| --- | --- | --- | --- | --- | --- | --- |",

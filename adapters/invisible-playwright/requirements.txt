@@ -1,2 +1,3 @@
-invisible-playwright==0.63.1
+invisible-playwright==0.62.0
+invisible-core==72.86.0
 Pillow>=11.0,<13.0
