@@ -457,7 +457,6 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		) &&
 		containsAny(lowerText,
 			"click-happy bot",
-			"not a bot",
 			"100% authenticity",
 		) {
 		return "bot_wall_human_verification", true

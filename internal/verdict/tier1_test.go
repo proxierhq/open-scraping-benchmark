@@ -1577,6 +1577,24 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		}
 	})
 
+	t.Run("ticketing help page explaining real fan and not a bot prompt still passes", func(t *testing.T) {
+		body := "During high-demand ticket drops, checkout may display a prompt asking you to confirm you're a real fan " +
+			"and prove you are not a bot. Avoid refreshing multiple tabs at once and disable aggressive extensions " +
+			"so your checkout session completes smoothly."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://help.tickets.example.com/queue-prompts",
+			FinalURL:          "https://help.tickets.example.com/queue-prompts",
+			HTTPStatus:        200,
+			Title:             "Understanding Queue Prompts",
+			ContentType:       "text/html",
+			BodyBytes:         4600,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
 	t.Run("short unavailable page escalates as ambiguous without affecting rich product or widget-error pages", func(t *testing.T) {
 		unavail := ClassifyTier1(Input{
 			TargetURL:         "https://retail.example.com/c/electronics",
