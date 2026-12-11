@@ -49,6 +49,15 @@ type RunStore interface {
 
 var _ RunStore = (*db.Store)(nil)
 
+// ClaimFencedRunStore is optionally implemented by stores that atomically
+// verify an active bench.jobs lease before persisting final rollups and marking
+// a run completed.
+type ClaimFencedRunStore interface {
+	FinalizeRunWithClaim(ctx context.Context, runID string, rollups []metrics.ContenderRollup, completedAt time.Time, jobID int64, claimToken string) error
+}
+
+var _ ClaimFencedRunStore = (*db.Store)(nil)
+
 // AdapterClient invokes an adapter container's POST /scrape endpoint.
 type AdapterClient interface {
 	Scrape(ctx context.Context, baseURL string, req adapter.ScrapeRequest) (*adapter.ScrapeResponse, error)
@@ -464,8 +473,22 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 
 			// Probe GET /healthz once per contender only when this execution actually
 			// ran attempts and no per-run version is already persisted for this run.
+			// Serialize the probe behind the contender gate so adapters whose /healthz
+			// hits a shared sidecar (e.g., Firecrawl) cannot overlap measured scrapes,
+			// and release the slot before writing to PostgreSQL.
 			if ctx.Err() == nil && executedAnyAttempt && savedRunVersions[contender.Slug] == "" {
-				if ver := r.probeAdapterVersion(ctx, baseURL); ver != "" {
+				var ver string
+				if r.contenderGates != nil {
+					if releaseSlot, gateErr := r.contenderGates.Acquire(ctx, contender.Slug, run.RunType == "live"); gateErr == nil {
+						ver = func() string {
+							defer releaseSlot()
+							return r.probeAdapterVersion(ctx, baseURL)
+						}()
+					}
+				} else {
+					ver = r.probeAdapterVersion(ctx, baseURL)
+				}
+				if ver != "" {
 					mu.Lock()
 					observedVersions[contender.Slug] = ver
 					mu.Unlock()
@@ -507,14 +530,23 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 			rollups[i].InstalledVersion = &v
 		}
 	}
+	completedAt := r.now().UTC()
+	if claim, hasClaim := JobClaimFromContext(ctx); hasClaim {
+		if fenced, ok := r.store.(ClaimFencedRunStore); ok {
+			if err := fenced.FinalizeRunWithClaim(ctx, run.ID, rollups, completedAt, claim.JobID, claim.ClaimToken); err != nil {
+				return fmt.Errorf("runner: finalize run %s: %w", run.ID, err)
+			}
+			goto afterFinalize
+		}
+	}
 	if err := r.store.SaveRunRollups(ctx, run.ID, rollups); err != nil {
 		return fmt.Errorf("runner: save rollups for %s: %w", run.ID, err)
 	}
-
-	completedAt := r.now().UTC()
 	if err := r.store.MarkRunCompleted(ctx, run.ID, completedAt); err != nil {
 		return fmt.Errorf("runner: mark run %s completed: %w", run.ID, err)
 	}
+
+afterFinalize:
 
 	if run.RunType == "live" && r.events != nil {
 		r.events.Publish(run.ID, Event{

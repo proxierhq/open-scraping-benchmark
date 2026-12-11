@@ -36,6 +36,32 @@ type TypedJobQueueStore interface {
 var _ JobQueueStore = (*db.Store)(nil)
 var _ TypedJobQueueStore = (*db.Store)(nil)
 
+// JobClaim identifies the active bench.jobs lease fencing a worker's execution.
+type JobClaim struct {
+	JobID      int64
+	ClaimToken string
+}
+
+type jobClaimContextKey struct{}
+
+// WithJobClaim attaches an active job claim to ctx so Runner finalization can
+// atomically fence run completion against the active lease.
+func WithJobClaim(ctx context.Context, claim JobClaim) context.Context {
+	return context.WithValue(ctx, jobClaimContextKey{}, claim)
+}
+
+// JobClaimFromContext extracts the active job claim attached by Worker, if any.
+func JobClaimFromContext(ctx context.Context) (JobClaim, bool) {
+	if ctx == nil {
+		return JobClaim{}, false
+	}
+	claim, ok := ctx.Value(jobClaimContextKey{}).(JobClaim)
+	if !ok || claim.JobID <= 0 || strings.TrimSpace(claim.ClaimToken) == "" {
+		return JobClaim{}, false
+	}
+	return claim, true
+}
+
 // RunExecutor executes a claimed benchmark run by ID.
 type RunExecutor interface {
 	ExecuteRun(ctx context.Context, runID string) error
@@ -177,11 +203,17 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	}
 
 	jobCtx, cancelJob := context.WithCancel(ctx)
+	if claimToken != "" {
+		jobCtx = WithJobClaim(jobCtx, JobClaim{JobID: job.ID, ClaimToken: claimToken})
+	}
+	leaseDeadline := time.Now().Add(w.leaseDuration)
+	leaseTimer := time.NewTimer(w.leaseDuration)
 	hbDone := make(chan struct{})
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
 	go func() {
 		defer hbWG.Done()
+		defer leaseTimer.Stop()
 		ticker := time.NewTicker(w.heartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -190,13 +222,31 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 				return
 			case <-jobCtx.Done():
 				return
+			case <-leaseTimer.C:
+				if w.logger != nil {
+					w.logger.Printf("worker %s: local lease expired for job %d without renewal; canceling execution", w.workerID, job.ID)
+				}
+				cancelJob()
+				return
 			case <-ticker.C:
-				renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				renewStart := time.Now()
+				renewTimeout := 5 * time.Second
+				if rem := time.Until(leaseDeadline); rem > 0 && rem < renewTimeout {
+					renewTimeout = rem
+				}
+				renewCtx, renewCancel := context.WithTimeout(context.Background(), renewTimeout)
 				renewed, renewErr := w.store.RenewJobLease(renewCtx, job.ID, claimToken, w.leaseDuration)
 				renewCancel()
 				if renewErr != nil {
 					if w.logger != nil {
 						w.logger.Printf("worker %s: lease renewal error for job %d: %v", w.workerID, job.ID, renewErr)
+					}
+					if !time.Now().Before(leaseDeadline) {
+						if w.logger != nil {
+							w.logger.Printf("worker %s: lease expired after renewal errors for job %d; canceling execution", w.workerID, job.ID)
+						}
+						cancelJob()
+						return
 					}
 					continue
 				}
@@ -204,6 +254,19 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 					if w.logger != nil {
 						w.logger.Printf("worker %s: lost lease for job %d; canceling execution", w.workerID, job.ID)
 					}
+					cancelJob()
+					return
+				}
+				leaseDeadline = renewStart.Add(w.leaseDuration)
+				if !leaseTimer.Stop() {
+					select {
+					case <-leaseTimer.C:
+					default:
+					}
+				}
+				if nextWait := time.Until(leaseDeadline); nextWait > 0 {
+					leaseTimer.Reset(nextWait)
+				} else {
 					cancelJob()
 					return
 				}
@@ -226,6 +289,13 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	close(hbDone)
 	hbWG.Wait()
 	cancelJob()
+
+	if errors.Is(execErr, db.ErrJobLeaseLost) {
+		if w.logger != nil {
+			w.logger.Printf("worker %s: stale lease during execution of job %d; ignoring result", w.workerID, job.ID)
+		}
+		return true, nil
+	}
 
 	if execErr == nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

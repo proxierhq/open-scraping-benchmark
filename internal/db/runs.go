@@ -1017,6 +1017,87 @@ func (s *Store) SaveRunRollups(ctx context.Context, runID string, rollups []metr
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := saveRunRollupsTx(ctx, tx, runID, rollups); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit save rollups tx: %w", err)
+	}
+	return nil
+}
+
+// FinalizeRunWithClaim atomically verifies that the caller still owns the
+// active, unexpired job claim (jobID, claimToken) for runID, persists final
+// per-contender rollups, and marks the run completed in a single PostgreSQL
+// transaction. Returns ErrJobLeaseLost without modifying rollups or run state
+// if the lease has expired or been reclaimed by another worker.
+func (s *Store) FinalizeRunWithClaim(
+	ctx context.Context,
+	runID string,
+	rollups []metrics.ContenderRollup,
+	completedAt time.Time,
+	jobID int64,
+	claimToken string,
+) error {
+	if s == nil || s.pool == nil {
+		return errors.New("db store pool is nil")
+	}
+	if !IsValidUUID(runID) {
+		return fmt.Errorf("%w: invalid run_id", ErrInvalidInput)
+	}
+	if jobID <= 0 || !IsValidUUID(claimToken) {
+		return ErrJobLeaseLost
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin finalize run tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var active int
+	if err := tx.QueryRow(ctx, `
+		SELECT 1
+		FROM bench.jobs
+		WHERE id = $1
+		  AND run_id = $2::uuid
+		  AND status = 'running'
+		  AND claim_token = $3::uuid
+		  AND lease_expires_at IS NOT NULL
+		  AND lease_expires_at > NOW()
+		FOR UPDATE
+	`, jobID, runID, claimToken).Scan(&active); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrJobLeaseLost
+		}
+		return fmt.Errorf("verify active claim for run %s job %d: %w", runID, jobID, err)
+	}
+
+	if err := saveRunRollupsTx(ctx, tx, runID, rollups); err != nil {
+		return err
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE bench.runs
+		SET status       = 'completed',
+		    completed_at = $2
+		WHERE id = $1::uuid
+	`, runID, completedAt.UTC())
+	if err != nil {
+		return fmt.Errorf("mark run completed: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit finalize run tx: %w", err)
+	}
+	return nil
+}
+
+func saveRunRollupsTx(ctx context.Context, tx pgx.Tx, runID string, rollups []metrics.ContenderRollup) error {
 	// Serialize rollup writes for runID with concurrent ResolveFlag verdict overrides.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('proxier-rollup:' || $1))`, runID); err != nil {
 		return fmt.Errorf("acquire rollup lock for run %s: %w", runID, err)
@@ -1080,10 +1161,6 @@ func (s *Store) SaveRunRollups(ctx context.Context, runID string, rollups []metr
 		); err != nil {
 			return fmt.Errorf("upsert rollup for %s: %w", r.ContenderSlug, err)
 		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit save rollups tx: %w", err)
 	}
 	return nil
 }

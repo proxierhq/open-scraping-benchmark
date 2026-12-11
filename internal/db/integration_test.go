@@ -2517,3 +2517,103 @@ func TestClaimNextJobForTypesIntegration(t *testing.T) {
 		t.Fatalf("second ClaimNextJobForTypes(daily) = (%+v, %v), want (nil, nil)", none, err)
 	}
 }
+
+func TestFinalizeRunWithClaimIntegration(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+	if _, err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	targets, err := seed.LoadTargetsFile("../../seeds/targets.json")
+	if err != nil {
+		t.Fatalf("LoadTargetsFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, targets); err != nil {
+		t.Fatalf("seed.UpsertAll: %v", err)
+	}
+
+	store := db.NewStore(pool)
+	liveURL := "https://example.org/claim-fence"
+	liveHost := "example.org"
+	run, err := store.CreateRun(ctx, db.Run{
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+		TargetURL:      &liveURL,
+		NormalizedHost: &liveHost,
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, err := store.EnqueueJob(ctx, "live", run.ID, nil, 3); err != nil {
+		t.Fatalf("EnqueueJob: %v", err)
+	}
+
+	claim1, err := store.ClaimNextJobForTypes(ctx, "live-worker-1", 30*time.Second, []string{"live"})
+	if err != nil || claim1 == nil || claim1.ClaimToken == nil {
+		t.Fatalf("ClaimNextJobForTypes(1) = (%+v, %v)", claim1, err)
+	}
+	if err := store.MarkRunRunning(ctx, run.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("MarkRunRunning: %v", err)
+	}
+
+	rollups := []metrics.ContenderRollup{
+		{
+			ContenderSlug: "curl-cffi",
+			TotalAttempts: 1,
+			PassCount:     1,
+			SuccessRate:   1.0,
+		},
+	}
+
+	// Expire claim1's lease and let worker-2 reclaim it.
+	if _, err := pool.Exec(ctx, `UPDATE bench.jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, claim1.ID); err != nil {
+		t.Fatalf("expire claim1 lease: %v", err)
+	}
+
+	// Expired claim1 must be rejected without mutating run status or rollups.
+	if err := store.FinalizeRunWithClaim(ctx, run.ID, rollups, time.Now().UTC(), claim1.ID, *claim1.ClaimToken); !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("FinalizeRunWithClaim(expired claim1) = %v, want ErrJobLeaseLost", err)
+	}
+
+	claim2, err := store.ClaimNextJobForTypes(ctx, "live-worker-2", 30*time.Second, []string{"live"})
+	if err != nil || claim2 == nil || claim2.ClaimToken == nil {
+		t.Fatalf("ClaimNextJobForTypes(2) = (%+v, %v)", claim2, err)
+	}
+
+	// Reclaimed stale token from worker-1 must still be rejected.
+	if err := store.FinalizeRunWithClaim(ctx, run.ID, rollups, time.Now().UTC(), claim1.ID, *claim1.ClaimToken); !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("FinalizeRunWithClaim(reclaimed claim1) = %v, want ErrJobLeaseLost", err)
+	}
+	gotRun, err := store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("GetRun after rejected claim1: %v", err)
+	}
+	if gotRun.Status != "running" {
+		t.Fatalf("run status after rejected finalize = %q, want running", gotRun.Status)
+	}
+
+	// Active claim2 succeeds and atomically marks the run completed with rollups.
+	if err := store.FinalizeRunWithClaim(ctx, run.ID, rollups, time.Now().UTC(), claim2.ID, *claim2.ClaimToken); err != nil {
+		t.Fatalf("FinalizeRunWithClaim(active claim2): %v", err)
+	}
+	gotRun, err = store.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("GetRun after active claim2: %v", err)
+	}
+	if gotRun.Status != "completed" || gotRun.CompletedAt == nil {
+		t.Fatalf("run after active finalize = (status=%q, completedAt=%v), want completed", gotRun.Status, gotRun.CompletedAt)
+	}
+}

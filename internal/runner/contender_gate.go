@@ -5,15 +5,19 @@ import (
 	"sync"
 )
 
+const defaultMaxConsecutiveHighGrants = 2
+
 type slotWaiter struct {
 	ch chan struct{}
 }
 
 type contenderSlot struct {
-	mu          sync.Mutex
-	busy        bool
-	highWaiters []*slotWaiter
-	lowWaiters  []*slotWaiter
+	mu                 sync.Mutex
+	busy               bool
+	consecutiveHigh    int
+	maxConsecutiveHigh int
+	highWaiters        []*slotWaiter
+	lowWaiters         []*slotWaiter
 }
 
 func removeWaiter(queue *[]*slotWaiter, target *slotWaiter) bool {
@@ -31,19 +35,30 @@ func removeWaiter(queue *[]*slotWaiter, target *slotWaiter) bool {
 
 func (s *contenderSlot) release() {
 	s.mu.Lock()
+	maxHigh := s.maxConsecutiveHigh
+	if maxHigh <= 0 {
+		maxHigh = defaultMaxConsecutiveHighGrants
+	}
 	var next *slotWaiter
-	if len(s.highWaiters) > 0 {
+	if len(s.highWaiters) > 0 && (len(s.lowWaiters) == 0 || s.consecutiveHigh < maxHigh) {
 		next = s.highWaiters[0]
 		copy(s.highWaiters, s.highWaiters[1:])
 		s.highWaiters[len(s.highWaiters)-1] = nil
 		s.highWaiters = s.highWaiters[:len(s.highWaiters)-1]
+		if len(s.lowWaiters) > 0 {
+			s.consecutiveHigh++
+		} else {
+			s.consecutiveHigh = 0
+		}
 	} else if len(s.lowWaiters) > 0 {
 		next = s.lowWaiters[0]
 		copy(s.lowWaiters, s.lowWaiters[1:])
 		s.lowWaiters[len(s.lowWaiters)-1] = nil
 		s.lowWaiters = s.lowWaiters[:len(s.lowWaiters)-1]
+		s.consecutiveHigh = 0
 	} else {
 		s.busy = false
+		s.consecutiveHigh = 0
 	}
 	s.mu.Unlock()
 

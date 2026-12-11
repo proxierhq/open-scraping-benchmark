@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/db"
+	"github.com/proxierhq/open-scraping-benchmark/internal/metrics"
 )
 
 func TestContenderGatePrioritizesLiveOverDaily(t *testing.T) {
@@ -567,4 +569,478 @@ func TestContenderGateConcurrentStress(t *testing.T) {
 		t.Fatalf("post-stress Acquire: %v", err)
 	}
 	rel()
+}
+
+func TestContenderGatePreventsDailyStarvation(t *testing.T) {
+	gates := newContenderGateMap()
+	ctx := context.Background()
+	slot := gates.slotFor("firecrawl")
+
+	waitForQueueLen := func(high bool, want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			slot.mu.Lock()
+			var got int
+			if high {
+				got = len(slot.highWaiters)
+			} else {
+				got = len(slot.lowWaiters)
+			}
+			slot.mu.Unlock()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for high=%v queue len %d (got %d)", high, want, got)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	releaseInitial, err := gates.Acquire(ctx, "firecrawl", false)
+	if err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+
+	var (
+		orderMu sync.Mutex
+		order   []string
+	)
+	record := func(label string) {
+		orderMu.Lock()
+		order = append(order, label)
+		orderMu.Unlock()
+	}
+
+	// Queue one daily waiter that must NOT be starved by back-to-back live arrivals.
+	dailyDone := make(chan struct{})
+	go func() {
+		rel, err := gates.Acquire(ctx, "firecrawl", false)
+		if err != nil {
+			t.Errorf("daily waiter Acquire: %v", err)
+			close(dailyDone)
+			return
+		}
+		record("daily-1")
+		rel()
+		close(dailyDone)
+	}()
+	waitForQueueLen(false, 1)
+
+	// Queue live-1 while daily-0 holds the slot.
+	live1Held := make(chan struct{})
+	live1Release := make(chan struct{})
+	live1Done := make(chan struct{})
+	go func() {
+		rel, err := gates.Acquire(ctx, "firecrawl", true)
+		if err != nil {
+			t.Errorf("live-1 Acquire: %v", err)
+			close(live1Done)
+			return
+		}
+		record("live-1")
+		close(live1Held)
+		<-live1Release
+		rel()
+		close(live1Done)
+	}()
+	waitForQueueLen(true, 1)
+
+	// Release initial holder -> live-1 takes slot (bypass #1).
+	releaseInitial()
+	<-live1Held
+
+	// While live-1 holds the slot, live-2 arrives.
+	live2Held := make(chan struct{})
+	live2Release := make(chan struct{})
+	live2Done := make(chan struct{})
+	go func() {
+		rel, err := gates.Acquire(ctx, "firecrawl", true)
+		if err != nil {
+			t.Errorf("live-2 Acquire: %v", err)
+			close(live2Done)
+			return
+		}
+		record("live-2")
+		close(live2Held)
+		<-live2Release
+		rel()
+		close(live2Done)
+	}()
+	waitForQueueLen(true, 1)
+
+	// Release live-1 -> live-2 takes slot (bypass #2, hits defaultMaxConsecutiveHighGrants=2).
+	close(live1Release)
+	<-live1Done
+	<-live2Held
+
+	// While live-2 holds the slot, live-3 arrives.
+	live3Done := make(chan struct{})
+	go func() {
+		rel, err := gates.Acquire(ctx, "firecrawl", true)
+		if err != nil {
+			t.Errorf("live-3 Acquire: %v", err)
+			close(live3Done)
+			return
+		}
+		record("live-3")
+		rel()
+		close(live3Done)
+	}()
+	waitForQueueLen(true, 1)
+
+	// Release live-2 -> daily-1 MUST run before live-3!
+	close(live2Release)
+	<-live2Done
+	<-dailyDone
+	<-live3Done
+
+	want := []string{"live-1", "live-2", "daily-1", "live-3"}
+	if len(order) != len(want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("order = %v, want %v", order, want)
+		}
+	}
+}
+
+type versionProbeStore struct {
+	*memRunStore
+	gates               *contenderGateMap
+	dbWriteSawSlotFree  atomic.Bool
+	installedVersionSet atomic.Bool
+}
+
+func (s *versionProbeStore) UpdateContenderInstalledVersion(_ context.Context, _ string, _ string) error {
+	// Verify the contender gate is NOT held during the PostgreSQL write by
+	// acquiring and immediately releasing the slot inside the DB callback.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	rel, err := s.gates.Acquire(ctx, "firecrawl", false)
+	if err == nil {
+		s.dbWriteSawSlotFree.Store(true)
+		rel()
+	}
+	s.installedVersionSet.Store(true)
+	return nil
+}
+
+type probeOverlapAdapter struct {
+	mu           sync.Mutex
+	inFlight     int
+	maxInFlight  int
+	probeCount   int
+	scrapeHold   chan struct{}
+	scrapeActive chan struct{}
+	onceHold     sync.Once
+}
+
+func (a *probeOverlapAdapter) enter() {
+	a.mu.Lock()
+	a.inFlight++
+	if a.inFlight > a.maxInFlight {
+		a.maxInFlight = a.inFlight
+	}
+	a.mu.Unlock()
+}
+
+func (a *probeOverlapAdapter) leave() {
+	a.mu.Lock()
+	a.inFlight--
+	a.mu.Unlock()
+}
+
+func (a *probeOverlapAdapter) HealthInfo(_ context.Context, _ string) (*adapter.HealthResponse, error) {
+	a.enter()
+	defer a.leave()
+	a.mu.Lock()
+	a.probeCount++
+	a.mu.Unlock()
+	time.Sleep(25 * time.Millisecond)
+	return &adapter.HealthResponse{Status: "ok", ToolVersion: "2.8.0"}, nil
+}
+
+func (a *probeOverlapAdapter) Scrape(ctx context.Context, _ string, req adapter.ScrapeRequest) (*adapter.ScrapeResponse, error) {
+	a.enter()
+	defer a.leave()
+
+	if req.URL == "https://daily-hold.example/page" {
+		a.onceHold.Do(func() { close(a.scrapeActive) })
+		select {
+		case <-a.scrapeHold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	mem := 64.0
+	return &adapter.ScrapeResponse{
+		HTTPStatus:        200,
+		FinalURL:          req.URL,
+		Title:             "OK",
+		ContentType:       "text/html",
+		BodyBytes:         8000,
+		TimingMS:          10,
+		PeakMemoryMB:      &mem,
+		MemoryScope:       "stack_cgroup",
+		VisibleTextSample: "Substantial page content for version probe serialization test.",
+		HeadersSubset:     map[string]string{"content-type": "text/html"},
+	}, nil
+}
+
+func TestVersionProbeSerializedWithScrapesAndOutsideDBWrite(t *testing.T) {
+	const (
+		dailyRunID = "33333333-3333-4333-8333-333333333333"
+		liveRunID  = "44444444-4444-4444-8444-444444444444"
+	)
+	liveURL := "https://live-probe.example/page"
+	liveHost := "live-probe.example"
+
+	tracker := &probeOverlapAdapter{
+		scrapeHold:   make(chan struct{}),
+		scrapeActive: make(chan struct{}),
+	}
+
+	baseStore := newMemRunStore()
+	baseStore.contenders = []db.Contender{
+		{Slug: "firecrawl", DisplayName: "Firecrawl", Kind: "browser", Enabled: true, LiveTestEnabled: true},
+	}
+	baseStore.targets = []db.Target{
+		{ID: 1, Domain: "daily-hold.example", URL: "https://daily-hold.example/page", Enabled: true},
+	}
+	baseStore.runs[dailyRunID] = &db.Run{
+		ID:             dailyRunID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+	}
+	baseStore.runs[liveRunID] = &db.Run{
+		ID:             liveRunID,
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+		TargetURL:      &liveURL,
+		NormalizedHost: &liveHost,
+		RosterSlugs:    []string{"firecrawl"},
+	}
+
+	store := &versionProbeStore{memRunStore: baseStore}
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: tracker,
+		AdapterURL: func(c db.Contender) string {
+			return "http://adapter-" + c.Slug + ":8090"
+		},
+		RunnerMode: "mock",
+	})
+	if err != nil {
+		t.Fatalf("New runner: %v", err)
+	}
+	store.gates = r.contenderGates
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Start daily run holding the firecrawl scrape slot, then start live run
+	// (which will execute its scrape and then probe /healthz).
+	dailyDone := make(chan error, 1)
+	go func() { dailyDone <- r.ExecuteRun(ctx, dailyRunID) }()
+	<-tracker.scrapeActive
+
+	liveDone := make(chan error, 1)
+	go func() { liveDone <- r.ExecuteRun(ctx, liveRunID) }()
+
+	// Give live run a moment to queue on the gate, then release daily scrape.
+	time.Sleep(20 * time.Millisecond)
+	close(tracker.scrapeHold)
+
+	if err := <-liveDone; err != nil {
+		t.Fatalf("live ExecuteRun: %v", err)
+	}
+	if err := <-dailyDone; err != nil {
+		t.Fatalf("daily ExecuteRun: %v", err)
+	}
+
+	tracker.mu.Lock()
+	maxConc := tracker.maxInFlight
+	probeCount := tracker.probeCount
+	tracker.mu.Unlock()
+	if maxConc != 1 {
+		t.Fatalf("max concurrent (Scrape + /healthz) = %d, want strictly 1", maxConc)
+	}
+	if probeCount < 2 {
+		t.Fatalf("expected HealthInfo probes for both runs, got %d", probeCount)
+	}
+	if !store.installedVersionSet.Load() {
+		t.Fatal("expected UpdateContenderInstalledVersion to be called")
+	}
+	if !store.dbWriteSawSlotFree.Load() {
+		t.Fatal("expected contender gate to be released before UpdateContenderInstalledVersion DB write")
+	}
+}
+
+type failingRenewJobStore struct {
+	typedStubJobStore
+}
+
+func (s *failingRenewJobStore) RenewJobLease(_ context.Context, _ int64, _ string, _ time.Duration) (bool, error) {
+	return false, errors.New("simulated transient db error")
+}
+
+type ctxWaitExecutor struct {
+	canceled chan error
+}
+
+func (e *ctxWaitExecutor) ExecuteRun(ctx context.Context, _ string) error {
+	<-ctx.Done()
+	e.canceled <- ctx.Err()
+	return ctx.Err()
+}
+
+func TestWorkerCancelsOnRenewalErrorsPastLeaseExpiry(t *testing.T) {
+	store := &failingRenewJobStore{
+		typedStubJobStore: typedStubJobStore{
+			jobs: []*db.Job{
+				{ID: 7, JobType: "live", RunID: "live-expiring", Status: "queued", MaxAttempts: 3},
+			},
+		},
+	}
+	exec := &ctxWaitExecutor{canceled: make(chan error, 1)}
+
+	w, err := NewWorker(WorkerOptions{
+		Store:             store,
+		Executor:          exec,
+		WorkerID:          "live-expiring-worker",
+		JobTypes:          []string{"live"},
+		LeaseDuration:     60 * time.Millisecond,
+		HeartbeatInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	ok, err := w.ProcessNext(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	select {
+	case err := <-exec.canceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("executor context err = %v, want context.Canceled", err)
+		}
+	default:
+		t.Fatal("expected worker to cancel executor context after lease expired during renewal errors")
+	}
+}
+
+type fencedMemRunStore struct {
+	*memRunStore
+	activeJobID int64
+	activeToken string
+}
+
+func (s *fencedMemRunStore) FinalizeRunWithClaim(
+	ctx context.Context,
+	runID string,
+	rollups []metrics.ContenderRollup,
+	completedAt time.Time,
+	jobID int64,
+	claimToken string,
+) error {
+	if jobID != s.activeJobID || claimToken != s.activeToken {
+		return db.ErrJobLeaseLost
+	}
+	if err := s.SaveRunRollups(ctx, runID, rollups); err != nil {
+		return err
+	}
+	return s.MarkRunCompleted(ctx, runID, completedAt)
+}
+
+func TestRunnerFencesFinalizationWithActiveClaim(t *testing.T) {
+	const liveRunID = "55555555-5555-4555-8555-555555555555"
+	liveURL := "https://fenced.example/page"
+	liveHost := "fenced.example"
+
+	base := newMemRunStore()
+	base.contenders = []db.Contender{
+		{Slug: "curl-cffi", DisplayName: "curl_cffi", Kind: "http", Enabled: true, LiveTestEnabled: true},
+	}
+	base.runs[liveRunID] = &db.Run{
+		ID:             liveRunID,
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+		TargetURL:      &liveURL,
+		NormalizedHost: &liveHost,
+		RosterSlugs:    []string{"curl-cffi"},
+	}
+
+	store := &fencedMemRunStore{
+		memRunStore: base,
+		activeJobID: 42,
+		activeToken: "fresh-owner-token",
+	}
+	hub := NewEventHub()
+	evCh, unsub := hub.Subscribe(liveRunID)
+	defer unsub()
+
+	adapterClient := &concurrencyTrackingAdapter{
+		inFlight:      make(map[string]int),
+		maxInFlight:   make(map[string]int),
+		liveDelay:     5 * time.Millisecond,
+		liveTargetURL: liveURL,
+	}
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapterClient,
+		Events:        hub,
+		AdapterURL:    func(c db.Contender) string { return "http://adapter-" + c.Slug + ":8090" },
+		RunnerMode:    "mock",
+	})
+	if err != nil {
+		t.Fatalf("New runner: %v", err)
+	}
+
+	// Execute with a STALE claim token (simulating a worker whose lease was
+	// reclaimed by another worker right before finalization).
+	staleCtx := WithJobClaim(context.Background(), JobClaim{
+		JobID:      42,
+		ClaimToken: "stale-worker-token",
+	})
+	err = r.ExecuteRun(staleCtx, liveRunID)
+	if !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("ExecuteRun with stale claim err = %v, want ErrJobLeaseLost", err)
+	}
+
+	runAfter, getErr := store.GetRun(context.Background(), liveRunID)
+	if getErr != nil {
+		t.Fatalf("GetRun: %v", getErr)
+	}
+	if runAfter.Status == "completed" {
+		t.Fatal("stale claim must NOT mark bench.runs completed")
+	}
+
+	// Drain event channel and verify no EventTypeDone was emitted.
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type == EventTypeDone {
+				t.Fatalf("stale claim must NOT emit done event: %+v", ev)
+			}
+		default:
+			goto doneChecked
+		}
+	}
+doneChecked:
 }
