@@ -1395,14 +1395,25 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				url:  "https://help.example.org/browser-settings",
 				body: baseBody + " Modern browsers let you enable JavaScript and cookies in site settings.",
 			},
+			{
+				name: "help page mentioning PerimeterX",
+				url:  "https://help.example.org/bot-vendors",
+				body: "Form design guidelines explain how modern sites protect sign-in endpoints without breaking screen readers. " +
+					"Are you a person or a robot? This short note discusses PerimeterX deployments, keyboard focus order, " +
+					"and clear form labels so everyday visitors can finish flows without unnecessary friction.",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				title := "Are You a Person or a Robot? A Guide to Accessible Forms"
+				if tc.name == "help page mentioning PerimeterX" {
+					title = "Are You a Person or a Robot? Bot Vendor Notes"
+				}
 				got := ClassifyTier1(Input{
 					TargetURL:         tc.url,
 					FinalURL:          tc.url,
 					HTTPStatus:        200,
-					Title:             "Are You a Person or a Robot? A Guide to Accessible Forms",
+					Title:             title,
 					ContentType:       "text/html",
 					BodyBytes:         4800,
 					VisibleTextSample: tc.body,
@@ -1426,6 +1437,38 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
 			}
 		})
+		t.Run("structured JSON translation payload mentioning robot prompt and PerimeterX still passes", func(t *testing.T) {
+			payload := `{"prompt":"Are you a person or a robot?","vendor":"PerimeterX","note":"Some scripts and bots are remarkably lifelike."}`
+			got := ClassifyTier1(Input{
+				TargetURL:         "https://api.example.org/i18n/challenges.json",
+				FinalURL:          "https://api.example.org/i18n/challenges.json",
+				HTTPStatus:        200,
+				ContentType:       "application/json; charset=utf-8",
+				BodyBytes:         int64(len(payload)),
+				VisibleTextSample: payload,
+			})
+			if got.Outcome != Tier1Pass || got.Reason != "ok_structured_content" {
+				t.Fatalf("got (%q, %q), want (pass, ok_structured_content)", got.Outcome, got.Reason)
+			}
+		})
+	})
+
+	t.Run("short support article quoting unavailable-page copy still passes", func(t *testing.T) {
+		body := "When a regional catalog cache refreshes, visitors may briefly see the message " +
+			"\"This page is currently unavailable. Please try again later.\" Refreshing after a few seconds " +
+			"or clearing stale query parameters restores the product listing page."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://help.example.org/unavailable-message",
+			FinalURL:          "https://help.example.org/unavailable-message",
+			HTTPStatus:        200,
+			Title:             "Troubleshooting Unavailable Pages",
+			ContentType:       "text/html",
+			BodyBytes:         4200,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
 	})
 
 	t.Run("structured JSON API containing unavailable translation strings still passes", func(t *testing.T) {

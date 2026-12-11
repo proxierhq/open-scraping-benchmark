@@ -417,21 +417,23 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	)) {
 		return "bot_wall_human_verification", true
 	}
+	isStructured := isStructuredContentType(lowerContentType)
 	if isChallengeSized &&
+		!isStructured &&
 		strings.Contains(lowerText, "are you a person or a robot") &&
 		(hasCaptchaEndpointPath(lowerFinalURL) ||
 			containsAny(lowerText,
-				"some scripts and bots",
+				"some scripts and bots are remarkably lifelike",
 				"try checking you have javascript and cookies turned on",
 				"press & hold",
 				"press and hold",
 				"complete the security check",
 				"px-captcha",
-				"perimeterx",
 			)) {
 		return "bot_wall_human_verification", true
 	}
 	if isChallengeSized &&
+		!isStructured &&
 		containsAny(lowerText,
 			"por seguridad, completa este paso",
 			"estamos haciendo una revisión de seguridad",
@@ -442,11 +444,13 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		return "bot_wall_human_verification", true
 	}
 	if isChallengeSized &&
+		!isStructured &&
 		strings.Contains(lowerText, "para continuar, ingresa a tu cuenta") &&
 		containsAny(lowerText, "trace-id:", "trace id:") {
 		return "bot_wall_interstitial", true
 	}
 	if isChallengeSized &&
+		!isStructured &&
 		containsAny(lowerText,
 			"confirm you're a real fan",
 			"confirm you\u2019re a real fan",
@@ -613,10 +617,18 @@ func hasCaptchaEndpointPath(rawURL string) bool {
 }
 
 func isShortUnavailableOrErrorPage(lowerTitle, lowerText string, bodyBytes int64, uncappedRunes int) bool {
+	isErrorOrEmptyTitle := lowerTitle == "" ||
+		lowerTitle == "error" ||
+		lowerTitle == "page unavailable" ||
+		lowerTitle == "unavailable" ||
+		strings.HasPrefix(lowerTitle, "we're sorry") ||
+		strings.HasPrefix(lowerTitle, "we\u2019re sorry") ||
+		strings.HasPrefix(lowerTitle, "this page is currently unavailable")
 	if bodyBytes > 0 && bodyBytes < 20_000 &&
 		uncappedRunes < 350 &&
+		isErrorOrEmptyTitle &&
 		strings.Contains(lowerText, "this page is currently unavailable") &&
-		(lowerTitle == "" || containsAny(lowerText, "please try again", "we're sorry", "we\u2019re sorry")) {
+		containsAny(lowerText, "please try again", "we're sorry", "we\u2019re sorry") {
 		return true
 	}
 	return false

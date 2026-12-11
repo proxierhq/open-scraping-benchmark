@@ -1027,11 +1027,12 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 		start := offset + idx
 		end := start + 3
 		beforeHexOrDot := start > 0 && (isHex(s[start-1]) || s[start-1] == '.')
-		afterHexOrColon := end < len(s) && (isHex(s[end]) || s[end] == ':')
+		afterHex := end < len(s) && isHex(s[end])
+		afterIPv6Colon := end+1 < len(s) && s[end] == ':' && (s[end+1] == ':' || isHex(s[end+1]))
 		afterDotDigit := end+1 < len(s) && s[end] == '.' && isDigit(s[end+1])
-		if !beforeHexOrDot && !afterHexOrColon && !afterDotDigit {
+		if !beforeHexOrDot && !afterHex && !afterIPv6Colon && !afterDotDigit {
 			prefix := strings.TrimRight(s[:start], " \t")
-			suffix := strings.TrimLeft(s[end:], " \t")
+			suffix := strings.TrimLeft(s[end:], " \t:")
 			for _, p := range []string{
 				"response",
 				"response:",

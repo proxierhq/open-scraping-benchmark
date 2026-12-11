@@ -3653,17 +3653,24 @@ if __name__ == "__main__":
                         }
                     )
 
-            slow_drv = _SlowFrameTreeDriver(target_url="chrome-error://chromewebdata/")
-            t0 = time.monotonic()
-            bota_snap = bota_mod._read_botasaurus_snapshot(
-                slow_drv,
-                init_cdp_nav_state(),
-                time.monotonic() + 0.4,
-            )
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.25)
-            self.assertEqual(slow_drv.cdp_calls, 0)
-            self.assertEqual(bota_snap["cap_url"], "chrome-error://chromewebdata/")
+            # Exercise BOTH an ordinary target URL (which triggered the removed fallback)
+            # and a chrome-error:// target URL.
+            for target_u, expected_cap in (
+                ("https://dest.example/", ""),
+                ("chrome-error://chromewebdata/", "chrome-error://chromewebdata/"),
+            ):
+                slow_drv = _SlowFrameTreeDriver(target_url=target_u)
+                t0 = time.monotonic()
+                bota_snap = bota_mod._read_botasaurus_snapshot(
+                    slow_drv,
+                    init_cdp_nav_state(),
+                    time.monotonic() + 0.4,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.25, msg=target_u)
+                self.assertEqual(slow_drv.cdp_calls, 0, msg=target_u)
+                self.assertEqual(bota_snap["cap_url"], expected_cap, msg=target_u)
+                self.assertEqual(bota_snap["title"], "Hello", msg=target_u)
         finally:
             if prev_bota is None:
                 sys.modules.pop("botasaurus_driver", None)
