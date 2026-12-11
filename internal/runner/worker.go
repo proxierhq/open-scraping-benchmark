@@ -181,6 +181,7 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 // It returns (true, nil) when a job was processed (whether it succeeded or failed cleanly),
 // (false, nil) when no job was available, or an error if queue polling itself failed.
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
+	claimStart := time.Now()
 	var (
 		job *db.Job
 		err error
@@ -206,8 +207,15 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	if claimToken != "" {
 		jobCtx = WithJobClaim(jobCtx, JobClaim{JobID: job.ID, ClaimToken: claimToken})
 	}
-	leaseDeadline := time.Now().Add(w.leaseDuration)
-	leaseTimer := time.NewTimer(w.leaseDuration)
+	// Anchor the local lease deadline to claimStart (before DB claim returned)
+	// so it never extends past PostgreSQL's granted lease_expires_at.
+	leaseDeadline := claimStart.Add(w.leaseDuration)
+	initialWait := time.Until(leaseDeadline)
+	if initialWait <= 0 {
+		cancelJob()
+		return true, nil
+	}
+	leaseTimer := time.NewTimer(initialWait)
 	hbDone := make(chan struct{})
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
@@ -229,9 +237,17 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 				cancelJob()
 				return
 			case <-ticker.C:
+				rem := time.Until(leaseDeadline)
+				if rem <= 0 {
+					if w.logger != nil {
+						w.logger.Printf("worker %s: local lease expired for job %d before renewal; canceling execution", w.workerID, job.ID)
+					}
+					cancelJob()
+					return
+				}
 				renewStart := time.Now()
 				renewTimeout := 5 * time.Second
-				if rem := time.Until(leaseDeadline); rem > 0 && rem < renewTimeout {
+				if rem < renewTimeout {
 					renewTimeout = rem
 				}
 				renewCtx, renewCancel := context.WithTimeout(context.Background(), renewTimeout)

@@ -1056,22 +1056,36 @@ func (s *Store) FinalizeRunWithClaim(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var active int
+	var lockedID int64
 	if err := tx.QueryRow(ctx, `
-		SELECT 1
+		SELECT id
 		FROM bench.jobs
 		WHERE id = $1
 		  AND run_id = $2::uuid
 		  AND status = 'running'
 		  AND claim_token = $3::uuid
 		  AND lease_expires_at IS NOT NULL
-		  AND lease_expires_at > NOW()
 		FOR UPDATE
-	`, jobID, runID, claimToken).Scan(&active); err != nil {
+	`, jobID, runID, claimToken).Scan(&lockedID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrJobLeaseLost
 		}
 		return fmt.Errorf("verify active claim for run %s job %d: %w", runID, jobID, err)
+	}
+
+	// Evaluate expiry against wall-clock time strictly AFTER acquiring the row
+	// lock (NOW() is fixed at transaction start and would miss expiry elapsed
+	// while waiting on FOR UPDATE).
+	var unexpired bool
+	if err := tx.QueryRow(ctx, `
+		SELECT lease_expires_at > clock_timestamp()
+		FROM bench.jobs
+		WHERE id = $1
+	`, lockedID).Scan(&unexpired); err != nil {
+		return fmt.Errorf("check active lease expiry for run %s job %d: %w", runID, jobID, err)
+	}
+	if !unexpired {
+		return ErrJobLeaseLost
 	}
 
 	if err := saveRunRollupsTx(ctx, tx, runID, rollups); err != nil {

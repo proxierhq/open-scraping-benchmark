@@ -688,15 +688,31 @@ export class MemorySampler {
 class AsyncMutex {
   constructor() {
     this._queue = Promise.resolve();
+    this._pending = 0;
   }
 
   runExclusive(fn) {
-    const next = this._queue.then(fn, fn);
+    this._pending += 1;
+    const run = async () => {
+      try {
+        return await fn();
+      } finally {
+        this._pending -= 1;
+      }
+    };
+    const next = this._queue.then(run, run);
     this._queue = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
+  }
+
+  tryRunExclusive(fn) {
+    if (this._pending > 0) {
+      return { acquired: false, promise: null };
+    }
+    return { acquired: true, promise: this.runExclusive(fn) };
   }
 }
 
@@ -903,9 +919,18 @@ export function createAdapterServer({
       const payload = { status: "ok", adapter: adapterSlug };
       let currentVersion = staticToolVersion;
       if (typeof toolVersion === "function") {
-        try {
-          currentVersion = normalizeToolVersion(await toolVersion());
-        } catch {
+        // Serialize dynamic version probes (e.g., sidecar probes) with scrape
+        // execution without blocking /healthz behind long-running scrapes.
+        const attempt = mutex.tryRunExclusive(async () =>
+          normalizeToolVersion(await toolVersion()),
+        );
+        if (attempt.acquired) {
+          try {
+            currentVersion = await attempt.promise;
+          } catch {
+            currentVersion = "";
+          }
+        } else {
           currentVersion = "";
         }
       }

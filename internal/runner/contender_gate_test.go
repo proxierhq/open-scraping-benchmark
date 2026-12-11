@@ -1044,3 +1044,65 @@ func TestRunnerFencesFinalizationWithActiveClaim(t *testing.T) {
 	}
 doneChecked:
 }
+
+type slowClaimJobStore struct {
+	typedStubJobStore
+	claimDelay  time.Duration
+	renewCalled atomic.Int32
+}
+
+func (s *slowClaimJobStore) ClaimNextJobForTypes(ctx context.Context, workerID string, leaseDuration time.Duration, jobTypes []string) (*db.Job, error) {
+	time.Sleep(s.claimDelay)
+	return s.typedStubJobStore.ClaimNextJobForTypes(ctx, workerID, leaseDuration, jobTypes)
+}
+
+func (s *slowClaimJobStore) RenewJobLease(ctx context.Context, _ int64, _ string, _ time.Duration) (bool, error) {
+	s.renewCalled.Add(1)
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		return false, errors.New("slow renew")
+	}
+}
+
+func TestWorkerLeaseDeadlineAnchoredBeforeClaim(t *testing.T) {
+	store := &slowClaimJobStore{
+		typedStubJobStore: typedStubJobStore{
+			jobs: []*db.Job{
+				{ID: 9, JobType: "live", RunID: "live-slow-claim", Status: "queued", MaxAttempts: 3},
+			},
+		},
+		claimDelay: 40 * time.Millisecond,
+	}
+	exec := &ctxWaitExecutor{canceled: make(chan error, 1)}
+
+	w, err := NewWorker(WorkerOptions{
+		Store:             store,
+		Executor:          exec,
+		WorkerID:          "live-anchored",
+		JobTypes:          []string{"live"},
+		LeaseDuration:     70 * time.Millisecond,
+		HeartbeatInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	ok, err := w.ProcessNext(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v), want (true, nil)", ok, err)
+	}
+	elapsed := time.Since(start)
+	// Anchored to claimStart (0ms), lease expires at ~70ms rather than 40+70=110ms
+	// and never blocks for a 500ms renew past expiry.
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("worker ran %v past anchored 70ms lease deadline", elapsed)
+	}
+}
