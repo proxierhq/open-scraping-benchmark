@@ -455,74 +455,35 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 			defer wg.Done()
 			baseURL := r.adapterURL(contender)
 			versionRecorded := savedRunVersions[contender.Slug] != ""
+			var probedVersion string
+			versionProbed := false
 
-			// Probe GET /healthz once per contender before committing its first
-			// dispatched attempt so a restart immediately after InsertAttempt
-			// cannot leave a finished contender without a recorded version.
-			// Policy-skipped targets return before adapter dispatch, so
-			// zero-dispatch retries never probe /healthz.
-			recordVersionOnce := func(probeCtx context.Context) error {
+			// Probe GET /healthz once per contender so the first committed
+			// attempt atomically persists both the attempt and its observed
+			// version in one lease-fenced transaction. Policy-skipped targets
+			// return before adapter dispatch, so zero-dispatch retries never
+			// probe /healthz.
+			resolveVersionForCommit := func(probeCtx context.Context) (string, error) {
 				if err := probeCtx.Err(); err != nil {
-					return err
+					return "", err
 				}
 				if versionRecorded {
-					return nil
+					return "", nil
 				}
-				versionRecorded = true
-
-				var ver string
-				if r.contenderGates != nil {
-					if releaseSlot, gateErr := r.contenderGates.Acquire(probeCtx, contender.Slug, run.RunType == "live"); gateErr == nil {
-						ver = func() string {
-							defer releaseSlot()
-							return r.probeAdapterVersion(probeCtx, baseURL)
-						}()
-					}
-				} else {
-					ver = r.probeAdapterVersion(probeCtx, baseURL)
-				}
-				if ver == "" {
-					return nil
-				}
-
-				if claim, hasClaim := JobClaimFromContext(probeCtx); hasClaim {
-					if fencedRecorder, ok := r.store.(interface {
-						RecordRunContenderVersionWithClaim(ctx context.Context, runID, slug, version string, jobID int64, claimToken string) error
-					}); ok {
-						if recErr := fencedRecorder.RecordRunContenderVersionWithClaim(probeCtx, run.ID, contender.Slug, ver, claim.JobID, claim.ClaimToken); recErr != nil {
-							if errors.Is(recErr, db.ErrJobLeaseLost) {
-								return recErr
-							}
-							if r.logger != nil {
-								r.logger.Printf("runner: record fenced per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
-							}
+				if !versionProbed {
+					versionProbed = true
+					if r.contenderGates != nil {
+						if releaseSlot, gateErr := r.contenderGates.Acquire(probeCtx, contender.Slug, run.RunType == "live"); gateErr == nil {
+							probedVersion = func() string {
+								defer releaseSlot()
+								return r.probeAdapterVersion(probeCtx, baseURL)
+							}()
 						}
-					} else if runVersionRecorder, ok := r.store.(interface {
-						RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error
-					}); ok {
-						if recErr := runVersionRecorder.RecordRunContenderVersion(probeCtx, run.ID, contender.Slug, ver); recErr != nil && r.logger != nil {
-							r.logger.Printf("runner: record per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
-						}
-					}
-				} else if runVersionRecorder, ok := r.store.(interface {
-					RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error
-				}); ok {
-					if recErr := runVersionRecorder.RecordRunContenderVersion(probeCtx, run.ID, contender.Slug, ver); recErr != nil && r.logger != nil {
-						r.logger.Printf("runner: record per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
+					} else {
+						probedVersion = r.probeAdapterVersion(probeCtx, baseURL)
 					}
 				}
-
-				mu.Lock()
-				observedVersions[contender.Slug] = ver
-				mu.Unlock()
-				if updater, ok := r.store.(interface {
-					UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
-				}); ok {
-					if updErr := updater.UpdateContenderInstalledVersion(probeCtx, contender.Slug, ver); updErr != nil && r.logger != nil {
-						r.logger.Printf("runner: record installed_version for %s: %v", contender.Slug, updErr)
-					}
-				}
-				return nil
+				return probedVersion, nil
 			}
 
 			for _, target := range targets {
@@ -533,7 +494,7 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					continue
 				}
 
-				pubAtt, inserted, attErr := r.executeAttempt(ctx, run, contender, baseURL, target, recordVersionOnce)
+				pubAtt, inserted, committedVersion, attErr := r.executeAttempt(ctx, run, contender, baseURL, target, resolveVersionForCommit)
 				if attErr != nil {
 					mu.Lock()
 					if firstFatalErr == nil {
@@ -541,6 +502,21 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					}
 					mu.Unlock()
 					return
+				}
+				if pubAtt != nil && !versionRecorded {
+					versionRecorded = true
+					if committedVersion != "" {
+						mu.Lock()
+						observedVersions[contender.Slug] = committedVersion
+						mu.Unlock()
+						if updater, ok := r.store.(interface {
+							UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
+						}); ok {
+							if updErr := updater.UpdateContenderInstalledVersion(ctx, contender.Slug, committedVersion); updErr != nil && r.logger != nil {
+								r.logger.Printf("runner: record installed_version for %s: %v", contender.Slug, updErr)
+							}
+						}
+					}
 				}
 
 				if run.RunType == "live" && r.events != nil && pubAtt != nil && inserted {
@@ -796,8 +772,8 @@ func (r *Runner) executeAttempt(
 	contender db.Contender,
 	baseURL string,
 	target runTarget,
-	beforeCommit func(context.Context) error,
-) (*db.PublicAttempt, bool, error) {
+	resolveVersion func(context.Context) (string, error),
+) (*db.PublicAttempt, bool, string, error) {
 	dispatchURL := target.DispatchURL
 	if dispatchURL == "" {
 		dispatchURL = target.StoredURL
@@ -810,9 +786,9 @@ func (r *Runner) executeAttempt(
 					r.logger.Printf("runner: skipping %s attempt for %s on %q due to SSRF/blocklist policy: %v",
 						run.RunType, contender.Slug, target.Domain, valErr)
 				}
-				return nil, false, nil
+				return nil, false, "", nil
 			}
-			return nil, false, fmt.Errorf("runner: validate target %q: %w", target.Domain, valErr)
+			return nil, false, "", fmt.Errorf("runner: validate target %q: %w", target.Domain, valErr)
 		}
 		dispatchURL = normURL
 	}
@@ -833,14 +809,14 @@ func (r *Runner) executeAttempt(
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, false, ctx.Err()
+				return nil, false, "", ctx.Err()
 			case <-timer.C:
 			}
 		}
 		var err error
 		resp, elapsedMS, upstreamProxyURL, adapterProxyURL, err = r.invokeAttemptOnce(ctx, contender, baseURL, target, dispatchURL, run.RunType == "live")
 		if err != nil {
-			return nil, false, err
+			return nil, false, "", err
 		}
 		normalizeChromeProxyErrorResponse(resp)
 		if tryIdx+1 < maxTries && isRetryableProxyError(resp) {
@@ -915,7 +891,7 @@ func (r *Runner) executeAttempt(
 			// is automatically recovered by the janitor with zero orphaned blobs.
 			if stageErr := r.store.StagePendingScreenshotDeletion(ctx, blobID); stageErr != nil {
 				_ = r.blobs.Delete(context.Background(), blobID)
-				return nil, false, fmt.Errorf("runner: stage screenshot deletion for %s: %w", contender.Slug, stageErr)
+				return nil, false, "", fmt.Errorf("runner: stage screenshot deletion for %s: %w", contender.Slug, stageErr)
 			}
 			exp := blobstore.ScreenshotExpiresAt(now, run.RunType)
 			screenshotID = &blobID
@@ -964,15 +940,35 @@ func (r *Runner) executeAttempt(
 		ScreenshotPinned:    false,
 	}
 
-	if beforeCommit != nil {
-		if err := beforeCommit(ctx); err != nil {
-			return nil, false, err
+	var commitVersion string
+	if resolveVersion != nil {
+		var verErr error
+		commitVersion, verErr = resolveVersion(ctx)
+		if verErr != nil {
+			return nil, false, "", verErr
 		}
 	}
 
-	attemptID, inserted, err := r.store.InsertAttemptIdempotent(ctx, att)
+	var (
+		attemptID int64
+		inserted  bool
+		err       error
+	)
+	if atomicInserter, ok := r.store.(interface {
+		InsertAttemptIdempotentWithVersion(ctx context.Context, a db.Attempt, version string, jobID int64, claimToken string) (int64, bool, error)
+	}); ok && (commitVersion != "" || func() bool { _, has := JobClaimFromContext(ctx); return has }()) {
+		var jobID int64
+		var claimToken string
+		if claim, hasClaim := JobClaimFromContext(ctx); hasClaim {
+			jobID = claim.JobID
+			claimToken = claim.ClaimToken
+		}
+		attemptID, inserted, err = atomicInserter.InsertAttemptIdempotentWithVersion(ctx, att, commitVersion, jobID, claimToken)
+	} else {
+		attemptID, inserted, err = r.store.InsertAttemptIdempotent(ctx, att)
+	}
 	if err != nil {
-		return nil, false, fmt.Errorf("runner: persist attempt for %s: %w", contender.Slug, err)
+		return nil, false, "", fmt.Errorf("runner: persist attempt for %s: %w", contender.Slug, err)
 	}
 
 	supportsScreenshots := contender.SupportsScreenshots
@@ -1012,7 +1008,7 @@ func (r *Runner) executeAttempt(
 		pubAtt = db.SanitizePublicLiveAttempt(pubAtt, normHost)
 	}
 
-	return &pubAtt, inserted, nil
+	return &pubAtt, inserted, commitVersion, nil
 }
 
 func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
