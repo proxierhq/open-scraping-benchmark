@@ -1093,14 +1093,19 @@ func extractDiagnosticMessage(raw string) string {
 	for i := 0; i < len(lower); {
 		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
 			j := i
-			for j < len(lower) && !unicode.IsSpace(rune(lower[j])) && lower[j] != '"' && lower[j] != '<' && lower[j] != '>' {
-				j++
+			for j < len(lower) {
+				r, size := utf8.DecodeRuneInString(lower[j:])
+				if unicode.IsSpace(r) || r == '"' || r == '<' || r == '>' {
+					break
+				}
+				j += size
 			}
 			i = j
 			continue
 		}
-		b.WriteByte(lower[i])
-		i++
+		_, size := utf8.DecodeRuneInString(lower[i:])
+		b.WriteString(lower[i : i+size])
+		i += size
 	}
 	return strings.TrimSpace(b.String())
 }

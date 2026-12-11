@@ -3145,7 +3145,11 @@ if __name__ == "__main__":
                 "params": {
                     "type": "Document",
                     "frameId": "main-1",
-                    "response": {"status": 200, "url": "https://dest.example.net/", "headers": {}},
+                    "response": {
+                        "status": 200,
+                        "url": "https://dest.example.net/",
+                        "headers": {"content-type": "text/html; charset=utf-8"},
+                    },
                 },
             }
         )
@@ -3158,6 +3162,38 @@ if __name__ == "__main__":
         )
         self.assertEqual(sess.final_url, "chrome-error://chromewebdata/")
         self.assertEqual(sess.main_status, 0)
+        nav_seq_after_error = sess.nav_seq
+        # A subsequent main-frame commit (for example BackForwardCacheRestore) must clear the
+        # stale chrome-error:// URL and restore the cached HTTP status/headers so an ordinary
+        # document mentioning a proxy error code cannot be paired with chrome-error://.
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {"id": "main-1", "url": "https://dest.example.net/"},
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "https://dest.example.net/")
+        self.assertEqual(sess.main_status, 200)
+        self.assertEqual(sess.main_headers.get("content-type"), "text/html; charset=utf-8")
+        self.assertGreater(sess.nav_seq, nav_seq_after_error)
+
+        # Also verify a fresh non-cached Page.frameNavigated clears a stale chrome-error:// URL.
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {"frame": {"id": "main-1", "url": "chrome-error://chromewebdata/"}},
+            }
+        )
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {"frame": {"id": "main-1", "url": "https://docs.example.com/err"}},
+            }
+        )
+        self.assertEqual(sess.final_url, "https://docs.example.com/err")
 
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (

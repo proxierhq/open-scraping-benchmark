@@ -405,14 +405,30 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		"confirm you are human",
 		"are you a robot",
 		"robot or human",
-	) || (isChallengeSized && (strings.Contains(lowerTitle, "are you a person or a robot") || containsAny(lowerText,
+	) || (isChallengeSized && containsAny(lowerText,
 		"verify you are human",
 		"please verify you are a human",
 		"confirm you are human",
 		"are you a robot",
-		"are you a person or a robot",
 		"robot or human",
-	))) {
+	)) {
+		return "bot_wall_human_verification", true
+	}
+	if isChallengeSized &&
+		(lowerTitle == "are you a person or a robot" ||
+			lowerTitle == "are you a person or a robot?" ||
+			(strings.Contains(lowerText, "are you a person or a robot") &&
+				(containsAny(lowerFinalURL, "/px/captcha", "/captcha") ||
+					containsAny(lowerText,
+						"scripts and bots",
+						"javascript and cookies",
+						"press & hold",
+						"press and hold",
+						"security check",
+						"px-captcha",
+						"perimeterx",
+						"human verification",
+					)))) {
 		return "bot_wall_human_verification", true
 	}
 	if isChallengeSized &&

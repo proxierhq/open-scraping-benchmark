@@ -113,6 +113,7 @@ class _CDPSession:
         self.main_headers: dict[str, Any] = {}
         self.final_url: str = ""
         self.nav_seq: int = 0
+        self._doc_responses: dict[str, tuple[int, dict[str, Any]]] = {}
         self.load_fired: bool = False
         self.dom_ready_fired: bool = False
 
@@ -139,9 +140,12 @@ class _CDPSession:
             status = int(resp.get("status") or 0)
             if status > 0:
                 self.main_status = status
-                self.main_headers = resp.get("headers") or {}
-                if resp.get("url"):
-                    self.final_url = str(resp["url"])
+                raw_h = resp.get("headers") or {}
+                self.main_headers = dict(raw_h) if isinstance(raw_h, dict) else {}
+                resp_url = str(resp.get("url") or "").strip()
+                if resp_url:
+                    self.final_url = resp_url
+                    self._doc_responses[resp_url] = (status, dict(self.main_headers))
                 self.nav_seq += 1
         elif method == "Page.frameNavigated":
             frame = params.get("frame") or {}
@@ -151,11 +155,22 @@ class _CDPSession:
                     self.main_frame_id = frame_id
                 if not self.main_frame_id or not frame_id or frame_id == self.main_frame_id:
                     nav_url = str(frame.get("url") or "").strip()
+                    was_chrome_error = self.final_url.lower().startswith("chrome-error://")
                     if nav_url.lower().startswith("chrome-error://"):
                         self.final_url = nav_url
                         self.main_status = 0
                         self.main_headers = {}
                         self.nav_seq += 1
+                    elif nav_url and (nav_url != "about:blank" or was_chrome_error):
+                        changed = nav_url != self.final_url
+                        self.final_url = nav_url
+                        if str(params.get("type") or "") == "BackForwardCacheRestore" or was_chrome_error:
+                            cached = self._doc_responses.get(nav_url)
+                            if cached is not None:
+                                self.main_status, cached_headers = cached
+                                self.main_headers = dict(cached_headers)
+                        if changed or was_chrome_error:
+                            self.nav_seq += 1
         elif method == "Page.domContentEventFired":
             self.dom_ready_fired = True
         elif method == "Page.loadEventFired":

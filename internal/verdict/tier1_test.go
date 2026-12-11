@@ -1332,6 +1332,24 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		}
 	})
 
+	t.Run("short editorial article with person or robot title still passes", func(t *testing.T) {
+		body := "Accessible sign-up flows should avoid brittle visual puzzles that lock out screen-reader users. " +
+			"Are you a person or a robot? This short guide summarizes practical form labels, keyboard focus order, " +
+			"and clear error messaging so everyday visitors can finish forms without unnecessary friction or confusion."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://blog.example.org/accessible-forms",
+			FinalURL:          "https://blog.example.org/accessible-forms",
+			HTTPStatus:        200,
+			Title:             "Are You a Person or a Robot? A Guide to Accessible Forms",
+			ContentType:       "text/html",
+			BodyBytes:         4800,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
 	t.Run("spanish product listing with footer account link still passes", func(t *testing.T) {
 		body := strings.Repeat("Zapatillas deportivas talla 42 envio gratis devolucion sin costo reseñas verificadas. ", 15) +
 			"Para continuar, ingresa a tu cuenta para ver tus pedidos."

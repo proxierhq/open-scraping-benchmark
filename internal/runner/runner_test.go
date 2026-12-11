@@ -2803,6 +2803,8 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		{name: "transient timeout with proxy hostname ending in status:403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy connection timeout at proxy-status:403"}, want: true},
 		{name: "call-log URL containing tunnel error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal\nCall log:\n  - navigating to \"https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED\""}, want: false},
 		{name: "apostrophe URL containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal at https://docs.example.com/guide's/ERR_TUNNEL_CONNECTION_FAILED"}, want: false},
+		{name: "unicode URL path containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal at https://docs.example.com/à/ERR_TUNNEL_CONNECTION_FAILED"}, want: false},
+		{name: "em space separating URL from real proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "https://docs.example.com/\u2003ERR_TUNNEL_CONNECTION_FAILED"}, want: true},
 		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
 		{name: "proxy_auth error kind", resp: adapter.ScrapeResponse{ErrorKind: "proxy_auth", ErrorMessage: "proxy credentials rejected"}, want: false},
 		{name: "invalid proxy_url config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "unsupported proxy_url scheme: ftp"}, want: false},
