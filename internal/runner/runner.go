@@ -987,6 +987,8 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		"socks_connection_failed",
 		"geoiperror",
 		"geotimezoneerror",
+		"geoip resolution",
+		"could not discover the egress ip",
 		"egress ip through the proxy",
 		"proxy's region",
 		"proxy\u2019s region",

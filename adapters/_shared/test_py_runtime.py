@@ -3009,6 +3009,24 @@ if __name__ == "__main__":
             ),
             "proxy_error",
         )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError("RuntimeError: GeoIP resolution timed out after 20.0s")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError("GeoIP resolution failed: could not discover the egress IP")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/geoip-resolution")
+            ),
+            "network_error",
+        )
         # Ordinary page navigation timeouts must remain timeout, even when the call-log URL
         # contains an error code string like /ERR_TUNNEL_CONNECTION_FAILED.
         self.assertEqual(
@@ -3903,6 +3921,77 @@ if __name__ == "__main__":
         async_snap = asyncio.run(read_rendered_snapshot_async(AsyncPage(), max_text_chars=4000))
         self.assertEqual(async_snap["inner_text_len"], 7500)
         self.assertEqual(len(async_snap["inner_text"]), 4000)
+
+    def test_terminate_process_group_kills_and_reaps_when_timer_thread_exhausted(self) -> None:
+        import os
+        import signal
+        import threading
+        import time
+        from unittest import mock
+
+        from _shared import py_runtime
+
+        class FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.wait_calls: list[float | None] = []
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls.append(timeout)
+                self.returncode = -signal.SIGKILL
+                return self.returncode
+
+        proc = FakeProc(pid=424242)
+        killpg_calls: list[tuple[int, int]] = []
+        kill_calls: list[tuple[int, int]] = []
+        tagged_scans = [[900001, 900002], [900002], []]
+
+        def fake_iter_tagged(_tag: str, deadline: float | None = None):
+            self.assertIsNotNone(deadline)
+            self.assertGreater(deadline, time.monotonic())
+            return iter([900001, 900002])
+
+        def fake_find_tagged(_tag: str, deadline: float | None = None) -> list[int]:
+            self.assertIsNotNone(deadline)
+            return tagged_scans.pop(0) if tagged_scans else []
+
+        with (
+            mock.patch.object(threading.Timer, "start", side_effect=RuntimeError("can't start new thread")),
+            mock.patch.object(os, "killpg", side_effect=lambda p, sig: killpg_calls.append((p, sig))),
+            mock.patch.object(os, "kill", side_effect=lambda p, sig: kill_calls.append((p, sig))),
+            mock.patch.object(py_runtime, "_iter_tagged_pids", side_effect=fake_iter_tagged),
+            mock.patch.object(py_runtime, "_find_tagged_pids", side_effect=fake_find_tagged),
+        ):
+            # Pass an already-expired hard_stop to prove emergency cleanup still
+            # SIGKILLs the PGID and tagged descendants and reaps the child leader.
+            py_runtime._terminate_process_group(
+                proc,  # type: ignore[arg-type]
+                worker_tag="worker-pid-exhausted",
+                already_exited=False,
+                hard_stop=time.monotonic() - 0.1,
+            )
+
+        self.assertEqual(killpg_calls, [(424242, signal.SIGKILL)])
+        self.assertIn((900001, signal.SIGKILL), kill_calls)
+        self.assertIn((900002, signal.SIGKILL), kill_calls)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertEqual(len(proc.wait_calls), 1)
+        self.assertGreaterEqual(proc.wait_calls[0] or 0.0, 0.5)
+
+    def test_memory_sampler_falls_back_gracefully_when_thread_start_fails(self) -> None:
+        import threading
+        from unittest import mock
+
+        from _shared.py_runtime import MemorySampler
+
+        sampler = MemorySampler(cgroup_paths=())
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            sampler.start()
+        self.assertIsNone(sampler._thread)
+        peak_mb, scope = sampler.stop()
+        self.assertGreater(peak_mb, 0.0)
+        self.assertEqual(scope, "process_fallback")
 
 
 if __name__ == "__main__":

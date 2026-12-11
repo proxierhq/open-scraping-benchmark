@@ -451,6 +451,8 @@ _EXPLICIT_PROXY_ERROR_TOKENS = (
     "proxyconnect",
     "geoiperror",
     "geotimezoneerror",
+    "geoip resolution",
+    "could not discover the egress ip",
     "egress ip through the proxy",
     "proxy's region",
     "proxy\u2019s region",
@@ -621,8 +623,13 @@ class MemorySampler:
     def start(self) -> None:
         self._pin_scope()
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="cgroup-mem-sampler", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run_loop, name="cgroup-mem-sampler", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            self._thread = None
+        else:
+            self._thread = thread
 
     def stop(self) -> tuple[float, str]:
         self._stop_event.set()
@@ -1521,15 +1528,29 @@ def _terminate_process_group(
                 pass
 
     hard_timer: threading.Timer | None = None
+    pid_exhausted = False
     if hard_stop is not None and proc.returncode is None and not already_exited:
-        hard_timer = threading.Timer(max(0.0, hard_stop - time.monotonic()), _sigkill_pgid_once)
-        hard_timer.daemon = True
-        hard_timer.start()
+        timer = threading.Timer(max(0.0, hard_stop - time.monotonic()), _sigkill_pgid_once)
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            # Container PID/thread limit is exhausted: skip graceful SIGTERM wait
+            # and escalate straight to SIGKILL so browser PIDs are reclaimed immediately.
+            pid_exhausted = True
+        else:
+            hard_timer = timer
+
+    kill_deadline = (
+        max(hard_stop, time.monotonic() + 0.5)
+        if pid_exhausted and hard_stop is not None
+        else hard_stop
+    )
 
     try:
         if proc.returncode is None:
             known_tagged: list[int] = []
-            if not already_exited:
+            if not already_exited and not pid_exhausted:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
                 except ProcessLookupError:
@@ -1566,8 +1587,8 @@ def _terminate_process_group(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            # Rescan within hard_stop and signal any newly spawned detached children immediately.
-            for pid in _iter_tagged_pids(worker_tag, deadline=hard_stop):
+            # Rescan within kill_deadline and signal any newly spawned detached children immediately.
+            for pid in _iter_tagged_pids(worker_tag, deadline=kill_deadline):
                 if pid in already_killed:
                     continue
                 already_killed.add(pid)
@@ -1580,8 +1601,9 @@ def _terminate_process_group(
             hard_timer.cancel()
         with killpg_lock:
             killpg_done = True
+        reap_floor = 0.5 if pid_exhausted else 0.05
         reap_timeout = (
-            max(0.05, min(1.5, hard_stop - time.monotonic()))
+            max(reap_floor, min(1.5, hard_stop - time.monotonic()))
             if hard_stop is not None
             else 1.5
         )
@@ -1589,11 +1611,18 @@ def _terminate_process_group(
             proc.wait(timeout=reap_timeout)
         except Exception:
             pass
-    if worker_tag and (hard_stop is None or time.monotonic() < hard_stop):
-        for attempt in range(2):
-            if hard_stop is not None and time.monotonic() >= hard_stop:
+    straggler_deadline = (
+        max(hard_stop, time.monotonic() + 0.5)
+        if pid_exhausted and hard_stop is not None
+        else hard_stop
+    )
+    max_straggler_passes = 5 if pid_exhausted else 2
+    straggler_sleep = 0.05 if pid_exhausted else 0.02
+    if worker_tag and (straggler_deadline is None or time.monotonic() < straggler_deadline):
+        for attempt in range(max_straggler_passes):
+            if straggler_deadline is not None and time.monotonic() >= straggler_deadline:
                 break
-            stragglers = _find_tagged_pids(worker_tag, deadline=hard_stop)
+            stragglers = _find_tagged_pids(worker_tag, deadline=straggler_deadline)
             if not stragglers:
                 break
             for pid in stragglers:
@@ -1601,8 +1630,12 @@ def _terminate_process_group(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            if attempt == 0:
-                sleep_sec = 0.02 if hard_stop is None else max(0.0, min(0.02, hard_stop - time.monotonic()))
+            if attempt + 1 < max_straggler_passes:
+                sleep_sec = (
+                    straggler_sleep
+                    if straggler_deadline is None
+                    else max(0.0, min(straggler_sleep, straggler_deadline - time.monotonic()))
+                )
                 if sleep_sec > 0:
                     time.sleep(sleep_sec)
 
