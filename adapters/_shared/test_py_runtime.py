@@ -3699,23 +3699,37 @@ if __name__ == "__main__":
         self.assertEqual(payload["http_status"], 0)
         self.assertEqual(payload["visible_text_sample"], "")
 
-        # A non-proxy chrome-error:// page (for example ERR_ADDRESS_UNREACHABLE) that reflects a
-        # destination URL containing ERR_TUNNEL_CONNECTION_FAILED must NOT be rewritten as proxy_error.
-        reflected_non_proxy_html = (
-            "<html><head><title>docs.example.com</title></head>"
-            "<body>This site can't be reached. The webpage at "
-            "https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. "
-            "ERR_ADDRESS_UNREACHABLE</body></html>"
-        )
-        non_proxy_payload = _build_scrape_response(
-            ScrapeRequest(url="https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED", timeout_ms=5000),
-            ScrapeResult(http_status=0, final_url="chrome-error://chromewebdata/", html=reflected_non_proxy_html),
-            timing_ms=100,
-            peak_memory_mb=12.0,
-            memory_scope="container_cgroup",
-            supports_screenshots=False,
-        )
-        self.assertEqual(non_proxy_payload["error_kind"], "")
+        # Non-proxy chrome-error:// pages (including reflected URLs containing decoded quotes
+        # like /"ERR_TUNNEL_CONNECTION_FAILED") must NOT be rewritten as proxy_error.
+        for non_proxy_html in (
+            (
+                "<html><head><title>docs.example.com</title></head>"
+                "<body>This site can't be reached. The webpage at "
+                "https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. "
+                "ERR_ADDRESS_UNREACHABLE</body></html>"
+            ),
+            (
+                "<html><head><title>docs.example.com</title></head>"
+                "<body>This site can't be reached. The webpage at "
+                'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. '
+                '<div class="error-code">ERR_ADDRESS_UNREACHABLE</div></body></html>'
+            ),
+            (
+                "<html><head><title>docs.example.com</title></head>"
+                "<body>This site can't be reached. The webpage at "
+                'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. '
+                "ERR_ADDRESS_UNREACHABLE</body></html>"
+            ),
+        ):
+            non_proxy_payload = _build_scrape_response(
+                ScrapeRequest(url="https://docs.example.com/%22ERR_TUNNEL_CONNECTION_FAILED%22", timeout_ms=5000),
+                ScrapeResult(http_status=0, final_url="chrome-error://chromewebdata/", html=non_proxy_html),
+                timing_ms=100,
+                peak_memory_mb=12.0,
+                memory_scope="container_cgroup",
+                supports_screenshots=False,
+            )
+            self.assertEqual(non_proxy_payload["error_kind"], "")
 
         # Ordinary HTTPS HTTP-200 pages — even if they embed literal Chromium neterror markup,
         # <textarea/>, <xmp>, or <template><noscript> examples — must NEVER be rewritten.

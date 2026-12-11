@@ -1167,34 +1167,47 @@ func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
 		return ""
 	}
 	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, 1000)
-	// Strip reflected http(s):// destination URLs and require standalone token boundaries so
-	// a non-proxy chrome-error:// page (e.g. ERR_ADDRESS_UNREACHABLE) reflecting a URL like
-	// https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED is never misclassified as proxy_error.
+	// Strip reflected http(s):// destination URLs, reject quote/path/host-adjacent tokens,
+	// and inspect ONLY the final standalone ERR_* token (Chromium's dedicated error code
+	// rendered at the end of chrome-error:// pages) so non-proxy errors like
+	// ERR_ADDRESS_UNREACHABLE reflecting a quoted URL like /"ERR_TUNNEL_CONNECTION_FAILED"
+	// are never misclassified as proxy_error.
 	lowerText := extractDiagnosticMessage(sample)
+	isErrChar := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+	}
 	isTokenAdj := func(ch byte) bool {
-		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '/' || ch == '-'
+		return isErrChar(ch) || ch == '.' || ch == '/' || ch == '-' || ch == '"' || ch == '\''
 	}
-	for _, code := range []string{
-		"err_tunnel_connection_failed",
-		"err_proxy_connection_failed",
-		"err_socks_connection_failed",
-	} {
-		for offset := 0; offset < len(lowerText); {
-			idx := strings.Index(lowerText[offset:], code)
-			if idx == -1 {
-				break
-			}
-			start := offset + idx
-			end := start + len(code)
-			beforeOK := start == 0 || !isTokenAdj(lowerText[start-1])
-			afterOK := end == len(lowerText) || !isTokenAdj(lowerText[end])
-			if beforeOK && afterOK {
-				return strings.ToUpper(code)
-			}
-			offset = start + 1
+	lastCode := ""
+	for i := 0; i+4 < len(lowerText); i++ {
+		if !strings.HasPrefix(lowerText[i:], "err_") {
+			continue
 		}
+		if i > 0 && isTokenAdj(lowerText[i-1]) {
+			continue
+		}
+		j := i + 4
+		for j < len(lowerText) && isErrChar(lowerText[j]) {
+			j++
+		}
+		if j == i+4 {
+			continue
+		}
+		if j < len(lowerText) && isTokenAdj(lowerText[j]) {
+			continue
+		}
+		lastCode = lowerText[i:j]
+		i = j - 1
 	}
-	return ""
+	switch lastCode {
+	case "err_tunnel_connection_failed",
+		"err_proxy_connection_failed",
+		"err_socks_connection_failed":
+		return strings.ToUpper(lastCode)
+	default:
+		return ""
+	}
 }
 
 func normalizeChromeProxyErrorResponse(resp *adapter.ScrapeResponse) {

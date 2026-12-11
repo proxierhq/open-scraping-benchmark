@@ -2872,19 +2872,24 @@ func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
 	})
 
 	t.Run("non-proxy chrome-error:// page reflecting proxy code inside failed destination URL is NOT rewritten", func(t *testing.T) {
-		resp := adapter.ScrapeResponse{
-			HTTPStatus:            0,
-			FinalURL:              "chrome-error://chromewebdata/",
-			Title:                 "docs.example.com",
-			ContentType:           "text/html",
-			BodyBytes:             1800,
-			VisibleTextSample:     "This site can't be reached. The webpage at https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. ERR_ADDRESS_UNREACHABLE",
-			VisibleTextChars:      148,
-			VisibleTextIsRendered: true,
-		}
-		normalizeChromeProxyErrorResponse(&resp)
-		if resp.ErrorKind != "" {
-			t.Fatalf("non-proxy chrome-error:// with reflected URL was rewritten as %q (%q)", resp.ErrorKind, resp.ErrorMessage)
+		for _, sample := range []string{
+			"This site can't be reached. The webpage at https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. ERR_ADDRESS_UNREACHABLE",
+			`This site can't be reached. The webpage at https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. ERR_ADDRESS_UNREACHABLE`,
+		} {
+			resp := adapter.ScrapeResponse{
+				HTTPStatus:            0,
+				FinalURL:              "chrome-error://chromewebdata/",
+				Title:                 "docs.example.com",
+				ContentType:           "text/html",
+				BodyBytes:             1800,
+				VisibleTextSample:     sample,
+				VisibleTextChars:      len(sample),
+				VisibleTextIsRendered: true,
+			}
+			normalizeChromeProxyErrorResponse(&resp)
+			if resp.ErrorKind != "" {
+				t.Fatalf("non-proxy chrome-error:// with reflected URL was rewritten as %q (%q)", resp.ErrorKind, resp.ErrorMessage)
+			}
 		}
 	})
 

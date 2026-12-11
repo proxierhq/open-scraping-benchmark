@@ -1623,14 +1623,25 @@ test("buildScrapeResponse normalizes chrome-error:// proxy pages without erasing
           html: neterrorHtml,
         };
       }
+      if (req.url.includes("non-proxy-chrome-error-quoted")) {
+        return {
+          http_status: 0,
+          final_url: "chrome-error://chromewebdata/",
+          html:
+            '<html><head><title>docs.example.com</title></head>' +
+            '<body>This site can\'t be reached. The webpage at ' +
+            'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. ' +
+            '<div class="error-code">ERR_ADDRESS_UNREACHABLE</div></body></html>',
+        };
+      }
       if (req.url.includes("non-proxy-chrome-error")) {
         return {
           http_status: 0,
           final_url: "chrome-error://chromewebdata/",
           html:
-            "<html><head><title>docs.example.com</title></head>" +
-            "<body>This site can't be reached. The webpage at " +
-            "https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. " +
+            '<html><head><title>docs.example.com</title></head>' +
+            '<body>This site can\'t be reached. The webpage at ' +
+            'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. ' +
             "ERR_ADDRESS_UNREACHABLE</body></html>",
         };
       }
@@ -1668,12 +1679,14 @@ test("buildScrapeResponse normalizes chrome-error:// proxy pages without erasing
     assert.equal(rErr.http_status, 0);
     assert.equal(rErr.visible_text_sample, "");
 
-    const rNonProxy = await fetch(`http://127.0.0.1:${port}/scrape`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url: "https://example.com/non-proxy-chrome-error", timeout_ms: 5000 }),
-    }).then((r) => r.json());
-    assert.equal(rNonProxy.error_kind, "");
+    for (const nonProxyPath of ["non-proxy-chrome-error", "non-proxy-chrome-error-quoted"]) {
+      const rNonProxy = await fetch(`http://127.0.0.1:${port}/scrape`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: `https://example.com/${nonProxyPath}`, timeout_ms: 5000 }),
+      }).then((r) => r.json());
+      assert.equal(rNonProxy.error_kind, "", nonProxyPath);
+    }
 
     for (const pathSuffix of ["docs", "textarea-self-close", "template-noscript"]) {
       const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {

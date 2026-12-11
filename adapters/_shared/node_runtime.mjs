@@ -444,8 +444,15 @@ export async function encodeScreenshotWebpB64(
 }
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"<>]+/gi;
-const CHROME_PROXY_ERROR_CODE_RE =
-  /(?<![A-Za-z0-9_./-])(ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED)(?![A-Za-z0-9_./-])/i;
+const CHROME_PROXY_ERROR_CODES = new Set([
+  "ERR_TUNNEL_CONNECTION_FAILED",
+  "ERR_PROXY_CONNECTION_FAILED",
+  "ERR_SOCKS_CONNECTION_FAILED",
+]);
+const CHROME_ERROR_CODE_DIV_RE =
+  /<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_[A-Z0-9_]+)\s*<\/div>/gi;
+const CHROME_ANY_ERROR_CODE_RE =
+  /(?<![A-Za-z0-9_./"'-])(ERR_[A-Z0-9_]+)(?![A-Za-z0-9_./"'-])/gi;
 const EXPLICIT_PROXY_ERROR_TOKENS = [
   "err_tunnel_connection_failed",
   "err_proxy_connection_failed",
@@ -468,13 +475,24 @@ function extractDiagnosticText(err, { stripUrls = false } = {}) {
   return `${name} ${msg}`;
 }
 
-function detectChromeProxyErrorCode(finalUrl, visibleText) {
+function detectChromeProxyErrorCode(finalUrl, visibleText, htmlText = "") {
   if (!String(finalUrl || "").trim().toLowerCase().startsWith("chrome-error://")) {
     return "";
   }
+  if (htmlText) {
+    const divMatches = [...String(htmlText).matchAll(CHROME_ERROR_CODE_DIV_RE)];
+    if (divMatches.length > 0) {
+      const code = divMatches[divMatches.length - 1][1].toUpperCase();
+      return CHROME_PROXY_ERROR_CODES.has(code) ? code : "";
+    }
+  }
   const stripped = String(visibleText || "").replace(URL_IN_ERROR_RE, "");
-  const m = CHROME_PROXY_ERROR_CODE_RE.exec(stripped);
-  return m ? m[1].toUpperCase() : "";
+  const matches = [...stripped.matchAll(CHROME_ANY_ERROR_CODE_RE)];
+  if (matches.length === 0) {
+    return "";
+  }
+  const lastCode = matches[matches.length - 1][1].toUpperCase();
+  return CHROME_PROXY_ERROR_CODES.has(lastCode) ? lastCode : "";
 }
 
 export function classifyErrorKind(err) {
@@ -806,7 +824,7 @@ async function buildScrapeResponse({
   let skipScreenshot = false;
 
   if (!errorKind && httpStatus !== 407) {
-    const chromeProxyCode = detectChromeProxyErrorCode(finalUrl, visibleText);
+    const chromeProxyCode = detectChromeProxyErrorCode(finalUrl, visibleText, html);
     if (chromeProxyCode) {
       httpStatus = 0;
       title = "";
