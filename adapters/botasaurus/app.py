@@ -196,24 +196,6 @@ def _read_botasaurus_snapshot(
                 cap_url_before = target_url
                 status_before = 0
                 headers_before = {}
-            elif (
-                not hard_bound
-                and allow_unbounded_fallback
-                and status_before <= 0
-                and hasattr(driver, "run_cdp_command")
-                and (deadline - time.monotonic()) > 0.3
-            ):
-                try:
-                    from botasaurus_driver import cdp as b_cdp  # type: ignore
-
-                    tree = driver.run_cdp_command(b_cdp.page.get_frame_tree())
-                    frame_url = str(getattr(getattr(tree, "frame", None), "url", "") or "").strip()
-                    if frame_url.lower().startswith("chrome-error://"):
-                        cap_url_before = frame_url
-                        status_before = 0
-                        headers_before = {}
-                except Exception:
-                    pass
 
         parsed: dict[str, Any] | None = None
         if (

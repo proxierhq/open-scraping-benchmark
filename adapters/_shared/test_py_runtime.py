@@ -3616,6 +3616,60 @@ if __name__ == "__main__":
             else:
                 sys.modules["zendriver.cdp"] = prev_zd_cdp
 
+        # Botasaurus _read_botasaurus_snapshot must NOT block on an unbounded Page.getFrameTree
+        # CDP call before taking the DOM snapshot, while still picking up in-memory _tab.target.url.
+        bota_path = pathlib.Path(__file__).resolve().parents[1] / "botasaurus" / "app.py"
+        prev_bota = sys.modules.get("botasaurus_driver")
+        fake_bota = types.ModuleType("botasaurus_driver")
+        fake_bota.Driver = object
+        fake_bota.cdp = types.SimpleNamespace(
+            page=types.SimpleNamespace(get_frame_tree=lambda: ("get_frame_tree",))
+        )
+        sys.modules["botasaurus_driver"] = fake_bota
+        try:
+            bota_spec = importlib.util.spec_from_file_location("botasaurus_app_r15", bota_path)
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            assert bota_spec and bota_spec.loader
+            bota_spec.loader.exec_module(bota_mod)
+
+            class _SlowFrameTreeDriver:
+                def __init__(self, target_url: str = "") -> None:
+                    self._tab = types.SimpleNamespace(target=types.SimpleNamespace(url=target_url))
+                    self.cdp_calls = 0
+
+                def run_cdp_command(self, _cmd: Any) -> Any:
+                    self.cdp_calls += 1
+                    time.sleep(0.55)
+                    return types.SimpleNamespace(frame=types.SimpleNamespace(url="https://dest.example/"))
+
+                def run_js(self, _script: str, timeout: float | None = None) -> str:
+                    return json.dumps(
+                        {
+                            "html": "<html><body>Hello world</body></html>",
+                            "inner_text": "Hello world",
+                            "inner_text_len": 11,
+                            "title": "Hello",
+                            "url": "https://dest.example/",
+                        }
+                    )
+
+            slow_drv = _SlowFrameTreeDriver(target_url="chrome-error://chromewebdata/")
+            t0 = time.monotonic()
+            bota_snap = bota_mod._read_botasaurus_snapshot(
+                slow_drv,
+                init_cdp_nav_state(),
+                time.monotonic() + 0.4,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.25)
+            self.assertEqual(slow_drv.cdp_calls, 0)
+            self.assertEqual(bota_snap["cap_url"], "chrome-error://chromewebdata/")
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (
             '<html><head><title>dest.example.net</title></head>'

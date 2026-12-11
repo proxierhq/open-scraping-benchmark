@@ -1393,7 +1393,7 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 			{
 				name: "help page discussing JavaScript and cookies",
 				url:  "https://help.example.org/browser-settings",
-				body: baseBody + " Modern browsers let you manage JavaScript and cookies in site settings.",
+				body: baseBody + " Modern browsers let you enable JavaScript and cookies in site settings.",
 			},
 		}
 		for _, tc := range cases {
@@ -1412,7 +1412,7 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				}
 			})
 		}
-		t.Run("help page with exact question headline", func(t *testing.T) {
+		t.Run("help page with exact question headline explaining how to enable JavaScript and cookies", func(t *testing.T) {
 			got := ClassifyTier1(Input{
 				TargetURL:         "https://help.example.org/faq/robot-prompt",
 				FinalURL:          "https://help.example.org/faq/robot-prompt",
@@ -1420,12 +1420,27 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				Title:             "Are You a Person or a Robot?",
 				ContentType:       "text/html",
 				BodyBytes:         4800,
-				VisibleTextSample: baseBody,
+				VisibleTextSample: baseBody + " Here is how to enable JavaScript and cookies in your browser.",
 			})
 			if got.Outcome != Tier1Pass {
 				t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
 			}
 		})
+	})
+
+	t.Run("structured JSON API containing unavailable translation strings still passes", func(t *testing.T) {
+		payload := `{"errors":{"unavailable":"This page is currently unavailable. Please try again later."}}`
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://api.example.org/i18n/en.json",
+			FinalURL:          "https://api.example.org/i18n/en.json",
+			HTTPStatus:        200,
+			ContentType:       "application/json; charset=utf-8",
+			BodyBytes:         int64(len(payload)),
+			VisibleTextSample: payload,
+		})
+		if got.Outcome != Tier1Pass || got.Reason != "ok_structured_content" {
+			t.Fatalf("got (%q, %q), want (pass, ok_structured_content)", got.Outcome, got.Reason)
+		}
 	})
 
 	t.Run("spanish product listing with footer account link still passes", func(t *testing.T) {

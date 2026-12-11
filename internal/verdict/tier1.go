@@ -135,8 +135,8 @@ func ClassifyTier1(input Input) Tier1Result {
 		return makeResult(Tier1Error, VerdictError, "http_204_no_content")
 	}
 
-	// Soft-wall keywords or short error/unavailable interstitials on HTTP 2xx -> ambiguous.
-	if hasSoftWallSignals(lowerTitle, lowerText) || isShortUnavailableOrErrorPage(lowerTitle, lowerText, input.BodyBytes, uncappedRunes) {
+	// Soft-wall keywords on HTTP 2xx -> ambiguous.
+	if hasSoftWallSignals(lowerTitle, lowerText) {
 		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
 	}
 
@@ -169,6 +169,9 @@ func ClassifyTier1(input Input) Tier1Result {
 	}
 
 	// HTML & plain-text content thresholds.
+	if isShortUnavailableOrErrorPage(lowerTitle, lowerText, input.BodyBytes, uncappedRunes) {
+		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
+	}
 	hasTitle := lowerTitle != ""
 	isHTML := isHTMLContentType(lowerContentType)
 
@@ -419,8 +422,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		(hasCaptchaEndpointPath(lowerFinalURL) ||
 			containsAny(lowerText,
 				"some scripts and bots",
-				"checking you have javascript and cookies turned on",
-				"enable javascript and cookies",
+				"try checking you have javascript and cookies turned on",
 				"press & hold",
 				"press and hold",
 				"complete the security check",
