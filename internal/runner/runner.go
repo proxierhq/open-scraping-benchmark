@@ -945,12 +945,11 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	if msg == "" {
 		return true
 	}
+	if containsStandaloneStatusCode(msg, "403") {
+		return false
+	}
 	for _, permanent := range []string{
 		"407",
-		"response 403",
-		"403 forbidden",
-		"status 403",
-		"http 403",
 		"proxy denied",
 		"blocked by proxy",
 		"proxy authentication",
@@ -1002,6 +1001,30 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		if strings.Contains(msg, transient) {
 			return true
 		}
+	}
+	return false
+}
+
+// containsStandaloneStatusCode reports whether code appears in s without an
+// immediately adjacent ASCII digit (so HTTP 403 matches "403", "response: 403",
+// or "failed: 403", without matching ports/IDs like "14032" or "4030").
+func containsStandaloneStatusCode(s, code string) bool {
+	if code == "" {
+		return false
+	}
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], code)
+		if idx == -1 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(code)
+		beforeDigit := start > 0 && s[start-1] >= '0' && s[start-1] <= '9'
+		afterDigit := end < len(s) && s[end] >= '0' && s[end] <= '9'
+		if !beforeDigit && !afterDigit {
+			return true
+		}
+		offset = start + 1
 	}
 	return false
 }

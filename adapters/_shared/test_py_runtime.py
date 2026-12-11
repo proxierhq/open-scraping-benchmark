@@ -3023,6 +3023,15 @@ if __name__ == "__main__":
             ),
             "timeout",
         )
+        # Destination URL path containing ERR_TUNNEL_CONNECTION_FAILED must not turn DNS errors into proxy_error.
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError(
+                    "Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED"
+                )
+            ),
+            "network_error",
+        )
 
     def test_build_scrape_response_normalizes_chromium_neterror_dom_without_affecting_articles(self) -> None:
         from _shared.py_runtime import ScrapeRequest, ScrapeResult, _build_scrape_response
@@ -3051,7 +3060,8 @@ if __name__ == "__main__":
 
         article_html = (
             "<html><head><title>Proxy Errors</title></head><body>"
-            "<p>This site can't be reached. ERR_TUNNEL_CONNECTION_FAILED occurs when CONNECT fails.</p>"
+            '<!-- id="main-frame-error" class="neterror" class="error-code" -->'
+            "<p>This site can't be reached. ERR_PROXY_CONNECTION_FAILED occurs when CONNECT fails.</p>"
             "</body></html>"
         )
         article_payload = _build_scrape_response(
@@ -3064,7 +3074,7 @@ if __name__ == "__main__":
         )
         self.assertEqual(article_payload["error_kind"], "")
         self.assertEqual(article_payload["http_status"], 200)
-        self.assertIn("ERR_TUNNEL_CONNECTION_FAILED", article_payload["visible_text_sample"])
+        self.assertIn("ERR_PROXY_CONNECTION_FAILED", article_payload["visible_text_sample"])
 
     def test_read_rendered_snapshot_preserves_full_inner_text_len(self) -> None:
         import asyncio

@@ -1566,6 +1566,14 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
     ),
     "timeout"
   );
+  assert.equal(
+    classifyErrorKind(
+      new Error(
+        "Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED"
+      )
+    ),
+    "network_error"
+  );
 });
 
 test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing ordinary articles", async () => {
@@ -1583,7 +1591,7 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
       return {
         http_status: 200,
         final_url: req.url,
-        html: "<html><head><title>Docs</title></head><body><p>This site can't be reached. ERR_TUNNEL_CONNECTION_FAILED guide.</p></body></html>",
+        html: '<html><head><title>Docs</title></head><body><!-- id="main-frame-error" class="neterror" class="error-code" --><p>This site can\'t be reached. ERR_PROXY_CONNECTION_FAILED guide.</p></body></html>',
       };
     },
   });
@@ -1607,7 +1615,7 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
     }).then((r) => r.json());
     assert.equal(rDoc.error_kind, "");
     assert.equal(rDoc.http_status, 200);
-    assert.match(rDoc.visible_text_sample, /ERR_TUNNEL_CONNECTION_FAILED/);
+    assert.match(rDoc.visible_text_sample, /ERR_PROXY_CONNECTION_FAILED/);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

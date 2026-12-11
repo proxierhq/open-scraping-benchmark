@@ -429,6 +429,22 @@ def encode_screenshot_webp_b64(
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+_HTML_COMMENT_OR_IGNORED_RE = re.compile(
+    r"<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>",
+    re.IGNORECASE | re.DOTALL,
+)
+_CHROME_NETERROR_BODY_RE = re.compile(
+    r"""<body\b[^>]*\bclass\s*=\s*["'][^"']*\bneterror\b[^"']*["']""",
+    re.IGNORECASE,
+)
+_CHROME_MAIN_FRAME_ERROR_RE = re.compile(
+    r"""<div\b[^>]*\bid\s*=\s*["']main-frame-error["']""",
+    re.IGNORECASE,
+)
+_CHROME_ERROR_CODE_EL_RE = re.compile(
+    r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED)\s*</div>""",
+    re.IGNORECASE,
+)
 _CHROME_PROXY_ERROR_CODES = (
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -461,21 +477,25 @@ def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) ->
 
 
 def _detect_chrome_proxy_error_code(html: str, final_url: str, visible_text: str) -> str:
-    """Detect Chromium's built-in neterror page for proxy/tunnel failures from raw DOM."""
+    """Detect Chromium's built-in neterror page for proxy/tunnel failures from parsed DOM elements."""
     lower_url = (final_url or "").strip().lower()
-    is_chrome_err_url = lower_url.startswith("chrome-error://")
-    lower_html = (html or "").lower()
-    is_chrome_neterror_dom = (
-        'id="main-frame-error"' in lower_html
-        and ('class="neterror"' in lower_html or 'class="error-code"' in lower_html)
-    )
-    if not is_chrome_err_url and not is_chrome_neterror_dom:
+    if lower_url.startswith("chrome-error://"):
+        upper_text = (visible_text or "").upper()
+        for code in _CHROME_PROXY_ERROR_CODES:
+            if code in upper_text:
+                return code
+
+    if not html:
         return ""
-    upper_text = (visible_text or "").upper()
-    upper_html = (html or "").upper()
-    for code in _CHROME_PROXY_ERROR_CODES:
-        if code in upper_text or f">{code}<" in upper_html:
-            return code
+    cleaned_html = _HTML_COMMENT_OR_IGNORED_RE.sub("", html)
+    if not (
+        _CHROME_NETERROR_BODY_RE.search(cleaned_html)
+        and _CHROME_MAIN_FRAME_ERROR_RE.search(cleaned_html)
+    ):
+        return ""
+    match = _CHROME_ERROR_CODE_EL_RE.search(cleaned_html)
+    if match:
+        return match.group(1).upper()
     return ""
 
 
@@ -487,9 +507,9 @@ def classify_error_kind(exc: BaseException) -> str:
     if isinstance(exc, TimeoutError):
         return "timeout"
     combined = _extract_diagnostic_text(exc, strip_urls=False)
-    if "timeout" in combined or "timed out" in combined:
+    if "timeout" in primary_no_urls or "timed out" in primary_no_urls:
         return "timeout"
-    if "proxy" in combined or "407" in combined or "tunnel" in combined:
+    if "proxy" in combined or "407" in primary_no_urls or "tunnel" in primary_no_urls:
         return "proxy_error"
     if any(
         token in combined

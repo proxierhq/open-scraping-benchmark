@@ -444,6 +444,12 @@ export async function encodeScreenshotWebpB64(
 }
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
+const HTML_COMMENT_OR_IGNORED_RE =
+  /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi;
+const CHROME_NETERROR_BODY_RE = /<body\b[^>]*\bclass\s*=\s*["'][^"']*\bneterror\b[^"']*["']/i;
+const CHROME_MAIN_FRAME_ERROR_RE = /<div\b[^>]*\bid\s*=\s*["']main-frame-error["']/i;
+const CHROME_ERROR_CODE_EL_RE =
+  /<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED)\s*<\/div>/i;
 const CHROME_PROXY_ERROR_CODES = [
   "ERR_TUNNEL_CONNECTION_FAILED",
   "ERR_PROXY_CONNECTION_FAILED",
@@ -473,22 +479,26 @@ function extractDiagnosticText(err, { stripUrls = false } = {}) {
 
 function detectChromeProxyErrorCode(html, finalUrl, visibleText) {
   const lowerUrl = String(finalUrl || "").trim().toLowerCase();
-  const isChromeErrUrl = lowerUrl.startsWith("chrome-error://");
-  const lowerHtml = String(html || "").toLowerCase();
-  const isChromeNeterrorDom =
-    lowerHtml.includes('id="main-frame-error"') &&
-    (lowerHtml.includes('class="neterror"') || lowerHtml.includes('class="error-code"'));
-  if (!isChromeErrUrl && !isChromeNeterrorDom) {
-    return "";
-  }
-  const upperText = String(visibleText || "").toUpperCase();
-  const upperHtml = String(html || "").toUpperCase();
-  for (const code of CHROME_PROXY_ERROR_CODES) {
-    if (upperText.includes(code) || upperHtml.includes(`>${code}<`)) {
-      return code;
+  if (lowerUrl.startsWith("chrome-error://")) {
+    const upperText = String(visibleText || "").toUpperCase();
+    for (const code of CHROME_PROXY_ERROR_CODES) {
+      if (upperText.includes(code)) {
+        return code;
+      }
     }
   }
-  return "";
+  if (!html) {
+    return "";
+  }
+  const cleanedHtml = String(html).replace(HTML_COMMENT_OR_IGNORED_RE, "");
+  if (
+    !CHROME_NETERROR_BODY_RE.test(cleanedHtml) ||
+    !CHROME_MAIN_FRAME_ERROR_RE.test(cleanedHtml)
+  ) {
+    return "";
+  }
+  const match = CHROME_ERROR_CODE_EL_RE.exec(cleanedHtml);
+  return match ? match[1].toUpperCase() : "";
 }
 
 export function classifyErrorKind(err) {
@@ -498,10 +508,10 @@ export function classifyErrorKind(err) {
     return "proxy_error";
   }
   const combined = extractDiagnosticText(err, { stripUrls: false });
-  if (combined.includes("timeout") || combined.includes("timed out") || name === "aborterror") {
+  if (primaryNoUrls.includes("timeout") || primaryNoUrls.includes("timed out") || name === "aborterror") {
     return "timeout";
   }
-  if (combined.includes("proxy") || combined.includes("407") || combined.includes("tunnel")) {
+  if (combined.includes("proxy") || primaryNoUrls.includes("407") || primaryNoUrls.includes("tunnel")) {
     return "proxy_error";
   }
   if (
