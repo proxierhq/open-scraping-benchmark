@@ -443,7 +443,7 @@ export async function encodeScreenshotWebpB64(
   }
 }
 
-const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
+const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>]+/gi;
 const CHROME_PROXY_ERROR_CODES = [
   "ERR_TUNNEL_CONNECTION_FAILED",
   "ERR_PROXY_CONNECTION_FAILED",

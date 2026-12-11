@@ -1566,12 +1566,15 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
     ),
     "timeout"
   );
-  for (const pathCode of ["ERR_TUNNEL_CONNECTION_FAILED", "ERR_PROXY_CONNECTION_FAILED"]) {
+  for (const pathUrl of [
+    "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED",
+    "https://docs.example.com/errors/ERR_PROXY_CONNECTION_FAILED",
+    "https://docs.example.com/(draft)/ERR_PROXY_CONNECTION_FAILED",
+    "https://docs.example.com/(draft)/ERR_TUNNEL_CONNECTION_FAILED",
+  ]) {
     assert.equal(
       classifyErrorKind(
-        new Error(
-          `Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/${pathCode}`
-        )
+        new Error(`Page.goto: net::ERR_NAME_NOT_RESOLVED at ${pathUrl}`)
       ),
       "network_error"
     );

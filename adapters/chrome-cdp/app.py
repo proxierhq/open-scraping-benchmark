@@ -524,9 +524,14 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
         html_text = str(snap["html"] or "")
         headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
-        final_url = str(snap["url"] or "")
-        if not final_url or final_url == "about:blank":
-            final_url = str(snap["cdp_url"] or req.url)
+        cdp_url = str(snap.get("cdp_url") or "")
+        cur_url = str(snap["url"] or "")
+        if cdp_url.lower().startswith("chrome-error://"):
+            final_url = cdp_url
+        elif cur_url and cur_url != "about:blank" and not cur_url.lower().startswith("chrome-error://"):
+            final_url = cur_url
+        else:
+            final_url = cdp_url or req.url
 
         has_inner_text = bool(snap["has_inner_text"])
         if has_inner_text:

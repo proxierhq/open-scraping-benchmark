@@ -638,8 +638,14 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
     if not content_type and html_text:
         content_type = "text/html; charset=utf-8"
 
+    cdp_url = str(snap.get("cdp_url") or "")
     cur_url = str(snap.get("url") or "")
-    final_url = cur_url if cur_url and cur_url != "about:blank" else (str(snap.get("cdp_url") or "") or req.url)
+    if cdp_url.lower().startswith("chrome-error://"):
+        final_url = cdp_url
+    elif cur_url and cur_url != "about:blank" and not cur_url.lower().startswith("chrome-error://"):
+        final_url = cur_url
+    else:
+        final_url = cdp_url or req.url
 
     rendered_text_available = bool(snap.get("has_inner_text"))
     if rendered_text_available:

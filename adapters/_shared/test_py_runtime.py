@@ -3023,14 +3023,17 @@ if __name__ == "__main__":
             ),
             "timeout",
         )
-        # Destination URL paths containing ERR_TUNNEL/ERR_PROXY_CONNECTION_FAILED must not
-        # turn DNS errors into proxy_error.
-        for path_code in ("ERR_TUNNEL_CONNECTION_FAILED", "ERR_PROXY_CONNECTION_FAILED"):
+        # Destination URL paths (including parentheses like /(draft)/) containing
+        # ERR_TUNNEL/ERR_PROXY_CONNECTION_FAILED must not turn DNS errors into proxy_error.
+        for path_url in (
+            "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED",
+            "https://docs.example.com/errors/ERR_PROXY_CONNECTION_FAILED",
+            "https://docs.example.com/(draft)/ERR_PROXY_CONNECTION_FAILED",
+            "https://docs.example.com/(draft)/ERR_TUNNEL_CONNECTION_FAILED",
+        ):
             self.assertEqual(
                 classify_error_kind(
-                    RuntimeError(
-                        f"Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/{path_code}"
-                    )
+                    RuntimeError(f"Page.goto: net::ERR_NAME_NOT_RESOLVED at {path_url}")
                 ),
                 "network_error",
             )
@@ -3081,6 +3084,32 @@ if __name__ == "__main__":
             read_rendered_snapshot_sync(SpoofedEvalPage())["url"],
             "https://docs.example.com/chrome-errors",
         )
+
+        # Direct CDP adapters (obscura, chrome-cdp) also ignore spoofed chrome-error:// from JS
+        # and only accept chrome-error:// from trusted cdp_url.
+        from _shared.py_runtime import parse_rendered_snapshot_payload
+        from obscura.app import _build_obscura_scrape_result
+
+        parsed_spoof = parse_rendered_snapshot_payload(
+            {"html": "<html></html>", "innerText": "ERR_TUNNEL_CONNECTION_FAILED", "url": "chrome-error://chromewebdata/"}
+        )
+        self.assertEqual(parsed_spoof["url"], "")
+        obscura_res = _build_obscura_scrape_result(
+            {
+                "status": 200,
+                "url": "chrome-error://chromewebdata/",
+                "cdp_url": "https://docs.example.com/err",
+                "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                "inner_text": "ERR_TUNNEL_CONNECTION_FAILED",
+                "inner_text_len": 28,
+                "has_inner_text": True,
+                "title": "Docs",
+                "headers": {"content-type": "text/html"},
+            },
+            ScrapeRequest(url="https://docs.example.com/err", timeout_ms=5000),
+        )
+        self.assertEqual(obscura_res.final_url, "https://docs.example.com/err")
+        self.assertEqual(obscura_res.http_status, 200)
 
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (

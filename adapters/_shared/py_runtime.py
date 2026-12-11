@@ -428,7 +428,7 @@ def encode_screenshot_webp_b64(
         return ""
 
 
-_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _CHROME_PROXY_ERROR_CODES = (
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -1097,6 +1097,9 @@ def parse_rendered_snapshot_payload(
     title = _WHITESPACE_RE.sub(" ", raw_title).strip()[:MAX_TITLE_CHARS] if isinstance(raw_title, str) else ""
     raw_url = data.get("url")
     url = raw_url.strip() if isinstance(raw_url, str) else ""
+    # Never trust a page-evaluated chrome-error:// URL; only browser-protocol metadata may assert it.
+    if url.lower().startswith("chrome-error://"):
+        url = ""
     return {
         "html": html_text,
         "inner_text": inner_text,
