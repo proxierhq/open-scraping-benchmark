@@ -1147,6 +1147,13 @@ func extractDiagnosticMessage(raw string) string {
 				if unicode.IsSpace(r) || r == '<' || r == '>' {
 					break
 				}
+				if quoted && r == '\\' && j+size < len(lower) {
+					nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
+					if !unicode.IsSpace(nextR) {
+						j += size + nextSize
+						continue
+					}
+				}
 				if quoted && r == '"' {
 					if j+size >= len(lower) {
 						break

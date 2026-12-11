@@ -3046,6 +3046,14 @@ if __name__ == "__main__":
             ),
             "proxy_error",
         )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError(
+                    r'DNS resolution failed for "https://docs.example.com/?ref=\"label\":ERR_TUNNEL_CONNECTION_FAILED"'
+                )
+            ),
+            "network_error",
+        )
 
     def test_build_scrape_response_normalizes_chrome_error_url_without_affecting_http_pages(self) -> None:
         from _shared.py_runtime import (
@@ -3648,6 +3656,59 @@ if __name__ == "__main__":
             )
             self.assertLess(time.monotonic() - t0_zd, 3.0)
             self.assertEqual(stalling_res.http_status, 200)
+
+            # _read_zendriver_snapshot must recompute remaining budget after get_frame_tree()
+            # so combined CDP calls stay bounded by deadline, and must preserve ordinary page.url
+            # when fallback window.location.href evaluation fails after a redirect.
+            class _SlowTreeAndEvalPage:
+                url = "https://redirected.example.com/final"
+                target = types.SimpleNamespace(url="https://redirected.example.com/final")
+
+                async def send(self, _cmd: Any) -> Any:
+                    await _asyncio.sleep(0.35)
+                    return types.SimpleNamespace(frame=types.SimpleNamespace(id_="main-1", url=self.url))
+
+                async def evaluate(self, _expr: str) -> Any:
+                    await _asyncio.sleep(0.35)
+                    return json.dumps({"html": "<html><body>ok</body></html>", "title": "OK", "url": self.url})
+
+                async def get_content(self) -> str:
+                    return "<html><body>ok</body></html>"
+
+            t0_snap = time.monotonic()
+            _asyncio.run(
+                zd_mod._read_zendriver_snapshot(
+                    _SlowTreeAndEvalPage(),
+                    init_cdp_nav_state(),
+                    time.monotonic() + 0.5,
+                )
+            )
+            self.assertLess(time.monotonic() - t0_snap, 0.62)
+
+            class _RedirectFallbackPage:
+                url = "https://redirected.example.com/final"
+                target = types.SimpleNamespace(url="https://redirected.example.com/final")
+
+                async def evaluate(self, _expr: str) -> Any:
+                    raise RuntimeError("eval failed")
+
+                async def get_content(self) -> str:
+                    return "<html><body>redirected</body></html>"
+
+            redir_state = init_cdp_nav_state()
+            redir_state["status"] = 200
+            redir_state["url"] = "https://origin.example.com/start"
+            redir_snap = _asyncio.run(
+                zd_mod._read_zendriver_snapshot(
+                    _RedirectFallbackPage(),
+                    redir_state,
+                    time.monotonic() + 2.0,
+                )
+            )
+            self.assertEqual(
+                select_cdp_final_url(redir_snap["cap_url"], redir_snap["url"], "https://origin.example.com/start"),
+                "https://redirected.example.com/final",
+            )
         finally:
             if prev_zd is None:
                 sys.modules.pop("zendriver", None)

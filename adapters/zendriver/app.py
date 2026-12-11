@@ -136,19 +136,21 @@ async def _read_zendriver_snapshot(
                         pass
 
         parsed: dict[str, Any] | None = None
-        try:
-            raw: Any = await asyncio.wait_for(
-                page.evaluate(RENDERED_SNAPSHOT_CDP_JS),
-                timeout=min(4.0, rem),
-            )
-            parsed = parse_rendered_snapshot_payload(raw)
-        except Exception as exc:
-            if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
-                sleep_s = min(0.25, deadline - time.monotonic())
-                if sleep_s > 0:
-                    await asyncio.sleep(sleep_s)
-                continue
-            parsed = None
+        rem_eval = deadline - time.monotonic()
+        if rem_eval > 0:
+            try:
+                raw: Any = await asyncio.wait_for(
+                    page.evaluate(RENDERED_SNAPSHOT_CDP_JS),
+                    timeout=min(4.0, rem_eval),
+                )
+                parsed = parse_rendered_snapshot_payload(raw)
+            except Exception as exc:
+                if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
+                    sleep_s = min(0.25, deadline - time.monotonic())
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
+                    continue
+                parsed = None
 
         if parsed is None:
             html_val = ""
@@ -185,7 +187,15 @@ async def _read_zendriver_snapshot(
                         if url_val.lower().startswith("chrome-error://"):
                             url_val = ""
                 except Exception:
-                    url_val = ""
+                    fallback_browser_url = str(getattr(page, "url", "") or "").strip()
+                    if fallback_browser_url.lower().startswith("chrome-error://"):
+                        if not captured.get("frame_navigated_seen"):
+                            cap_url_before = fallback_browser_url
+                            status_before = 0
+                            headers_before = {}
+                        url_val = ""
+                    else:
+                        url_val = fallback_browser_url
             parsed = {
                 "html": html_val,
                 "inner_text": "",

@@ -1588,6 +1588,12 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
     ),
     "proxy_error"
   );
+  assert.equal(
+    classifyErrorKind(
+      new Error('DNS resolution failed for "https://docs.example.com/?ref=\\"label\\":ERR_TUNNEL_CONNECTION_FAILED"')
+    ),
+    "network_error"
+  );
 });
 
 test("readRenderedSnapshot uses trusted page.url for chrome-error:// and ignores spoofed page-JS URLs", async () => {
