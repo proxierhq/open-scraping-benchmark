@@ -1139,8 +1139,17 @@ func extractDiagnosticMessage(raw string) string {
 			j := i
 			for j < len(lower) {
 				r, size := utf8.DecodeRuneInString(lower[j:])
-				if unicode.IsSpace(r) || r == '"' || r == '<' || r == '>' {
+				if unicode.IsSpace(r) || r == '<' || r == '>' {
 					break
+				}
+				if r == '"' {
+					if j+size >= len(lower) {
+						break
+					}
+					next, _ := utf8.DecodeRuneInString(lower[j+size:])
+					if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' {
+						break
+					}
 				}
 				j += size
 			}
@@ -1166,7 +1175,7 @@ func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
 	if !strings.HasPrefix(lowerFinalURL, "chrome-error://") {
 		return ""
 	}
-	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, 1000)
+	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, len(resp.VisibleTextSample))
 	// Strip reflected http(s):// destination URLs, reject quote/path/host-adjacent tokens,
 	// and inspect ONLY the final standalone ERR_* token (Chromium's dedicated error code
 	// rendered at the end of chrome-error:// pages) so non-proxy errors like

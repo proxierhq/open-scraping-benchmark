@@ -2811,6 +2811,7 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		{name: "transient timeout with proxy hostname ending in status:403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy connection timeout at proxy-status:403"}, want: true},
 		{name: "call-log URL containing tunnel error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal\nCall log:\n  - navigating to \"https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED\""}, want: false},
 		{name: "apostrophe URL containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal at https://docs.example.com/guide's/ERR_TUNNEL_CONNECTION_FAILED"}, want: false},
+		{name: "quoted path URL containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: `Error: custom policy refusal at https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED"`}, want: false},
 		{name: "unicode URL path containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal at https://docs.example.com/à/ERR_TUNNEL_CONNECTION_FAILED"}, want: false},
 		{name: "em space separating URL from real proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "https://docs.example.com/\u2003ERR_TUNNEL_CONNECTION_FAILED"}, want: true},
 		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
@@ -2846,6 +2847,12 @@ func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
 				status: 200,
 				text:   "No internet There is something wrong with the proxy server, or the address is incorrect. ERR_PROXY_CONNECTION_FAILED",
 				code:   "ERR_PROXY_CONNECTION_FAILED",
+			},
+			{
+				name:   "ERR_TUNNEL_CONNECTION_FAILED after 1200-char reflected URL path",
+				status: 0,
+				text:   "This site can't be reached. The webpage at https://dest.example.net/" + strings.Repeat("a", 1200) + " might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
+				code:   "ERR_TUNNEL_CONNECTION_FAILED",
 			},
 		} {
 			chromeErr := adapter.ScrapeResponse{
