@@ -1016,6 +1016,9 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 	isDigit := func(ch byte) bool {
 		return ch >= '0' && ch <= '9'
 	}
+	isIdentOrHostChar := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
+	}
 	for offset := 0; offset < len(s); {
 		idx := strings.Index(s[offset:], "403")
 		if idx == -1 {
@@ -1048,7 +1051,7 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 			} {
 				if strings.HasSuffix(prefix, p) {
 					prevIdx := len(prefix) - len(p) - 1
-					if prevIdx < 0 || !isHex(prefix[prevIdx]) {
+					if prevIdx < 0 || !isIdentOrHostChar(prefix[prevIdx]) {
 						return true
 					}
 				}

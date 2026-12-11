@@ -2800,6 +2800,7 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		{name: "http.client tunnel connection failed 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Tunnel connection failed: 403"}, want: false},
 		{name: "transient 502 with 403 inside port number", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp 10.0.0.1:14032: 502 Bad Gateway"}, want: true},
 		{name: "transient connection refused with 403 IPv6 segment", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp: dial tcp [2001:db8:403::1]:8080: connect: connection refused"}, want: true},
+		{name: "transient timeout with proxy hostname ending in status:403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy connection timeout at proxy-status:403"}, want: true},
 		{name: "call-log URL containing tunnel error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal\nCall log:\n  - navigating to \"https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED\""}, want: false},
 		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
 		{name: "proxy_auth error kind", resp: adapter.ScrapeResponse{ErrorKind: "proxy_auth", ErrorMessage: "proxy credentials rejected"}, want: false},

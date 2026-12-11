@@ -523,7 +523,7 @@ function scanChromeNeterrorHtml(html) {
       continue;
     }
 
-    // Start or end tag
+    // Start or end tag (HTML tag name starts with ASCII alpha and ends at ASCII whitespace, '/', or '>')
     let p = lt + 1;
     let isClosing = false;
     if (src[p] === "/") {
@@ -531,8 +531,11 @@ function scanChromeNeterrorHtml(html) {
       p++;
     }
     const nameStart = p;
-    while (p < n && /[A-Za-z0-9:-]/.test(src[p])) {
+    if (p < n && /[A-Za-z]/.test(src[p])) {
       p++;
+      while (p < n && !isAsciiWs(src[p]) && src[p] !== "/" && src[p] !== ">") {
+        p++;
+      }
     }
     const tagName = src.slice(nameStart, p).toLowerCase();
     if (!tagName) {
@@ -549,11 +552,16 @@ function scanChromeNeterrorHtml(html) {
         p++;
         break;
       }
-      if (src[p] === "/" && src[p + 1] === ">") {
-        selfClosing = true;
-        p += 2;
-        break;
+      if (src[p] === "/") {
+        if (src[p + 1] === ">") {
+          selfClosing = true;
+          p += 2;
+          break;
+        }
+        p++;
+        continue;
       }
+      const loopStart = p;
       const attrStart = p;
       while (p < n && !isAsciiWs(src[p]) && src[p] !== "=" && src[p] !== ">" && src[p] !== "/") {
         p++;
@@ -583,6 +591,9 @@ function scanChromeNeterrorHtml(html) {
       }
       if (attrName && !(attrName in attrs)) {
         attrs[attrName] = attrVal;
+      }
+      if (p === loopStart) {
+        p++;
       }
     }
     i = p;

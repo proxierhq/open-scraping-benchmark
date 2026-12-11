@@ -1623,6 +1623,20 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
           html: '<html><body class="docs-neterror"><div id="main-frame-error"><div class="docs-error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
         };
       }
+      if (req.url.includes("malformed-slash")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body class="docs" / data-x="1"><div / id="x">ERR_PROXY_CONNECTION_FAILED</div></body></html>',
+        };
+      }
+      if (req.url.includes("dotted-tag")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body class="neterror"><div.example-widget id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div.example-widget></body></html>',
+        };
+      }
       return {
         http_status: 200,
         final_url: req.url,
@@ -1645,7 +1659,7 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
       assert.equal(rErr.visible_text_sample, "");
     }
 
-    for (const pathSuffix of ["docs", "data-attr", "hyphen-class", "quoted-gt-decoy", "nbsp-class"]) {
+    for (const pathSuffix of ["docs", "data-attr", "hyphen-class", "quoted-gt-decoy", "nbsp-class", "malformed-slash", "dotted-tag"]) {
       const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
         method: "POST",
         headers: { "content-type": "application/json" },
