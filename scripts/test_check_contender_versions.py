@@ -68,10 +68,17 @@ class TestVersionChecker(unittest.TestCase):
             extract_pypi_license({"license_expression": None, "license": "BSD-3-Clause"}),
             "BSD-3-Clause",
         )
-        # 2b. license full text (BSD-3-Clause and AGPL-3.0)
+        # 2b. license full text (canonical BSD-3-Clause and AGPL-3.0)
+        bsd3_full = (
+            "BSD 3-Clause License\n\n"
+            "Copyright (c) Example\n"
+            "Redistribution and use in source and binary forms, with or without modification, are permitted.\n"
+            "Neither the name of the copyright holder nor the names of its contributors may be used to endorse.\n"
+            "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\"."
+        )
         self.assertEqual(
             extract_pypi_license({
-                "license": "BSD 3-Clause License\n\nCopyright (c) Example\nRedistribution and use...",
+                "license": bsd3_full,
                 "classifiers": ["License :: OSI Approved :: BSD License"],
             }),
             "BSD-3-Clause",
@@ -429,6 +436,10 @@ class TestVersionChecker(unittest.TestCase):
                         "license": {"spdx_id": "NOASSERTION"},
                         "html_url": "https://github.com/h4ckf0r0day/obscura/blob/v0.3.0/LICENSE",
                     }
+                if url == "https://api.github.com/repos/lexiforest/curl_cffi/license?ref=v0.18.0":
+                    return {"html_url": "https://github.com/lexiforest/curl_cffi/blob/v0.18.0/LICENSE"}
+                if url == "https://api.github.com/repos/microsoft/playwright/license?ref=v1.67.0":
+                    return {"html_url": "https://github.com/microsoft/playwright/blob/v1.67.0/LICENSE"}
                 if "pypi.org/" in url:
                     return {"releases": {}}
                 if "registry.npmjs.org/" in url:
@@ -450,11 +461,11 @@ class TestVersionChecker(unittest.TestCase):
 
             self.assertEqual(holds_by_slug["curl-cffi"].old_license, "MIT")
             self.assertEqual(holds_by_slug["curl-cffi"].new_license, "LicenseRef-PolyForm-Noncommercial-1.0.0")
-            self.assertEqual(holds_by_slug["curl-cffi"].license_url, "https://github.com/lexiforest/curl_cffi/blob/main/LICENSE")
+            self.assertEqual(holds_by_slug["curl-cffi"].license_url, "https://github.com/lexiforest/curl_cffi/blob/v0.18.0/LICENSE")
 
             self.assertEqual(holds_by_slug["playwright"].old_license, "Apache-2.0")
             self.assertEqual(holds_by_slug["playwright"].new_license, "unreadable")
-            self.assertEqual(holds_by_slug["playwright"].license_url, "https://github.com/microsoft/playwright/blob/main/LICENSE")
+            self.assertEqual(holds_by_slug["playwright"].license_url, "https://github.com/microsoft/playwright/blob/v1.67.0/LICENSE")
 
             self.assertEqual(holds_by_slug["wreq"].old_license, "Apache-2.0")
             self.assertEqual(holds_by_slug["wreq"].new_license, "BSL-1.1")
@@ -521,6 +532,10 @@ class TestVersionChecker(unittest.TestCase):
                             "project_urls": {"Repository": "https://github.com/example/unclecode-litellm"},
                         }
                     }
+                if url == "https://api.github.com/repos/example/unclecode-litellm/license?ref=v1.82.0":
+                    return {
+                        "html_url": "https://github.com/example/unclecode-litellm/blob/v1.82.0/LICENSE.md"
+                    }
 
                 # clearcote: top-level stays BSD-3-Clause, exact dep bumps with SAME MIT license -> ALLOW!
                 if url == "https://pypi.org/pypi/clearcote/json":
@@ -570,7 +585,7 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(hold.dependency, "unclecode-litellm==1.82.0")
             self.assertEqual(hold.old_license, "MIT")
             self.assertEqual(hold.new_license, "LicenseRef-PolyForm-Noncommercial-1.0.0")
-            self.assertEqual(hold.license_url, "https://github.com/example/unclecode-litellm/blob/main/LICENSE")
+            self.assertEqual(hold.license_url, "https://github.com/example/unclecode-litellm/blob/v1.82.0/LICENSE.md")
 
             # crawl4ai pin must be untouched; clearcote bumped
             self.assertEqual((tmp_root / "adapters/crawl4ai/requirements.txt").read_text(), orig_crawl4ai)
@@ -590,6 +605,137 @@ class TestVersionChecker(unittest.TestCase):
             )
             self.assertTrue(changed)
             self.assertEqual(req.read_text(encoding="utf-8"), "camoufox[geoip]==0.3.0\nPillow>=11.0,<13.0\n")
+
+    def test_pep508_compound_specifier_and_or_marker_hold_on_dep_license_change(self) -> None:
+        from scripts.check_contender_versions import extract_pypi_exact_deps
+
+        deps = extract_pypi_exact_deps(
+            [
+                "helper-a==2.0,>=1.0",
+                'helper-b==3.0; sys_platform == "win32" or python_version >= "3.12"',
+                'helper-c==4.0; sys_platform == "win32" and python_version >= "3.12"',
+                'helper-d==5.0; extra == "dev"',
+            ],
+            active_extras=set(),
+        )
+        self.assertEqual(deps, [("helper-a", "2.0"), ("helper-b", "3.0")])
+
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
+            shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
+
+            def fake_fetch(url: str, _headers: dict[str, str] | None = None):
+                if url == "https://pypi.org/pypi/crawl4ai/json":
+                    return {"releases": {"0.9.7": [{"upload_time_iso_8601": "2026-12-08T00:00:00Z", "yanked": False}]}}
+                if url == "https://pypi.org/pypi/crawl4ai/0.9.7/json":
+                    return {
+                        "info": {
+                            "license_expression": "Apache-2.0",
+                            "requires_dist": [
+                                'helper==2.0,>=1.0; sys_platform == "win32" or python_version >= "3.12"',
+                            ],
+                        }
+                    }
+                if url == "https://pypi.org/pypi/crawl4ai/0.9.6/json":
+                    return {
+                        "info": {
+                            "license_expression": "Apache-2.0",
+                            "requires_dist": ["helper==1.0"],
+                        }
+                    }
+                if url == "https://pypi.org/pypi/helper/1.0/json":
+                    return {"info": {"license_expression": "MIT"}}
+                if url == "https://pypi.org/pypi/helper/2.0/json":
+                    return {"info": {"license_expression": "LicenseRef-PolyForm-Noncommercial-1.0.0"}}
+                if "pypi.org/" in url:
+                    return {"releases": {}}
+                if "registry.npmjs.org/" in url:
+                    return {"versions": {}, "time": {}}
+                if "crates.io/" in url:
+                    return {"versions": []}
+                return []
+
+            res = check_all_contenders(tmp_root, now=now, cooldown_hours=24, apply=False, fetch_json=fake_fetch)
+            self.assertEqual([b.slug for b in res.bumps], [])
+            self.assertEqual([h.slug for h in res.license_holds], ["crawl4ai"])
+            self.assertEqual(res.license_holds[0].dependency, "helper==2.0")
+
+    def test_unreadable_current_pypi_release_holds_instead_of_bypassing_dep_baseline(self) -> None:
+        import urllib.error
+
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
+            shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
+
+            def fake_fetch(url: str, _headers: dict[str, str] | None = None):
+                if url == "https://pypi.org/pypi/clearcote/json":
+                    return {"releases": {"0.74.0": [{"upload_time_iso_8601": "2026-12-08T00:00:00Z", "yanked": False}]}}
+                if url == "https://pypi.org/pypi/clearcote/0.74.0/json":
+                    return {
+                        "info": {
+                            "license_expression": "BSD-3-Clause",
+                            "requires_dist": ["dep-x==2.0"],
+                        }
+                    }
+                if url == "https://pypi.org/pypi/clearcote/0.73.0/json":
+                    raise urllib.error.URLError("upstream timeout")
+                if url == "https://pypi.org/pypi/dep-x/2.0/json":
+                    return {"info": {"license_expression": "BSD-3-Clause"}}
+                if "pypi.org/" in url:
+                    return {"releases": {}}
+                if "registry.npmjs.org/" in url:
+                    return {"versions": {}, "time": {}}
+                if "crates.io/" in url:
+                    return {"versions": []}
+                return []
+
+            res = check_all_contenders(tmp_root, now=now, cooldown_hours=24, apply=False, fetch_json=fake_fetch)
+            self.assertEqual([b.slug for b in res.bumps], [])
+            self.assertEqual([h.slug for h in res.license_holds], ["clearcote"])
+            self.assertEqual(res.license_holds[0].old_license, "unreadable")
+
+    def test_modified_mit_full_text_license_with_noncommercial_rider_holds(self) -> None:
+        from scripts.check_contender_versions import extract_pypi_license
+
+        modified_mit = (
+            "MIT License\n\n"
+            "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+            "of this software, subject to the following additional restriction:\n"
+            "Noncommercial use only. Commercial use requires a paid license.\n"
+            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND.\n"
+        )
+        self.assertIsNone(extract_pypi_license({"license": modified_mit}))
+
+    def test_license_url_resolves_github_revision_or_falls_back_to_pypi_without_404_guess(self) -> None:
+        from scripts.check_contender_versions import resolve_pypi_license_url
+
+        def fake_fetch_tag(url: str, _headers: dict[str, str] | None = None):
+            if url == "https://api.github.com/repos/scrapy/scrapy/license?ref=2.20.0":
+                return {"html_url": "https://github.com/scrapy/scrapy/blob/2.20.0/LICENSE"}
+            raise ValueError("not found")
+
+        resolved = resolve_pypi_license_url(
+            "Scrapy",
+            "2.20.0",
+            {"project_urls": {"Source": "https://github.com/scrapy/scrapy"}},
+            fetch_json=fake_fetch_tag,
+        )
+        self.assertEqual(resolved, "https://github.com/scrapy/scrapy/blob/2.20.0/LICENSE")
+
+        def fake_fetch_missing(_url: str, _headers: dict[str, str] | None = None):
+            raise ValueError("404")
+
+        fallback = resolve_pypi_license_url(
+            "Scrapy",
+            "2.20.0",
+            {"project_urls": {"Source": "https://github.com/scrapy/scrapy"}},
+            fetch_json=fake_fetch_missing,
+        )
+        self.assertEqual(fallback, "https://pypi.org/project/Scrapy/2.20.0/")
 
 
 if __name__ == "__main__":
