@@ -2446,3 +2446,74 @@ func TestMigration0014PinInvisiblePlaywright0620(t *testing.T) {
 		t.Errorf("invisible-playwright updated_at changed on rerun: before=%v after=%v", updatedBefore, updatedAfter)
 	}
 }
+
+func TestClaimNextJobForTypesIntegration(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+
+	if _, err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	store := db.NewStore(pool)
+
+	dailyRun, err := store.CreateRun(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun(daily): %v", err)
+	}
+	liveURL := "https://example.org"
+	liveHost := "example.org"
+	liveRun, err := store.CreateRun(ctx, db.Run{
+		RunType:        "live",
+		Status:         "queued",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+		TargetURL:      &liveURL,
+		NormalizedHost: &liveHost,
+	})
+	if err != nil {
+		t.Fatalf("CreateRun(live): %v", err)
+	}
+
+	if _, err := store.EnqueueJob(ctx, "daily", dailyRun.ID, nil, 3); err != nil {
+		t.Fatalf("EnqueueJob(daily): %v", err)
+	}
+	if _, err := store.EnqueueJob(ctx, "live", liveRun.ID, nil, 3); err != nil {
+		t.Fatalf("EnqueueJob(live): %v", err)
+	}
+
+	// Reject unsupported job type filters.
+	if _, err := store.ClaimNextJobForTypes(ctx, "worker-bad", 30*time.Second, []string{"bogus"}); !errors.Is(err, db.ErrInvalidInput) {
+		t.Fatalf("ClaimNextJobForTypes(bogus) err = %v, want ErrInvalidInput", err)
+	}
+
+	// Daily worker claims daily job; live worker concurrently claims live job.
+	dailyJob, err := store.ClaimNextJobForTypes(ctx, "daily-worker", 30*time.Second, []string{"daily", "snapshot"})
+	if err != nil || dailyJob == nil || dailyJob.JobType != "daily" {
+		t.Fatalf("ClaimNextJobForTypes(daily) = (%+v, %v), want daily job", dailyJob, err)
+	}
+	liveJob, err := store.ClaimNextJobForTypes(ctx, "live-worker", 30*time.Second, []string{"live"})
+	if err != nil || liveJob == nil || liveJob.JobType != "live" {
+		t.Fatalf("ClaimNextJobForTypes(live) = (%+v, %v), want live job", liveJob, err)
+	}
+
+	// No additional live or daily jobs remain claimable.
+	if none, err := store.ClaimNextJobForTypes(ctx, "live-worker-2", 30*time.Second, []string{"live"}); err != nil || none != nil {
+		t.Fatalf("second ClaimNextJobForTypes(live) = (%+v, %v), want (nil, nil)", none, err)
+	}
+	if none, err := store.ClaimNextJobForTypes(ctx, "daily-worker-2", 30*time.Second, []string{"daily", "snapshot"}); err != nil || none != nil {
+		t.Fatalf("second ClaimNextJobForTypes(daily) = (%+v, %v), want (nil, nil)", none, err)
+	}
+}

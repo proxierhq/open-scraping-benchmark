@@ -26,7 +26,15 @@ type JobQueueStore interface {
 	FailJob(ctx context.Context, jobID int64, claimToken, errMsg string) (*db.Job, error)
 }
 
+// TypedJobQueueStore is optionally implemented by stores that support claiming
+// jobs filtered to a specific set of job_type values (e.g., dedicated live-test
+// vs daily/snapshot workers).
+type TypedJobQueueStore interface {
+	ClaimNextJobForTypes(ctx context.Context, workerID string, leaseDuration time.Duration, jobTypes []string) (*db.Job, error)
+}
+
 var _ JobQueueStore = (*db.Store)(nil)
+var _ TypedJobQueueStore = (*db.Store)(nil)
 
 // RunExecutor executes a claimed benchmark run by ID.
 type RunExecutor interface {
@@ -45,6 +53,7 @@ type WorkerOptions struct {
 	SnapshotExecutor  SnapshotExecutor
 	Events            *EventHub
 	WorkerID          string
+	JobTypes          []string
 	PollInterval      time.Duration
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
@@ -61,6 +70,7 @@ type Worker struct {
 	snapshotExecutor  SnapshotExecutor
 	events            *EventHub
 	workerID          string
+	jobTypes          []string
 	pollInterval      time.Duration
 	leaseDuration     time.Duration
 	heartbeatInterval time.Duration
@@ -111,12 +121,28 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 		}
 	}
 
+	var jobTypes []string
+	if len(opts.JobTypes) > 0 {
+		if _, ok := opts.Store.(TypedJobQueueStore); !ok {
+			return nil, errors.New("runner worker: store does not support typed job claiming")
+		}
+		jobTypes = make([]string, 0, len(opts.JobTypes))
+		for _, jt := range opts.JobTypes {
+			trimmed := strings.TrimSpace(jt)
+			if trimmed == "" {
+				return nil, errors.New("runner worker: job_types must not contain empty values")
+			}
+			jobTypes = append(jobTypes, trimmed)
+		}
+	}
+
 	return &Worker{
 		store:             opts.Store,
 		executor:          opts.Executor,
 		snapshotExecutor:  snapExec,
 		events:            opts.Events,
 		workerID:          workerID,
+		jobTypes:          jobTypes,
 		pollInterval:      pollInterval,
 		leaseDuration:     leaseDuration,
 		heartbeatInterval: heartbeatInterval,
@@ -129,7 +155,15 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 // It returns (true, nil) when a job was processed (whether it succeeded or failed cleanly),
 // (false, nil) when no job was available, or an error if queue polling itself failed.
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	job, err := w.store.ClaimNextJob(ctx, w.workerID, w.leaseDuration)
+	var (
+		job *db.Job
+		err error
+	)
+	if len(w.jobTypes) > 0 {
+		job, err = w.store.(TypedJobQueueStore).ClaimNextJobForTypes(ctx, w.workerID, w.leaseDuration, w.jobTypes)
+	} else {
+		job, err = w.store.ClaimNextJob(ctx, w.workerID, w.leaseDuration)
+	}
 	if err != nil {
 		return false, err
 	}

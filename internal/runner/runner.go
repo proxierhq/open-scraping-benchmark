@@ -137,6 +137,7 @@ type Runner struct {
 	attemptTimeoutMS  int
 	maxProxyRetries   int
 	proxyRetryDelay   time.Duration
+	contenderGates    *contenderGateMap
 	now               func() time.Time
 	logger            *log.Logger
 }
@@ -206,6 +207,7 @@ func New(opts Options) (*Runner, error) {
 		attemptTimeoutMS:  timeoutMS,
 		maxProxyRetries:   maxProxyRetries,
 		proxyRetryDelay:   proxyRetryDelay,
+		contenderGates:    newContenderGateMap(),
 		now:               nowFn,
 		logger:            opts.Logger,
 	}, nil
@@ -753,7 +755,7 @@ func (r *Runner) executeAttempt(
 			}
 		}
 		var err error
-		resp, elapsedMS, upstreamProxyURL, adapterProxyURL, err = r.invokeAttemptOnce(ctx, contender, baseURL, target, dispatchURL)
+		resp, elapsedMS, upstreamProxyURL, adapterProxyURL, err = r.invokeAttemptOnce(ctx, contender, baseURL, target, dispatchURL, run.RunType == "live")
 		if err != nil {
 			return nil, false, err
 		}
@@ -1342,7 +1344,16 @@ func (r *Runner) invokeAttemptOnce(
 	baseURL string,
 	target runTarget,
 	dispatchURL string,
+	highPriority bool,
 ) (*adapter.ScrapeResponse, int, string, string, error) {
+	if r.contenderGates != nil {
+		releaseSlot, err := r.contenderGates.Acquire(ctx, contender.Slug, highPriority)
+		if err != nil {
+			return nil, 0, "", "", err
+		}
+		defer releaseSlot()
+	}
+
 	var upstreamProxyURL string
 	if r.proxySessions != nil {
 		var err error
