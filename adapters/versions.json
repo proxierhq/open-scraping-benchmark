@@ -112,7 +112,9 @@
     "slug": "invisible-playwright",
     "source": "pypi",
     "package": "invisible-playwright",
-    "frozen": false,
+    "frozen": true,
+    "frozen_version": "0.62.0",
+    "frozen_reason": "Last MIT release; 0.63.1+ is PolyForm Noncommercial.",
     "updates": [
       { "type": "requirements_pin", "file": "adapters/invisible-playwright/requirements.txt", "package": "invisible-playwright" }
     ]

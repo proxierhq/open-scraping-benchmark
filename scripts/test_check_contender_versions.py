@@ -170,7 +170,7 @@ class TestVersionChecker(unittest.TestCase):
         assert cand is not None
         self.assertEqual(cand.version, "158.0.8127.88")
 
-    def test_versions_manifest_covers_all_20_seeds_and_freezes_cloakbrowser(self) -> None:
+    def test_versions_manifest_covers_all_20_seeds_and_freezes_pinned_contenders(self) -> None:
         seeds = json.loads((REPO_ROOT / "seeds" / "contenders.json").read_text(encoding="utf-8"))
         manifest = json.loads((REPO_ROOT / "adapters" / "versions.json").read_text(encoding="utf-8"))
 
@@ -179,8 +179,11 @@ class TestVersionChecker(unittest.TestCase):
         self.assertEqual(seed_slugs, set(manifest_by_slug.keys()))
         self.assertTrue(manifest_by_slug["cloakbrowser"]["frozen"])
         self.assertEqual(manifest_by_slug["cloakbrowser"]["frozen_version"], "0.6.5")
+        self.assertTrue(manifest_by_slug["invisible-playwright"]["frozen"])
+        self.assertEqual(manifest_by_slug["invisible-playwright"]["frozen_version"], "0.62.0")
+        self.assertIn("PolyForm", manifest_by_slug["invisible-playwright"]["frozen_reason"])
 
-    def test_apply_updates_never_touches_frozen_cloakbrowser_and_updates_files_cleanly(self) -> None:
+    def test_apply_updates_never_touches_frozen_contenders_and_updates_files_cleanly(self) -> None:
         now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
@@ -190,6 +193,8 @@ class TestVersionChecker(unittest.TestCase):
             def fake_fetch(url: str, _headers: dict[str, str] | None = None):
                 if "pypi.org/pypi/cloakbrowser/" in url:
                     raise AssertionError("frozen cloakbrowser must never be queried or bumped")
+                if "pypi.org/pypi/invisible-playwright/" in url:
+                    raise AssertionError("frozen invisible-playwright must never be queried or bumped")
                 if "pypi.org/pypi/curl-cffi/" in url:
                     return {
                         "releases": {
@@ -256,11 +261,15 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(bumped_map["firecrawl"], "2.12.0")
             self.assertEqual(bumped_map["chrome-cdp"], "159.0.8200.50")
             self.assertNotIn("cloakbrowser", bumped_map)
+            self.assertNotIn("invisible-playwright", bumped_map)
 
-            # Verify exact file edits & CloakBrowser freeze preservation.
+            # Verify exact file edits & frozen contender preservation.
             self.assertIn("curl-cffi==0.18.0", (tmp_root / "adapters/curl-cffi/requirements.txt").read_text())
             self.assertIn('wreq = { version = "=0.16.6",', (tmp_root / "adapters/wreq/Cargo.toml").read_text())
             self.assertIn("cloakbrowser==0.6.5", (tmp_root / "adapters/cloakbrowser/requirements.txt").read_text())
+            ip_reqs = (tmp_root / "adapters/invisible-playwright/requirements.txt").read_text()
+            self.assertIn("invisible-playwright==0.62.0", ip_reqs)
+            self.assertIn("invisible-core==72.86.0", ip_reqs)
             pw_pkg = json.loads((tmp_root / "adapters/playwright/package.json").read_text())
             cj_pkg = json.loads((tmp_root / "adapters/crawlee-js/package.json").read_text())
             self.assertEqual(pw_pkg["dependencies"]["playwright"], "1.67.0")
