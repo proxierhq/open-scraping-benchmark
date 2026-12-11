@@ -428,7 +428,7 @@ def encode_screenshot_webp_b64(
         return ""
 
 
-_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_URL_RE = re.compile(r'https?://[^\s"<>]+', re.IGNORECASE)
 _CHROME_PROXY_ERROR_CODES = (
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",

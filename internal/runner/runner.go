@@ -1093,7 +1093,7 @@ func extractDiagnosticMessage(raw string) string {
 	for i := 0; i < len(lower); {
 		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
 			j := i
-			for j < len(lower) && !unicode.IsSpace(rune(lower[j])) && lower[j] != '"' && lower[j] != '\'' && lower[j] != '<' && lower[j] != '>' {
+			for j < len(lower) && !unicode.IsSpace(rune(lower[j])) && lower[j] != '"' && lower[j] != '<' && lower[j] != '>' {
 				j++
 			}
 			i = j

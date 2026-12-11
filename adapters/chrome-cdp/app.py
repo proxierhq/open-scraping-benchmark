@@ -143,6 +143,19 @@ class _CDPSession:
                 if resp.get("url"):
                     self.final_url = str(resp["url"])
                 self.nav_seq += 1
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if not frame.get("parentId"):
+                frame_id = str(frame.get("id") or "")
+                if frame_id and not self.main_frame_id:
+                    self.main_frame_id = frame_id
+                if not self.main_frame_id or not frame_id or frame_id == self.main_frame_id:
+                    nav_url = str(frame.get("url") or "").strip()
+                    if nav_url.lower().startswith("chrome-error://"):
+                        self.final_url = nav_url
+                        self.main_status = 0
+                        self.main_headers = {}
+                        self.nav_seq += 1
         elif method == "Page.domContentEventFired":
             self.dom_ready_fired = True
         elif method == "Page.loadEventFired":
@@ -275,7 +288,9 @@ def _read_cdp_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
                         {"expression": "window.location.href", "returnByValue": True},
                         timeout_sec=min(5.0, rem_url),
                     )
-                    url_val = str((url_res.get("result") or {}).get("value") or "")
+                    url_val = str((url_res.get("result") or {}).get("value") or "").strip()
+                    if url_val.lower().startswith("chrome-error://"):
+                        url_val = ""
                 except Exception:
                     url_val = ""
             title_val = ""
@@ -524,8 +539,8 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
         html_text = str(snap["html"] or "")
         headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
-        cdp_url = str(snap.get("cdp_url") or "")
-        cur_url = str(snap["url"] or "")
+        cdp_url = str(snap.get("cdp_url") or "").strip()
+        cur_url = str(snap["url"] or "").strip()
         if cdp_url.lower().startswith("chrome-error://"):
             final_url = cdp_url
         elif cur_url and cur_url != "about:blank" and not cur_url.lower().startswith("chrome-error://"):

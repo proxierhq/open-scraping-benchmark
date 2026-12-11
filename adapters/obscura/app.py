@@ -607,13 +607,16 @@ def _read_obscura_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
                 {"expression": "window.location.href || ''", "returnByValue": True},
                 deadline=min(deadline, time.monotonic() + 4.0),
             )
+            fallback_url = str((url_r.get("result") or {}).get("value") or "").strip()
+            if fallback_url.lower().startswith("chrome-error://"):
+                fallback_url = ""
             parsed = {
                 "html": str((html_r.get("result") or {}).get("value") or ""),
                 "inner_text": "",
                 "inner_text_len": 0,
                 "has_inner_text": False,
                 "title": str((title_r.get("result") or {}).get("value") or ""),
-                "url": str((url_r.get("result") or {}).get("value") or ""),
+                "url": fallback_url,
             }
 
         nav_seq_after = int(getattr(cdp, "nav_seq", 0) or 0)
@@ -638,8 +641,8 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
     if not content_type and html_text:
         content_type = "text/html; charset=utf-8"
 
-    cdp_url = str(snap.get("cdp_url") or "")
-    cur_url = str(snap.get("url") or "")
+    cdp_url = str(snap.get("cdp_url") or "").strip()
+    cur_url = str(snap.get("url") or "").strip()
     if cdp_url.lower().startswith("chrome-error://"):
         final_url = cdp_url
     elif cur_url and cur_url != "about:blank" and not cur_url.lower().startswith("chrome-error://"):

@@ -3030,6 +3030,7 @@ if __name__ == "__main__":
             "https://docs.example.com/errors/ERR_PROXY_CONNECTION_FAILED",
             "https://docs.example.com/(draft)/ERR_PROXY_CONNECTION_FAILED",
             "https://docs.example.com/(draft)/ERR_TUNNEL_CONNECTION_FAILED",
+            "https://docs.example.com/guide's/ERR_PROXY_CONNECTION_FAILED",
         ):
             self.assertEqual(
                 classify_error_kind(
@@ -3097,7 +3098,7 @@ if __name__ == "__main__":
         obscura_res = _build_obscura_scrape_result(
             {
                 "status": 200,
-                "url": "chrome-error://chromewebdata/",
+                "url": "  chrome-error://chromewebdata/",
                 "cdp_url": "https://docs.example.com/err",
                 "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
                 "inner_text": "ERR_TUNNEL_CONNECTION_FAILED",
@@ -3110,6 +3111,53 @@ if __name__ == "__main__":
         )
         self.assertEqual(obscura_res.final_url, "https://docs.example.com/err")
         self.assertEqual(obscura_res.http_status, 200)
+
+        # Chrome CDP tracks trusted main-frame Page.frameNavigated chrome-error:// commits
+        # and strips whitespace-prefixed evaluated chrome-error:// URLs on fallback reads.
+        import importlib.util
+        import pathlib
+        import types
+
+        cdp_path = pathlib.Path(__file__).resolve().parents[1] / "chrome-cdp" / "app.py"
+        prev_ws = sys.modules.get("websocket")
+        fake_ws = types.ModuleType("websocket")
+        fake_ws.WebSocketTimeoutException = TimeoutError
+        sys.modules["websocket"] = fake_ws
+        try:
+            spec = importlib.util.spec_from_file_location("chrome_cdp_app_r10", cdp_path)
+            cdp_mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(cdp_mod)
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("websocket", None)
+            else:
+                sys.modules["websocket"] = prev_ws
+
+        class _DummyWS:
+            def send(self, _data: str) -> None:
+                pass
+
+        sess = cdp_mod._CDPSession(_DummyWS())
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "response": {"status": 200, "url": "https://dest.example.net/", "headers": {}},
+                },
+            }
+        )
+        self.assertEqual(sess.main_status, 200)
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {"frame": {"id": "main-1", "url": "chrome-error://chromewebdata/"}},
+            }
+        )
+        self.assertEqual(sess.final_url, "chrome-error://chromewebdata/")
+        self.assertEqual(sess.main_status, 0)
 
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (

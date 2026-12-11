@@ -1571,6 +1571,7 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
     "https://docs.example.com/errors/ERR_PROXY_CONNECTION_FAILED",
     "https://docs.example.com/(draft)/ERR_PROXY_CONNECTION_FAILED",
     "https://docs.example.com/(draft)/ERR_TUNNEL_CONNECTION_FAILED",
+    "https://docs.example.com/guide's/ERR_PROXY_CONNECTION_FAILED",
   ]) {
     assert.equal(
       classifyErrorKind(
