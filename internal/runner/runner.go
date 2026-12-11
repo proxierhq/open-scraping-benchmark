@@ -941,12 +941,18 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	default:
 		return false
 	}
-	msg := strings.ToLower(strings.TrimSpace(resp.ErrorMessage))
+	msg := extractDiagnosticMessage(resp.ErrorMessage)
 	if msg == "" {
 		return true
 	}
 	for _, permanent := range []string{
 		"407",
+		"response 403",
+		"403 forbidden",
+		"status 403",
+		"http 403",
+		"proxy denied",
+		"blocked by proxy",
 		"proxy authentication",
 		"authentication required",
 		"proxy_auth",
@@ -1000,10 +1006,40 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	return false
 }
 
+// extractDiagnosticMessage strips Playwright call-log sections and http(s) URLs
+// from an error message so URL path segments (for example docs pages mentioning
+// error codes) cannot trigger false proxy-retry classification.
+func extractDiagnosticMessage(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return ""
+	}
+	if idx := strings.Index(lower, "\ncall log:"); idx != -1 {
+		lower = lower[:idx]
+	}
+	// Strip http:// and https:// URLs while preserving surrounding diagnostic text.
+	var b strings.Builder
+	b.Grow(len(lower))
+	for i := 0; i < len(lower); {
+		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
+			j := i
+			for j < len(lower) && !unicode.IsSpace(rune(lower[j])) && lower[j] != '"' && lower[j] != '\'' && lower[j] != ')' && lower[j] != '>' {
+				j++
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(lower[i])
+		i++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // detectChromeProxyErrorCode identifies Chromium's built-in proxy/tunnel error page
-// (chrome-error://chromewebdata or short "This site can't be reached" DOM carrying an
-// explicit ERR_TUNNEL/PROXY/SOCKS_CONNECTION_FAILED code) when an adapter returns it
-// as a page body rather than raising a transport error.
+// when an adapter returns it as a page body rather than raising a transport error.
+// To prevent erasing ordinary HTTP-200 troubleshooting articles, this helper only
+// matches browser-internal `chrome-error://` URLs OR HTTP status 0 (no server
+// response received) paired with Chromium neterror copy and an explicit proxy code.
 func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
 	if resp == nil || strings.TrimSpace(resp.ErrorKind) != "" || resp.HTTPStatus == 407 {
 		return ""
@@ -1016,11 +1052,13 @@ func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
 	}
 	lowerText := strings.ToLower(sample)
 	isChromeErrorURL := strings.HasPrefix(lowerFinalURL, "chrome-error://")
-	isChromeErrorDOM := (resp.HTTPStatus == 0 || resp.HTTPStatus == 200) &&
+	isChromeErrorNoHTTP := resp.HTTPStatus == 0 &&
 		effectiveRunes > 0 && effectiveRunes < 500 &&
-		(strings.Contains(lowerText, "this site can't be reached") || strings.Contains(lowerText, "this site can\u2019t be reached")) &&
-		(strings.Contains(lowerText, "the webpage at ") || strings.Contains(lowerText, "might be temporarily down"))
-	if !isChromeErrorURL && !isChromeErrorDOM {
+		(strings.Contains(lowerText, "this site can't be reached") ||
+			strings.Contains(lowerText, "this site can\u2019t be reached") ||
+			strings.Contains(lowerText, "there is something wrong with the proxy server") ||
+			strings.Contains(lowerText, "no internet"))
+	if !isChromeErrorURL && !isChromeErrorNoHTTP {
 		return ""
 	}
 	for _, code := range []string{

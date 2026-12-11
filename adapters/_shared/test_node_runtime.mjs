@@ -1545,7 +1545,7 @@ test("visible_text_chars counts Unicode code points (not UTF-16 code units) and 
   }
 });
 
-test("classifyErrorKind classifies explicit proxy tunnel failures ahead of generic timeouts", () => {
+test("classifyErrorKind classifies explicit proxy tunnel failures without matching call-log URLs", () => {
   assert.equal(
     classifyErrorKind(new Error("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://example.com")),
     "proxy_error"
@@ -1558,4 +1558,57 @@ test("classifyErrorKind classifies explicit proxy tunnel failures ahead of gener
     classifyErrorKind(new Error("Navigation timed out after 60000ms")),
     "timeout"
   );
+  assert.equal(
+    classifyErrorKind(
+      new Error(
+        'Page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED", waiting until "load"'
+      )
+    ),
+    "timeout"
+  );
+});
+
+test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing ordinary articles", async () => {
+  const srv = createAdapterServer({
+    adapterSlug: "test-chrome-neterror",
+    supportsScreenshots: false,
+    scrapeFn: async (req) => {
+      if (req.url.includes("neterror")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><head><title>dest.example.net</title></head><body id="t" class="neterror"><div id="main-frame-error"><p>There is something wrong with the proxy server.</p><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
+      return {
+        http_status: 200,
+        final_url: req.url,
+        html: "<html><head><title>Docs</title></head><body><p>This site can't be reached. ERR_TUNNEL_CONNECTION_FAILED guide.</p></body></html>",
+      };
+    },
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = srv.address();
+    const rErr = await fetch(`http://127.0.0.1:${port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/neterror", timeout_ms: 5000 }),
+    }).then((r) => r.json());
+    assert.equal(rErr.error_kind, "proxy_error");
+    assert.match(rErr.error_message, /ERR_PROXY_CONNECTION_FAILED/);
+    assert.equal(rErr.http_status, 0);
+    assert.equal(rErr.visible_text_sample, "");
+
+    const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/docs", timeout_ms: 5000 }),
+    }).then((r) => r.json());
+    assert.equal(rDoc.error_kind, "");
+    assert.equal(rDoc.http_status, 200);
+    assert.match(rDoc.visible_text_sample, /ERR_TUNNEL_CONNECTION_FAILED/);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });

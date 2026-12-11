@@ -428,6 +428,12 @@ def encode_screenshot_webp_b64(
         return ""
 
 
+_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+_CHROME_PROXY_ERROR_CODES = (
+    "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_PROXY_CONNECTION_FAILED",
+    "ERR_SOCKS_CONNECTION_FAILED",
+)
 _EXPLICIT_PROXY_ERROR_TOKENS = (
     "err_tunnel_connection_failed",
     "err_proxy_connection_failed",
@@ -443,15 +449,44 @@ _EXPLICIT_PROXY_ERROR_TOKENS = (
 )
 
 
-def classify_error_kind(exc: BaseException) -> str:
-    """Classify an exception into a normalized adapter error_kind string."""
+def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) -> str:
+    """Return lowercased primary diagnostic text without Playwright call logs (and optionally URLs)."""
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
-    combined = f"{name} {msg}"
-    if any(token in combined for token in _EXPLICIT_PROXY_ERROR_TOKENS):
+    if "\ncall log:" in msg:
+        msg = msg.split("\ncall log:", 1)[0]
+    if strip_urls:
+        msg = _URL_RE.sub("", msg)
+    return f"{name} {msg}"
+
+
+def _detect_chrome_proxy_error_code(html: str, final_url: str, visible_text: str) -> str:
+    """Detect Chromium's built-in neterror page for proxy/tunnel failures from raw DOM."""
+    lower_url = (final_url or "").strip().lower()
+    is_chrome_err_url = lower_url.startswith("chrome-error://")
+    lower_html = (html or "").lower()
+    is_chrome_neterror_dom = (
+        'id="main-frame-error"' in lower_html
+        and ('class="neterror"' in lower_html or 'class="error-code"' in lower_html)
+    )
+    if not is_chrome_err_url and not is_chrome_neterror_dom:
+        return ""
+    upper_text = (visible_text or "").upper()
+    upper_html = (html or "").upper()
+    for code in _CHROME_PROXY_ERROR_CODES:
+        if code in upper_text or f">{code}<" in upper_html:
+            return code
+    return ""
+
+
+def classify_error_kind(exc: BaseException) -> str:
+    """Classify an exception into a normalized adapter error_kind string."""
+    primary_no_urls = _extract_diagnostic_text(exc, strip_urls=True)
+    if any(token in primary_no_urls for token in _EXPLICIT_PROXY_ERROR_TOKENS):
         return "proxy_error"
     if isinstance(exc, TimeoutError):
         return "timeout"
+    combined = _extract_diagnostic_text(exc, strip_urls=False)
     if "timeout" in combined or "timed out" in combined:
         return "timeout"
     if "proxy" in combined or "407" in combined or "tunnel" in combined:
@@ -648,10 +683,31 @@ def _build_scrape_response(
         headers_subset["content-type"] = content_type[:MAX_HEADER_VALUE_CHARS]
 
     final_url = scrub_proxy_credentials((res.final_url or req.url).strip(), req.proxy_url)
+    error_kind = res.error_kind
     error_message = scrub_proxy_credentials(res.error_message, req.proxy_url)
+    http_status = int(res.http_status)
+
+    if not error_kind and http_status != 407:
+        chrome_proxy_code = _detect_chrome_proxy_error_code(res.html, final_url, visible_text)
+        if chrome_proxy_code:
+            http_status = 0
+            title = ""
+            content_type = ""
+            body_bytes = 0
+            visible_text = ""
+            visible_text_chars = 0
+            headers_subset = {}
+            error_kind = "proxy_error"
+            error_message = f"chrome error page: net::{chrome_proxy_code}"
+            res = ScrapeResult(
+                http_status=0,
+                final_url=final_url,
+                error_kind=error_kind,
+                error_message=error_message,
+            )
 
     payload: dict[str, Any] = {
-        "http_status": int(res.http_status),
+        "http_status": http_status,
         "final_url": final_url,
         "title": title,
         "content_type": content_type,
@@ -663,7 +719,7 @@ def _build_scrape_response(
         "timing_ms": max(1, int(timing_ms)),
         "peak_memory_mb": peak_memory_mb,
         "memory_scope": memory_scope,
-        "error_kind": res.error_kind,
+        "error_kind": error_kind,
         "error_message": error_message,
     }
 

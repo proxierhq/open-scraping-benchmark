@@ -21,12 +21,9 @@ func NewEngine(judge SemanticJudge) *Engine {
 }
 
 const (
-	minJevSoftWallConfirmConfidence  = 0.55
-	minJevRichMediaConfirmConfidence = 0.30
-	strongRenderedBlankPassRunes     = 2000
-	strongRenderedBlankPassBytes     = 100_000
-	verifiedRichMediaMinBytes        = 500_000
-	verifiedRichMediaMinRunes        = 100
+	minJevSoftWallConfirmConfidence = 0.55
+	strongRenderedBlankPassRunes    = 2000
+	strongRenderedBlankPassBytes    = 100_000
 )
 
 func hasStrongRenderedPageEvidence(input Input, effectiveRunes int) bool {
@@ -35,21 +32,6 @@ func hasStrongRenderedPageEvidence(input Input, effectiveRunes int) bool {
 		strings.TrimSpace(SanitizeVisibleText(input.Title, 300)) != "" &&
 		effectiveRunes >= strongRenderedBlankPassRunes &&
 		input.BodyBytes >= strongRenderedBlankPassBytes
-}
-
-// hasVerifiedRichMediaPage identifies visually rich HTTP-200 pages (such as image
-// galleries or pin grids) whose screenshot passed visual verification and whose DOM
-// is large with a real title and non-trivial visible text, but whose text-to-HTML
-// ratio triggered low_text_ratio_ambiguous or thin_content_ambiguous without any
-// soft-wall or challenge signals.
-func hasVerifiedRichMediaPage(input Input, tier1Reason string, effectiveRunes int, visualQuality, evidenceQuality EvidenceQuality) bool {
-	return input.HTTPStatus == 200 &&
-		visualQuality == EvidenceVerified &&
-		evidenceQuality == EvidenceVerified &&
-		strings.TrimSpace(SanitizeVisibleText(input.Title, 300)) != "" &&
-		input.BodyBytes >= verifiedRichMediaMinBytes &&
-		effectiveRunes >= verifiedRichMediaMinRunes &&
-		(tier1Reason == "low_text_ratio_ambiguous" || tier1Reason == "thin_content_ambiguous")
 }
 
 // Evaluate classifies a scrape attempt and always returns a valid Result without
@@ -132,10 +114,6 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 	}
 	if finalVerdict == VerdictPass {
 		isChallengeFlag := decision.IsBlockedOrChallenge != nil && *decision.IsBlockedOrChallenge
-		minConf := minJevSoftWallConfirmConfidence
-		if hasVerifiedRichMediaPage(input, t1.Reason, t1.UncappedRunes, visualQuality, evidenceQuality) {
-			minConf = minJevRichMediaConfirmConfidence
-		}
 
 		switch {
 		case evidenceQuality == EvidenceDegradedBlank && !strongRendered:
@@ -151,7 +129,7 @@ func (e *Engine) Evaluate(ctx context.Context, input Input) Result {
 			// Empty visible text cannot pass unless the screenshot itself was visually verified.
 			finalVerdict = VerdictBlocked
 			reason = "jev_empty_shell_override"
-		case hasConf && confVal < minConf && !strongRendered && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
+		case hasConf && confVal < minJevSoftWallConfirmConfidence && !strongRendered && isSoftThinOrDegradedEvidence(t1.Reason, t1.UncappedRunes, evidenceQuality):
 			finalVerdict = VerdictBlocked
 			reason = "jev_low_confidence_override"
 		}

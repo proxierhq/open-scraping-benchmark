@@ -404,16 +404,15 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		"please verify you are a human",
 		"confirm you are human",
 		"are you a robot",
-		"are you a person or a robot",
 		"robot or human",
-	) || (isChallengeSized && containsAny(lowerText,
+	) || (isChallengeSized && (strings.Contains(lowerTitle, "are you a person or a robot") || containsAny(lowerText,
 		"verify you are human",
 		"please verify you are a human",
 		"confirm you are human",
 		"are you a robot",
 		"are you a person or a robot",
 		"robot or human",
-	)) {
+	))) {
 		return "bot_wall_human_verification", true
 	}
 	if isChallengeSized &&
@@ -578,19 +577,14 @@ func hasSoftWallSignals(lowerTitle, lowerText string) bool {
 		"cookies are disabled",
 		"sign in to continue",
 		"log in to continue",
-		"para continuar, ingresa a tu cuenta",
 	)
 }
 
 func isShortUnavailableOrErrorPage(lowerTitle, lowerText string, bodyBytes int64, uncappedRunes int) bool {
-	if uncappedRunes < maxGenericCaptchaPassRunes &&
+	if bodyBytes > 0 && bodyBytes < 20_000 &&
+		uncappedRunes < 350 &&
 		strings.Contains(lowerText, "this page is currently unavailable") &&
 		(lowerTitle == "" || containsAny(lowerText, "please try again", "we're sorry", "we\u2019re sorry")) {
-		return true
-	}
-	if bodyBytes < 100_000 &&
-		uncappedRunes < strongRenderedTextPassRunes &&
-		strings.Contains(lowerText, "oops! something went wrong. please try again") {
 		return true
 	}
 	return false

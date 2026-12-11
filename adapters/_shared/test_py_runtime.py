@@ -3009,11 +3009,62 @@ if __name__ == "__main__":
             ),
             "proxy_error",
         )
-        # Ordinary page navigation timeouts must remain timeout, not proxy_error.
+        # Ordinary page navigation timeouts must remain timeout, even when the call-log URL
+        # contains an error code string like /ERR_TUNNEL_CONNECTION_FAILED.
         self.assertEqual(
             classify_error_kind(TimeoutError("Page.goto: Timeout 60000ms exceeded")),
             "timeout",
         )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError(
+                    'Page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED", waiting until "load"'
+                )
+            ),
+            "timeout",
+        )
+
+    def test_build_scrape_response_normalizes_chromium_neterror_dom_without_affecting_articles(self) -> None:
+        from _shared.py_runtime import ScrapeRequest, ScrapeResult, _build_scrape_response
+
+        req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
+        neterror_html = (
+            '<html><head><title>dest.example.net</title></head>'
+            '<body id="t" class="neterror">'
+            '<div id="main-frame-error" class="interstitial-wrapper">'
+            '<p>There is something wrong with the proxy server, or the address is incorrect.</p>'
+            '<div class="error-code">ERR_PROXY_CONNECTION_FAILED</div>'
+            "</div></body></html>"
+        )
+        payload = _build_scrape_response(
+            req,
+            ScrapeResult(http_status=200, final_url=req.url, html=neterror_html),
+            timing_ms=100,
+            peak_memory_mb=12.0,
+            memory_scope="container_cgroup",
+            supports_screenshots=False,
+        )
+        self.assertEqual(payload["error_kind"], "proxy_error")
+        self.assertIn("ERR_PROXY_CONNECTION_FAILED", payload["error_message"])
+        self.assertEqual(payload["http_status"], 0)
+        self.assertEqual(payload["visible_text_sample"], "")
+
+        article_html = (
+            "<html><head><title>Proxy Errors</title></head><body>"
+            "<p>This site can't be reached. ERR_TUNNEL_CONNECTION_FAILED occurs when CONNECT fails.</p>"
+            "</body></html>"
+        )
+        article_payload = _build_scrape_response(
+            req,
+            ScrapeResult(http_status=200, final_url="https://docs.example.com/err", html=article_html),
+            timing_ms=100,
+            peak_memory_mb=12.0,
+            memory_scope="container_cgroup",
+            supports_screenshots=False,
+        )
+        self.assertEqual(article_payload["error_kind"], "")
+        self.assertEqual(article_payload["http_status"], 200)
+        self.assertIn("ERR_TUNNEL_CONNECTION_FAILED", article_payload["visible_text_sample"])
 
     def test_read_rendered_snapshot_preserves_full_inner_text_len(self) -> None:
         import asyncio

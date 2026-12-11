@@ -443,6 +443,12 @@ export async function encodeScreenshotWebpB64(
   }
 }
 
+const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
+const CHROME_PROXY_ERROR_CODES = [
+  "ERR_TUNNEL_CONNECTION_FAILED",
+  "ERR_PROXY_CONNECTION_FAILED",
+  "ERR_SOCKS_CONNECTION_FAILED",
+];
 const EXPLICIT_PROXY_ERROR_TOKENS = [
   "err_tunnel_connection_failed",
   "err_proxy_connection_failed",
@@ -452,13 +458,46 @@ const EXPLICIT_PROXY_ERROR_TOKENS = [
   "proxyconnect",
 ];
 
+function extractDiagnosticText(err, { stripUrls = false } = {}) {
+  const name = String(err?.name || "").toLowerCase();
+  let msg = String(err?.message || err || "").toLowerCase();
+  const callLogIdx = msg.indexOf("\ncall log:");
+  if (callLogIdx !== -1) {
+    msg = msg.slice(0, callLogIdx);
+  }
+  if (stripUrls) {
+    msg = msg.replace(URL_IN_ERROR_RE, "");
+  }
+  return `${name} ${msg}`;
+}
+
+function detectChromeProxyErrorCode(html, finalUrl, visibleText) {
+  const lowerUrl = String(finalUrl || "").trim().toLowerCase();
+  const isChromeErrUrl = lowerUrl.startsWith("chrome-error://");
+  const lowerHtml = String(html || "").toLowerCase();
+  const isChromeNeterrorDom =
+    lowerHtml.includes('id="main-frame-error"') &&
+    (lowerHtml.includes('class="neterror"') || lowerHtml.includes('class="error-code"'));
+  if (!isChromeErrUrl && !isChromeNeterrorDom) {
+    return "";
+  }
+  const upperText = String(visibleText || "").toUpperCase();
+  const upperHtml = String(html || "").toUpperCase();
+  for (const code of CHROME_PROXY_ERROR_CODES) {
+    if (upperText.includes(code) || upperHtml.includes(`>${code}<`)) {
+      return code;
+    }
+  }
+  return "";
+}
+
 export function classifyErrorKind(err) {
   const name = String(err?.name || "").toLowerCase();
-  const msg = String(err?.message || err || "").toLowerCase();
-  const combined = `${name} ${msg}`;
-  if (EXPLICIT_PROXY_ERROR_TOKENS.some((token) => combined.includes(token))) {
+  const primaryNoUrls = extractDiagnosticText(err, { stripUrls: true });
+  if (EXPLICIT_PROXY_ERROR_TOKENS.some((token) => primaryNoUrls.includes(token))) {
     return "proxy_error";
   }
+  const combined = extractDiagnosticText(err, { stripUrls: false });
   if (combined.includes("timeout") || combined.includes("timed out") || name === "aborterror") {
     return "timeout";
   }
@@ -770,29 +809,52 @@ async function buildScrapeResponse({
     String(r.final_url ?? r.finalUrl ?? req.url).trim() || req.url,
     req.proxy_url,
   );
-  const errorMessage = scrubProxyCredentials(
+  let httpStatus = Number(r.http_status ?? r.httpStatus ?? 0) || 0;
+  let errorKind = String(r.error_kind ?? r.errorKind ?? "");
+  let errorMessage = scrubProxyCredentials(
     String(r.error_message ?? r.errorMessage ?? ""),
     req.proxy_url,
   );
+  let finalContentType = contentType;
+  let finalHeadersSubset = headersSubset;
+  let finalVisibleIsRendered = visibleTextIsRendered;
+  let skipScreenshot = false;
+
+  if (!errorKind && httpStatus !== 407) {
+    const chromeProxyCode = detectChromeProxyErrorCode(html, finalUrl, visibleText);
+    if (chromeProxyCode) {
+      httpStatus = 0;
+      title = "";
+      finalContentType = "";
+      bodyBytes = 0;
+      visibleText = "";
+      visibleTextChars = 0;
+      finalVisibleIsRendered = false;
+      finalHeadersSubset = {};
+      errorKind = "proxy_error";
+      errorMessage = `chrome error page: net::${chromeProxyCode}`;
+      skipScreenshot = true;
+    }
+  }
 
   const payload = {
-    http_status: Number(r.http_status ?? r.httpStatus ?? 0) || 0,
+    http_status: httpStatus,
     final_url: finalUrl,
     title,
-    content_type: contentType,
+    content_type: finalContentType,
     body_bytes: bodyBytes,
     visible_text_sample: visibleText,
     visible_text_chars: visibleTextChars,
-    visible_text_is_rendered: visibleTextIsRendered,
-    headers_subset: headersSubset,
+    visible_text_is_rendered: finalVisibleIsRendered,
+    headers_subset: finalHeadersSubset,
     timing_ms: Math.max(1, Math.round(timingMs)),
     peak_memory_mb: peakMemoryMb,
     memory_scope: memoryScope,
-    error_kind: String(r.error_kind ?? r.errorKind ?? ""),
+    error_kind: errorKind,
     error_message: errorMessage,
   };
 
-  if (req.capture_screenshot && supportsScreenshots) {
+  if (req.capture_screenshot && supportsScreenshots && !skipScreenshot) {
     let rawShot = r.screenshot_bytes ?? r.screenshotBytes ?? null;
     const rawB64 = String(r.screenshot_webp_b64 ?? r.screenshotWebpB64 ?? "").trim();
     if (!rawShot && rawB64) {

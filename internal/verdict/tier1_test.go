@@ -1315,20 +1315,37 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		}
 	})
 
-	t.Run("long article quoting person or robot phrase still passes", func(t *testing.T) {
+	t.Run("long article quoting person or robot phrase in title or body still passes", func(t *testing.T) {
 		body := strings.Repeat("Editorial analysis of automated web traffic and accessibility standards. ", 12) +
 			"Are you a person or a robot? This prompt is commonly displayed by interstitial gates."
 		got := ClassifyTier1(Input{
 			TargetURL:         "https://blog.example.org/bot-prompts",
 			FinalURL:          "https://blog.example.org/bot-prompts",
 			HTTPStatus:        200,
-			Title:             "Bot Prompt Study",
+			Title:             "Are You a Person or a Robot? How Online Identity Works",
 			ContentType:       "text/html",
 			BodyBytes:         24000,
 			VisibleTextSample: body,
 		})
 		if got.Outcome != Tier1Pass {
 			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("spanish product listing with footer account link still passes", func(t *testing.T) {
+		body := strings.Repeat("Zapatillas deportivas talla 42 envio gratis devolucion sin costo reseñas verificadas. ", 15) +
+			"Para continuar, ingresa a tu cuenta para ver tus pedidos."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://shop.example.mx/producto/123",
+			FinalURL:          "https://shop.example.mx/producto/123",
+			HTTPStatus:        200,
+			Title:             "Zapatillas Deportivas — Tienda",
+			ContentType:       "text/html",
+			BodyBytes:         48000,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("spanish listing with footer account link got (%q, %q), want pass", got.Outcome, got.Reason)
 		}
 	})
 
@@ -1388,7 +1405,7 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		}
 	})
 
-	t.Run("short unavailable and oops error pages escalate as ambiguous without affecting rich product or finance pages", func(t *testing.T) {
+	t.Run("short unavailable page escalates as ambiguous without affecting rich product or widget-error pages", func(t *testing.T) {
 		unavail := ClassifyTier1(Input{
 			TargetURL:         "https://retail.example.com/c/electronics",
 			FinalURL:          "https://retail.example.com/c/electronics",
@@ -1402,17 +1419,17 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 			t.Fatalf("short unavailable got (%q, %q, %q), want (ambiguous, blocked, http_200_soft_block_ambiguous)", unavail.Outcome, unavail.FallbackVerdict, unavail.Reason)
 		}
 
-		oops := ClassifyTier1(Input{
-			TargetURL:         "https://tickets.example.com/concerts",
-			FinalURL:          "https://tickets.example.com/concerts",
+		widgetErrorMarket := ClassifyTier1(Input{
+			TargetURL:         "https://finance.example.com/markets/",
+			FinalURL:          "https://finance.example.com/markets/",
 			HTTPStatus:        200,
-			Title:             "Concert Tickets",
+			Title:             "Markets Overview",
 			ContentType:       "text/html",
-			BodyBytes:         47902,
-			VisibleTextSample: "Oops! Something went wrong. Please try again. Top destination for ticket buyers and resellers. No events within your filters. " + strings.Repeat("Footer links and legal disclaimer text. ", 8),
+			BodyBytes:         53_000,
+			VisibleTextSample: "Markets Overview S&P 500 5820.14 Dow 30 43120.50 Nasdaq 18920.11 Currency Converter: Oops! Something went wrong. Please try again. " + strings.Repeat("Global equity quotes and bond yields updated live. ", 10),
 		})
-		if oops.Outcome != Tier1Ambiguous || oops.FallbackVerdict != VerdictBlocked || oops.Reason != "http_200_soft_block_ambiguous" {
-			t.Fatalf("short oops got (%q, %q, %q), want (ambiguous, blocked, http_200_soft_block_ambiguous)", oops.Outcome, oops.FallbackVerdict, oops.Reason)
+		if widgetErrorMarket.Outcome != Tier1Pass {
+			t.Fatalf("market overview with widget error got (%q, %q), want pass", widgetErrorMarket.Outcome, widgetErrorMarket.Reason)
 		}
 
 		outOfStockProduct := ClassifyTier1(Input{
@@ -1427,20 +1444,6 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		})
 		if outOfStockProduct.Outcome != Tier1Pass {
 			t.Fatalf("out-of-stock product got (%q, %q), want pass", outOfStockProduct.Outcome, outOfStockProduct.Reason)
-		}
-
-		financePage := ClassifyTier1(Input{
-			TargetURL:         "https://finance.example.com/markets/",
-			FinalURL:          "https://finance.example.com/markets/",
-			HTTPStatus:        200,
-			Title:             "Markets: World Indexes, Futures, Bonds",
-			ContentType:       "text/html",
-			BodyBytes:         1_170_000,
-			VisibleTextChars:  4500,
-			VisibleTextSample: "Oops, something went wrong Skip to navigation Skip to main content Markets Overview S&P 500 Dow 30 Nasdaq Russell 2000 " + strings.Repeat("Global equity quotes and bond yields updated live. ", 10),
-		})
-		if financePage.Outcome != Tier1Pass {
-			t.Fatalf("finance page with sidebar widget error got (%q, %q), want pass", financePage.Outcome, financePage.Reason)
 		}
 	})
 }
