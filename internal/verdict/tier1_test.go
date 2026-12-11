@@ -1315,19 +1315,25 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 			t.Fatalf("exact /px/captcha-v2/ got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", exactPath.Outcome, exactPath.FallbackVerdict, exactPath.Reason)
 		}
 
-		// A help page nested under /px/captcha-v2/help must not even escalate via the endpoint check.
-		helpUnderPX := ClassifyTier1(Input{
-			TargetURL:   "https://travel.example.net/px/captcha-v2/help",
-			FinalURL:    "https://travel.example.net/px/captcha-v2/help",
-			HTTPStatus:  200,
-			Title:       "Verification Help",
-			ContentType: "text/html",
-			BodyBytes:   5400,
-			VisibleTextSample: "Are you a person or a robot? This help page explains why travelers occasionally see automated traffic prompts " +
-				"and how to refresh a browser tab cleanly if a page stalls during checkout or flight search.",
-		})
-		if helpUnderPX.Outcome != Tier1Pass {
-			t.Fatalf("/px/captcha-v2/help got (%q, %q), want pass", helpUnderPX.Outcome, helpUnderPX.Reason)
+		// Nested help pages under /px/captcha-v2/ or /help/captcha must not match the endpoint check.
+		for _, helpURL := range []string{
+			"https://travel.example.net/px/captcha-v2/help",
+			"https://travel.example.net/help/captcha",
+			"https://travel.example.net/px/captcha-v2/help/captcha.html",
+		} {
+			helpPage := ClassifyTier1(Input{
+				TargetURL:   helpURL,
+				FinalURL:    helpURL,
+				HTTPStatus:  200,
+				Title:       "Verification Help",
+				ContentType: "text/html",
+				BodyBytes:   5400,
+				VisibleTextSample: "Are you a person or a robot? This help page explains why travelers occasionally see automated traffic prompts " +
+					"and how to refresh a browser tab cleanly if a page stalls during checkout or flight search.",
+			})
+			if helpPage.Outcome != Tier1Pass {
+				t.Fatalf("%s got (%q, %q), want pass", helpURL, helpPage.Outcome, helpPage.Reason)
+			}
 		}
 
 		copyOnly := ClassifyTier1(Input{
@@ -1479,6 +1485,23 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		})
 		if got.Outcome != Tier1Pass {
 			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("markdown support doc quoting unavailable-page copy still passes", func(t *testing.T) {
+		body := "# Storefront Availability\n\nWhen cache nodes warm up, callers may see the error " +
+			"\"This page is currently unavailable. Please try again later.\" Retry after ten seconds " +
+			"or verify the target storefront path is valid before escalating."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://docs.example.org/unavailable.md",
+			FinalURL:          "https://docs.example.org/unavailable.md",
+			HTTPStatus:        200,
+			ContentType:       "text/markdown; charset=utf-8",
+			BodyBytes:         1024,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("markdown doc got (%q, %q), want pass", got.Outcome, got.Reason)
 		}
 	})
 

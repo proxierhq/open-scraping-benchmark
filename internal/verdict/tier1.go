@@ -169,11 +169,11 @@ func ClassifyTier1(input Input) Tier1Result {
 	}
 
 	// HTML & plain-text content thresholds.
-	if isShortUnavailableOrErrorPage(lowerTitle, lowerText, input.BodyBytes, uncappedRunes) {
-		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
-	}
 	hasTitle := lowerTitle != ""
 	isHTML := isHTMLContentType(lowerContentType)
+	if status == 200 && isHTML && isShortUnavailableOrErrorPage(lowerTitle, lowerText, input.BodyBytes, uncappedRunes) {
+		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
+	}
 
 	if uncappedRunes < minHTMLPassRunes {
 		fallback := VerdictPass
@@ -234,7 +234,7 @@ func ClassifyTier1(input Input) Tier1Result {
 		}
 	}
 
-	if hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL, uncappedRunes) {
+	if status == 200 && isHTML && hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL, uncappedRunes) {
 		return makeResult(Tier1Ambiguous, VerdictPass, "http_200_challenge_phrase_ambiguous")
 	}
 
@@ -570,9 +570,7 @@ func hasCaptchaEndpointPath(rawURL string) bool {
 	}
 	p := strings.TrimRight(strings.ToLower(u.Path), "/")
 	return p == "/captcha" ||
-		strings.HasSuffix(p, "/captcha") ||
 		p == "/captcha.html" ||
-		strings.HasSuffix(p, "/captcha.html") ||
 		strings.HasSuffix(p, "/px/captcha") ||
 		strings.HasSuffix(p, "/px/captcha/index.html") ||
 		strings.HasSuffix(p, "/px/captcha-v2") ||
