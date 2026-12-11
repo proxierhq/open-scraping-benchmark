@@ -478,13 +478,12 @@ def classify_error_kind(exc: BaseException) -> str:
         return "proxy_error"
     if isinstance(exc, TimeoutError):
         return "timeout"
-    combined = _extract_diagnostic_text(exc, strip_urls=False)
     if "timeout" in primary_no_urls or "timed out" in primary_no_urls:
         return "timeout"
-    if "proxy" in combined or "407" in primary_no_urls or "tunnel" in primary_no_urls:
+    if "proxy" in primary_no_urls or "407" in primary_no_urls or "tunnel" in primary_no_urls:
         return "proxy_error"
     if any(
-        token in combined
+        token in primary_no_urls
         for token in (
             "connection",
             "dns",
@@ -500,7 +499,7 @@ def classify_error_kind(exc: BaseException) -> str:
     ):
         return "network_error"
     if any(
-        token in combined
+        token in primary_no_urls
         for token in (
             "browser",
             "target closed",
@@ -513,6 +512,16 @@ def classify_error_kind(exc: BaseException) -> str:
         )
     ):
         return "browser_error"
+    # Fallback: if an uncategorized error references a proxy URL hostname (e.g. proxy.invalid),
+    # treat it as proxy_error without matching URL paths.
+    combined = _extract_diagnostic_text(exc, strip_urls=False)
+    for raw_url in _URL_RE.findall(combined):
+        try:
+            host = (urlparse(raw_url).hostname or "").lower()
+        except Exception:
+            host = ""
+        if "proxy" in host:
+            return "proxy_error"
     return "scrape_error"
 
 
@@ -1008,17 +1017,15 @@ RENDERED_SNAPSHOT_PLAYWRIGHT_JS = f"""() => {{
     }}
     sample = normText.slice(0, cutIdx);
   }}
-  const docUri = typeof document.documentURI === "string" ? document.documentURI : "";
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
-  const pageUrl = docUri.toLowerCase().startsWith("chrome-error://") ? docUri : locHref;
   return {{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
     innerText: sample,
     innerTextLen: cpLen,
     title: typeof document.title === "string" ? document.title : "",
-    url: pageUrl,
+    url: locHref,
   }};
 }}"""
 
@@ -1044,17 +1051,15 @@ RENDERED_SNAPSHOT_CDP_JS = f"""(() => {{
     }}
     sample = normText.slice(0, cutIdx);
   }}
-  const docUri = typeof document.documentURI === "string" ? document.documentURI : "";
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
-  const pageUrl = docUri.toLowerCase().startsWith("chrome-error://") ? docUri : locHref;
   return JSON.stringify({{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
     innerText: sample,
     innerTextLen: cpLen,
     title: typeof document.title === "string" ? document.title : "",
-    url: pageUrl,
+    url: locHref,
   }});
 }})()"""
 
@@ -1750,7 +1755,14 @@ def read_rendered_snapshot_sync(
                                 html_val = fallback_html
                     if not html_val and fallback_html:
                         html_val = fallback_html
-                    url_val = parsed["url"] or _read_page_url_safe(page)
+                    trusted_url = _read_page_url_safe(page)
+                    parsed_url = parsed["url"]
+                    if trusted_url.lower().startswith("chrome-error://"):
+                        url_val = trusted_url
+                    elif parsed_url and not parsed_url.lower().startswith("chrome-error://"):
+                        url_val = parsed_url
+                    else:
+                        url_val = trusted_url
                     return {
                         "html": html_val,
                         "inner_text": parsed["inner_text"],
@@ -1868,7 +1880,14 @@ async def read_rendered_snapshot_async(
                                 html_val = fallback_html
                     if not html_val and fallback_html:
                         html_val = fallback_html
-                    url_val = parsed["url"] or _read_page_url_safe(page)
+                    trusted_url = _read_page_url_safe(page)
+                    parsed_url = parsed["url"]
+                    if trusted_url.lower().startswith("chrome-error://"):
+                        url_val = trusted_url
+                    elif parsed_url and not parsed_url.lower().startswith("chrome-error://"):
+                        url_val = parsed_url
+                    else:
+                        url_val = trusted_url
                     return {
                         "html": html_val,
                         "inner_text": parsed["inner_text"],

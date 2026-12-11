@@ -490,33 +490,32 @@ export function classifyErrorKind(err) {
   if (EXPLICIT_PROXY_ERROR_TOKENS.some((token) => primaryNoUrls.includes(token))) {
     return "proxy_error";
   }
-  const combined = extractDiagnosticText(err, { stripUrls: false });
   if (primaryNoUrls.includes("timeout") || primaryNoUrls.includes("timed out") || name === "aborterror") {
     return "timeout";
   }
-  if (combined.includes("proxy") || primaryNoUrls.includes("407") || primaryNoUrls.includes("tunnel")) {
+  if (primaryNoUrls.includes("proxy") || primaryNoUrls.includes("407") || primaryNoUrls.includes("tunnel")) {
     return "proxy_error";
   }
   if (
-    combined.includes("econn") ||
-    combined.includes("enotfound") ||
-    combined.includes("dns") ||
-    combined.includes("err_name_not_resolved") ||
-    combined.includes("err_connection") ||
-    combined.includes("tls") ||
-    combined.includes("ssl") ||
-    combined.includes("socket") ||
-    combined.includes("network")
+    primaryNoUrls.includes("econn") ||
+    primaryNoUrls.includes("enotfound") ||
+    primaryNoUrls.includes("dns") ||
+    primaryNoUrls.includes("err_name_not_resolved") ||
+    primaryNoUrls.includes("err_connection") ||
+    primaryNoUrls.includes("tls") ||
+    primaryNoUrls.includes("ssl") ||
+    primaryNoUrls.includes("socket") ||
+    primaryNoUrls.includes("network")
   ) {
     return "network_error";
   }
   if (
-    combined.includes("browser") ||
-    combined.includes("target closed") ||
-    combined.includes("crash") ||
-    combined.includes("chromium") ||
-    combined.includes("firefox") ||
-    combined.includes("cdp")
+    primaryNoUrls.includes("browser") ||
+    primaryNoUrls.includes("target closed") ||
+    primaryNoUrls.includes("crash") ||
+    primaryNoUrls.includes("chromium") ||
+    primaryNoUrls.includes("firefox") ||
+    primaryNoUrls.includes("cdp")
   ) {
     return "browser_error";
   }
@@ -1363,17 +1362,15 @@ export async function readRenderedSnapshot(
             }
             sample = normText.slice(0, cutIdx);
           }
-          const docUri = typeof document.documentURI === "string" ? document.documentURI : "";
           const locHref = window.location && typeof window.location.href === "string"
             ? window.location.href
             : "";
-          const pageUrl = docUri.toLowerCase().startsWith("chrome-error://") ? docUri : locHref;
           return {
             html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
             innerText: sample,
             innerTextLen: cpLen,
             title: typeof document.title === "string" ? document.title : "",
-            url: pageUrl,
+            url: locHref,
           };
         }, limit);
 
@@ -1404,7 +1401,10 @@ export async function readRenderedSnapshot(
             ? countCodePointsAndSlice(raw.title.replace(/\s+/g, " ").trim(), MAX_TITLE_CHARS).sample
             : "";
           const pageUrl = readPageUrlSafe(page);
-          const url = (typeof raw.url === "string" && raw.url.trim()) ? raw.url.trim() : pageUrl;
+          const rawUrl = (typeof raw.url === "string" && raw.url.trim()) ? raw.url.trim() : "";
+          const url = pageUrl.toLowerCase().startsWith("chrome-error://")
+            ? pageUrl
+            : (rawUrl && !rawUrl.toLowerCase().startsWith("chrome-error://") ? rawUrl : pageUrl);
 
           if (!html && allowContentFallback && typeof page.content === "function") {
             if (deadlineMs === null || Date.now() < deadlineMs) {

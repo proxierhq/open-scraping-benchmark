@@ -1566,14 +1566,43 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
     ),
     "timeout"
   );
-  assert.equal(
-    classifyErrorKind(
-      new Error(
-        "Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED"
-      )
-    ),
-    "network_error"
-  );
+  for (const pathCode of ["ERR_TUNNEL_CONNECTION_FAILED", "ERR_PROXY_CONNECTION_FAILED"]) {
+    assert.equal(
+      classifyErrorKind(
+        new Error(
+          `Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/${pathCode}`
+        )
+      ),
+      "network_error"
+    );
+  }
+});
+
+test("readRenderedSnapshot uses trusted page.url for chrome-error:// and ignores spoofed page-JS URLs", async () => {
+  const { readRenderedSnapshot } = await import("./node_runtime.mjs");
+  const trustedErrSnap = await readRenderedSnapshot({
+    url: () => "chrome-error://chromewebdata/",
+    evaluate: async () => ({
+      html: "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+      innerText: "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
+      innerTextLen: 54,
+      title: "dest.example.net",
+      url: "https://dest.example.net/",
+    }),
+  });
+  assert.equal(trustedErrSnap.url, "chrome-error://chromewebdata/");
+
+  const spoofedSnap = await readRenderedSnapshot({
+    url: () => "https://docs.example.com/chrome-errors",
+    evaluate: async () => ({
+      html: "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+      innerText: "Docs ERR_TUNNEL_CONNECTION_FAILED",
+      innerTextLen: 33,
+      title: "Docs",
+      url: "chrome-error://chromewebdata/",
+    }),
+  });
+  assert.equal(spoofedSnap.url, "https://docs.example.com/chrome-errors");
 });
 
 test("buildScrapeResponse normalizes chrome-error:// proxy pages without erasing ordinary HTTP pages", async () => {

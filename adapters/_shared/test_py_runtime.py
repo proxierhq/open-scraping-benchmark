@@ -3023,15 +3023,17 @@ if __name__ == "__main__":
             ),
             "timeout",
         )
-        # Destination URL path containing ERR_TUNNEL_CONNECTION_FAILED must not turn DNS errors into proxy_error.
-        self.assertEqual(
-            classify_error_kind(
-                RuntimeError(
-                    "Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED"
-                )
-            ),
-            "network_error",
-        )
+        # Destination URL paths containing ERR_TUNNEL/ERR_PROXY_CONNECTION_FAILED must not
+        # turn DNS errors into proxy_error.
+        for path_code in ("ERR_TUNNEL_CONNECTION_FAILED", "ERR_PROXY_CONNECTION_FAILED"):
+            self.assertEqual(
+                classify_error_kind(
+                    RuntimeError(
+                        f"Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/errors/{path_code}"
+                    )
+                ),
+                "network_error",
+            )
 
     def test_build_scrape_response_normalizes_chrome_error_url_without_affecting_http_pages(self) -> None:
         from _shared.py_runtime import (
@@ -3040,13 +3042,45 @@ if __name__ == "__main__":
             ScrapeRequest,
             ScrapeResult,
             _build_scrape_response,
+            read_rendered_snapshot_sync,
         )
 
-        # Snapshot JS scripts report chrome-error:// documentURI instead of hiding it behind window.location.href.
-        self.assertIn("document.documentURI", RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
-        self.assertIn("chrome-error://", RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
-        self.assertIn("document.documentURI", RENDERED_SNAPSHOT_CDP_JS)
-        self.assertIn("chrome-error://", RENDERED_SNAPSHOT_CDP_JS)
+        # Snapshot JS scripts must NOT read configurable document.documentURI from untrusted page JS.
+        self.assertNotIn("document.documentURI", RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
+        self.assertNotIn("document.documentURI", RENDERED_SNAPSHOT_CDP_JS)
+
+        class TrustedChromeErrorPage:
+            url = "chrome-error://chromewebdata/"
+
+            def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                    "innerText": "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
+                    "innerTextLen": 54,
+                    "title": "dest.example.net",
+                    "url": "https://dest.example.net/page",
+                }
+
+        class SpoofedEvalPage:
+            url = "https://docs.example.com/chrome-errors"
+
+            def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                    "innerText": "Docs about ERR_TUNNEL_CONNECTION_FAILED",
+                    "innerTextLen": 39,
+                    "title": "Docs",
+                    "url": "chrome-error://chromewebdata/",
+                }
+
+        self.assertEqual(
+            read_rendered_snapshot_sync(TrustedChromeErrorPage())["url"],
+            "chrome-error://chromewebdata/",
+        )
+        self.assertEqual(
+            read_rendered_snapshot_sync(SpoofedEvalPage())["url"],
+            "https://docs.example.com/chrome-errors",
+        )
 
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (
