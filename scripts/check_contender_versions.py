@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Daily contender version checker with strict >=24-hour release cooldown.
+"""Daily contender version checker with strict >=24-hour cooldown and license guard.
 
-Checks PyPI, npm, crates.io, and GitHub Releases for all unpinned/non-frozen contenders
-listed in `adapters/versions.json`, strictly ignoring:
-  - Frozen contenders (e.g., `cloakbrowser==0.6.5`)
-  - Draft, prerelease, and yanked versions
+Checks PyPI, npm, crates.io, GitHub Releases, and Chrome for Testing for all
+non-frozen contenders listed in `adapters/versions.json`, strictly enforcing:
+  - Frozen contenders (e.g., `cloakbrowser==0.6.5`, `invisible-playwright==0.62.0`)
+    are never queried or bumped
+  - Draft, prerelease, and yanked versions are ignored
   - Any release published less than `--cooldown-hours` ago (default 24h) or
-    lacking a valid RFC 3339 / ISO 8601 UTC publish timestamp
+    lacking a valid RFC 3339 / ISO 8601 UTC publish timestamp is ignored
+  - Candidate release licenses (and exact `==`-pinned PyPI runtime dependencies)
+    must match the SPDX baseline in `adapters/versions.json`; changed, missing,
+    or `NOASSERTION` licenses are held under "License changed: needs a decision"
+    and never auto-bumped (license checks are skipped for `chrome_for_testing`)
 
-Never performs silent live upgrades: writes updates to adapter pin files in the
-working tree so CI can open/update a reviewable pull request for smoke testing.
+Never performs silent live upgrades: writes eligible updates to adapter pin files
+in the working tree so CI can open/update a reviewable pull request for smoke testing.
 """
 
 from __future__ import annotations
@@ -32,6 +37,73 @@ REQUEST_TIMEOUT_SEC = 15
 
 _STABLE_SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?$")
 _PRERELEASE_HINT_RE = re.compile(r"(alpha|beta|rc|dev|pre|post|nightly|canary|next|a\d|b\d)", re.IGNORECASE)
+_EXACT_DEP_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([^\s,;]+)\s*$")
+_EXTRA_MARKER_RE = re.compile(r"""extra\s*==\s*["']([^"']+)["']""", re.IGNORECASE)
+_GITHUB_REPO_RE = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/|$)")
+
+_UNVERIFIED_LICENSES = frozenset({"", "NOASSERTION", "NONE", "UNKNOWN"})
+
+_LICENSE_ALIASES: dict[str, str] = {
+    "mit": "MIT",
+    "mit license": "MIT",
+    "the mit license (mit)": "MIT",
+    "apache-2.0": "Apache-2.0",
+    "apache 2.0": "Apache-2.0",
+    "apache license 2.0": "Apache-2.0",
+    "apache license, version 2.0": "Apache-2.0",
+    "apache software license": "Apache-2.0",
+    "apache-2.0 license": "Apache-2.0",
+    "bsd-3-clause": "BSD-3-Clause",
+    "bsd 3-clause": "BSD-3-Clause",
+    "bsd 3-clause license": "BSD-3-Clause",
+    "bsd-3-clause license": "BSD-3-Clause",
+    "3-clause bsd": "BSD-3-Clause",
+    "new bsd": "BSD-3-Clause",
+    "new bsd license": "BSD-3-Clause",
+    "bsd-2-clause": "BSD-2-Clause",
+    "bsd 2-clause": "BSD-2-Clause",
+    "bsd 2-clause license": "BSD-2-Clause",
+    "freebsd": "BSD-2-Clause",
+    "bsd": "BSD",
+    "bsd license": "BSD",
+    "mpl-2.0": "MPL-2.0",
+    "mpl 2.0": "MPL-2.0",
+    "mozilla public license 2.0": "MPL-2.0",
+    "mozilla public license 2.0 (mpl 2.0)": "MPL-2.0",
+    "agpl-3.0": "AGPL-3.0",
+    "agpl-3.0-only": "AGPL-3.0",
+    "agplv3": "AGPL-3.0",
+    "gnu affero general public license v3": "AGPL-3.0",
+    "agpl-3.0-or-later": "AGPL-3.0-or-later",
+    "agplv3+": "AGPL-3.0-or-later",
+    "gnu affero general public license v3 or later (agplv3+)": "AGPL-3.0-or-later",
+    "gpl-3.0": "GPL-3.0",
+    "gpl-3.0-only": "GPL-3.0",
+    "gplv3": "GPL-3.0",
+    "gnu general public license v3 (gplv3)": "GPL-3.0",
+    "lgpl-2.0-or-later": "LGPL-2.0-or-later",
+    "lgplv2+": "LGPL-2.0-or-later",
+    "gnu lesser general public license v2 or later (lgplv2+)": "LGPL-2.0-or-later",
+    "lgpl-3.0": "LGPL-3.0",
+    "lgplv3": "LGPL-3.0",
+    "gnu lesser general public license v3 (lgplv3)": "LGPL-3.0",
+    "isc": "ISC",
+    "isc license (iscl)": "ISC",
+}
+
+_OSI_CLASSIFIER_MAP: dict[str, str] = {
+    "license :: osi approved :: mit license": "MIT",
+    "license :: osi approved :: apache software license": "Apache-2.0",
+    "license :: osi approved :: bsd license": "BSD",
+    "license :: osi approved :: mozilla public license 2.0 (mpl 2.0)": "MPL-2.0",
+    "license :: osi approved :: gnu affero general public license v3": "AGPL-3.0",
+    "license :: osi approved :: gnu affero general public license v3 or later (agplv3+)": "AGPL-3.0-or-later",
+    "license :: osi approved :: gnu general public license v3 (gplv3)": "GPL-3.0",
+    "license :: osi approved :: gnu general public license v3 or later (gplv3+)": "GPL-3.0-or-later",
+    "license :: osi approved :: gnu lesser general public license v2 or later (lgplv2+)": "LGPL-2.0-or-later",
+    "license :: osi approved :: gnu lesser general public license v3 (lgplv3)": "LGPL-3.0",
+    "license :: osi approved :: isc license (iscl)": "ISC",
+}
 
 
 @dataclass(frozen=True)
@@ -53,6 +125,39 @@ class VersionBump:
     age_hours: float
     source_url: str
     files_changed: tuple[str, ...]
+    license: str = ""
+
+
+@dataclass(frozen=True)
+class LicenseHold:
+    slug: str
+    source: str
+    current_version: str
+    candidate_version: str
+    old_license: str
+    new_license: str
+    reason: str
+    license_url: str
+    dependency: str | None = None
+
+
+@dataclass(frozen=True)
+class ContenderStatus:
+    slug: str
+    source: str
+    current_version: str
+    candidate_version: str
+    baseline_license: str
+    candidate_license: str
+    status: str
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    bumps: list[VersionBump]
+    license_holds: list[LicenseHold]
+    warnings: list[str]
+    statuses: list[ContenderStatus]
 
 
 def parse_iso_utc(raw: str | None) -> datetime | None:
@@ -129,6 +234,307 @@ def default_fetch_json(url: str, headers: dict[str, str] | None = None) -> Any:
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def normalize_pypi_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def is_unverified_license(raw: str | None) -> bool:
+    if raw is None or not isinstance(raw, str):
+        return True
+    return raw.strip().upper() in _UNVERIFIED_LICENSES
+
+
+def normalize_license_expression(raw: str | None) -> str | None:
+    """Normalize a single license string or simple SPDX expression for comparison."""
+    if is_unverified_license(raw):
+        return None
+    assert raw is not None
+    collapsed = " ".join(raw.strip().split())
+    lowered = collapsed.lower()
+    if lowered in _LICENSE_ALIASES:
+        return _LICENSE_ALIASES[lowered]
+
+    # Handle simple compound SPDX expressions (e.g. "MIT OR Apache-2.0", "MIT AND Apache-2.0").
+    for op in (" AND ", " OR "):
+        parts = re.split(rf"\s+{op.strip()}\s+", collapsed, flags=re.IGNORECASE)
+        if len(parts) > 1 and all("(" not in p and ")" not in p for p in parts):
+            norm_parts = []
+            for part in parts:
+                p_clean = part.strip()
+                p_norm = _LICENSE_ALIASES.get(p_clean.lower(), p_clean)
+                norm_parts.append(p_norm)
+            return op.join(norm_parts)
+    return collapsed
+
+
+def _canonical_license_key(raw: str) -> str:
+    norm = normalize_license_expression(raw)
+    if norm is None:
+        return ""
+    # Treat pure top-level OR / AND operand ordering as commutative when comparing.
+    for op in (" AND ", " OR "):
+        if op in norm and "(" not in norm and ")" not in norm:
+            other = " OR " if op == " AND " else " AND "
+            if other not in norm:
+                return op.join(sorted(p.strip().lower() for p in norm.split(op)))
+    return norm.lower()
+
+
+def licenses_match(baseline: str | None, candidate: str | None) -> bool:
+    if is_unverified_license(baseline) or is_unverified_license(candidate):
+        return False
+    assert baseline is not None and candidate is not None
+    return _canonical_license_key(baseline) == _canonical_license_key(candidate)
+
+
+def _extract_license_from_full_text(text: str) -> str | None:
+    head = " ".join(text.strip()[:400].split())
+    lower_head = head.lower()
+    lower_full = text.lower()
+    if "polyform" in lower_head:
+        first_line = next((line.strip() for line in text.splitlines() if line.strip()), head[:80])
+        return first_line[:120]
+    if "bsd 3-clause" in lower_head or (
+        "redistribution and use in source and binary forms" in lower_head
+        and "neither the name" in lower_full
+    ):
+        return "BSD-3-Clause"
+    if "bsd 2-clause" in lower_head:
+        return "BSD-2-Clause"
+    if "gnu affero general public license" in lower_head and "version 3" in lower_head:
+        return "AGPL-3.0"
+    if "gnu general public license" in lower_head and "version 3" in lower_head:
+        return "GPL-3.0"
+    if "apache license" in lower_head and "version 2.0" in lower_head:
+        return "Apache-2.0"
+    if "mozilla public license" in lower_head and "version 2.0" in lower_head:
+        return "MPL-2.0"
+    if "mit license" in lower_head or "permission is hereby granted, free of charge" in lower_head:
+        return "MIT"
+    return None
+
+
+def extract_pypi_license(info: dict[str, Any]) -> str | None:
+    """Extract candidate license from PyPI metadata in priority order:
+    1. `license_expression`
+    2. `license`
+    3. `License ::` classifiers
+    """
+    if not isinstance(info, dict):
+        return None
+
+    lic_expr = info.get("license_expression")
+    if isinstance(lic_expr, str) and lic_expr.strip():
+        collapsed = " ".join(lic_expr.strip().split())
+        if collapsed.upper() == "NOASSERTION":
+            return "NOASSERTION"
+        return normalize_license_expression(collapsed)
+
+    lic_raw = info.get("license")
+    if isinstance(lic_raw, str) and lic_raw.strip():
+        stripped = lic_raw.strip()
+        if stripped.upper() == "NOASSERTION":
+            return "NOASSERTION"
+        if "\n" not in stripped and len(stripped) <= 100:
+            return normalize_license_expression(stripped)
+        return _extract_license_from_full_text(stripped)
+
+    classifiers = info.get("classifiers")
+    if isinstance(classifiers, list):
+        lic_classifiers = [
+            c.strip()
+            for c in classifiers
+            if isinstance(c, str) and c.strip().lower().startswith("license ::")
+        ]
+        if lic_classifiers:
+            mapped: list[str] = []
+            for clf in lic_classifiers:
+                low = clf.lower()
+                if "proprietary" in low or "other/" in low:
+                    return "Proprietary"
+                spdx = _OSI_CLASSIFIER_MAP.get(low)
+                if spdx is None:
+                    return None
+                if spdx not in mapped:
+                    mapped.append(spdx)
+            if len(mapped) == 1:
+                return mapped[0]
+            if len(mapped) > 1:
+                return " OR ".join(sorted(mapped))
+
+    return None
+
+
+def extract_npm_license(meta: dict[str, Any] | None) -> str | None:
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get("license")
+    if isinstance(raw, dict):
+        raw = raw.get("type")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = " ".join(raw.strip().split())
+    if cleaned.upper() == "NOASSERTION":
+        return "NOASSERTION"
+    return normalize_license_expression(cleaned)
+
+
+def extract_crates_io_license(version_meta: dict[str, Any] | None) -> str | None:
+    if not isinstance(version_meta, dict):
+        return None
+    raw = version_meta.get("license")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = " ".join(raw.strip().split())
+    if cleaned.upper() == "NOASSERTION":
+        return "NOASSERTION"
+    return normalize_license_expression(cleaned)
+
+
+def _marker_applies_to_linux_py312(marker: str, active_extras: set[str]) -> bool:
+    if not marker.strip():
+        return True
+    extras = _EXTRA_MARKER_RE.findall(marker)
+    if extras:
+        if not any(ex.strip().lower() in active_extras for ex in extras):
+            return False
+    low = marker.lower().replace("'", '"')
+    if any(
+        non_linux in low
+        for non_linux in (
+            'platform_system == "windows"',
+            'sys_platform == "win32"',
+            'sys_platform == "darwin"',
+            'platform_system == "darwin"',
+            'os_name == "nt"',
+        )
+    ):
+        return False
+    if any(
+        old_py in low
+        for old_py in (
+            'python_version == "3.8"',
+            'python_version == "3.9"',
+            'python_version == "3.10"',
+            'python_version == "3.11"',
+            'python_version < "3.9"',
+            'python_version < "3.10"',
+            'python_version < "3.11"',
+            'python_version < "3.12"',
+            'python_version <= "3.10"',
+            'python_version <= "3.11"',
+        )
+    ):
+        return False
+    return True
+
+
+def extract_pypi_exact_deps(
+    requires_dist: list[str] | None,
+    *,
+    active_extras: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Return [(package_name, pinned_version)] for runtime `==`-pinned PyPI deps."""
+    if not isinstance(requires_dist, list):
+        return []
+    extras_lower = {e.strip().lower() for e in (active_extras or set()) if e.strip()}
+    deps: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in requires_dist:
+        if not isinstance(item, str):
+            continue
+        req_part, _, marker = item.partition(";")
+        if not _marker_applies_to_linux_py312(marker, extras_lower):
+            continue
+        m = _EXACT_DEP_RE.match(req_part)
+        if not m:
+            continue
+        pkg_name = m.group(1).strip()
+        ver = m.group(2).strip()
+        if ver.endswith(".*") or not ver:
+            continue
+        key = (normalize_pypi_name(pkg_name), ver)
+        if key not in seen:
+            seen.add(key)
+            deps.append((pkg_name, ver))
+    return deps
+
+
+def _github_license_url_from_any_url(raw_url: str | None, ref: str = "main") -> str | None:
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    m = _GITHUB_REPO_RE.search(raw_url.strip())
+    if not m:
+        return None
+    repo = m.group(1).rstrip("/")
+    return f"https://github.com/{repo}/blob/{urllib.parse.quote(ref, safe='.')}/LICENSE"
+
+
+def resolve_pypi_license_url(
+    package: str,
+    version: str,
+    info: dict[str, Any] | None,
+    fallback_repo_url: str | None = None,
+) -> str:
+    if isinstance(info, dict):
+        project_urls = info.get("project_urls")
+        if isinstance(project_urls, dict):
+            for key in ("Source", "Repository", "Source Code", "Homepage", "Code"):
+                for k, v in project_urls.items():
+                    if isinstance(k, str) and k.lower() == key.lower():
+                        gh = _github_license_url_from_any_url(v)
+                        if gh:
+                            return gh
+            for v in project_urls.values():
+                gh = _github_license_url_from_any_url(v)
+                if gh:
+                    return gh
+        gh = _github_license_url_from_any_url(info.get("home_page"))
+        if gh:
+            return gh
+    gh = _github_license_url_from_any_url(fallback_repo_url)
+    if gh:
+        return gh
+    return f"https://pypi.org/project/{urllib.parse.quote(package)}/{urllib.parse.quote(version)}/"
+
+
+def resolve_npm_license_url(
+    meta: dict[str, Any] | None,
+    source_url: str,
+    fallback_repo_url: str | None = None,
+) -> str:
+    if isinstance(meta, dict):
+        repo = meta.get("repository")
+        repo_url = repo.get("url") if isinstance(repo, dict) else repo
+        gh = _github_license_url_from_any_url(repo_url)
+        if gh:
+            return gh
+        gh = _github_license_url_from_any_url(meta.get("homepage"))
+        if gh:
+            return gh
+    gh = _github_license_url_from_any_url(fallback_repo_url)
+    if gh:
+        return gh
+    return source_url
+
+
+def resolve_crates_license_url(
+    payload: dict[str, Any] | None,
+    source_url: str,
+    fallback_repo_url: str | None = None,
+) -> str:
+    if isinstance(payload, dict):
+        crate_meta = payload.get("crate")
+        if isinstance(crate_meta, dict):
+            gh = _github_license_url_from_any_url(crate_meta.get("repository"))
+            if gh:
+                return gh
+    gh = _github_license_url_from_any_url(fallback_repo_url)
+    if gh:
+        return gh
+    return source_url
 
 
 def select_latest_pypi_release(
@@ -213,6 +619,8 @@ def select_latest_crates_io_release(
     now: datetime,
     cooldown_hours: float = DEFAULT_COOLDOWN_HOURS,
 ) -> CandidateRelease | None:
+    if not isinstance(payload, dict):
+        return None
     versions = payload.get("versions")
     if not isinstance(versions, list):
         return None
@@ -377,6 +785,24 @@ def read_current_pin(repo_root: Path, entry: dict[str, Any]) -> str | None:
     return None
 
 
+def read_requested_pypi_extras(repo_root: Path, entry: dict[str, Any]) -> set[str]:
+    updates = entry.get("updates") or []
+    if not updates:
+        return set()
+    spec = updates[0]
+    if spec.get("type") != "requirements_pin":
+        return set()
+    path = repo_root / spec["file"]
+    if not path.exists():
+        return set()
+    text = path.read_text(encoding="utf-8")
+    pkg = re.escape(spec["package"])
+    m = re.search(rf"^{pkg}\[(?P<extras>[^\]]+)\]==", text, re.MULTILINE | re.IGNORECASE)
+    if not m:
+        return set()
+    return {e.strip().lower() for e in m.group("extras").split(",") if e.strip()}
+
+
 def apply_update_spec(repo_root: Path, spec: dict[str, Any], new_version: str, tag_prefix: str = "") -> bool:
     utype = spec["type"]
     path = repo_root / spec["file"]
@@ -450,6 +876,388 @@ def apply_update_spec(repo_root: Path, spec: dict[str, Any], new_version: str, t
     return False
 
 
+def _load_seed_repo_urls(repo_root: Path) -> dict[str, str]:
+    seeds_path = repo_root / "seeds" / "contenders.json"
+    if not seeds_path.exists():
+        return {}
+    try:
+        items = json.loads(seeds_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(items, list):
+        return {}
+    return {
+        str(item["slug"]): str(item["repo_url"])
+        for item in items
+        if isinstance(item, dict) and item.get("slug") and item.get("repo_url")
+    }
+
+
+def _verify_candidate_license(
+    *,
+    repo_root: Path,
+    entry: dict[str, Any],
+    current_ver: str,
+    candidate: CandidateRelease,
+    registry_payload: Any,
+    fetch_json: Callable[[str, dict[str, str] | None], Any],
+    gh_headers: dict[str, str],
+    seed_repo_url: str | None,
+) -> tuple[str | None, LicenseHold | None]:
+    """Verify candidate license against baseline.
+
+    Returns (verified_license_label, None) on pass, or (candidate_license_label, LicenseHold)
+    when the bump must be held.
+    """
+    slug = entry["slug"]
+    source = entry["source"]
+    baseline_raw = entry.get("license")
+    baseline = str(baseline_raw).strip() if isinstance(baseline_raw, str) else ""
+
+    if source == "chrome_for_testing":
+        return (baseline or "skipped") + " (skipped)", None
+
+    default_license_url = (
+        _github_license_url_from_any_url(seed_repo_url) or candidate.source_url
+    )
+
+    if is_unverified_license(baseline):
+        return (
+            "unverified",
+            LicenseHold(
+                slug=slug,
+                source=source,
+                current_version=current_ver,
+                candidate_version=candidate.version,
+                old_license=baseline or "<missing>",
+                new_license="unverified",
+                reason="baseline license missing or NOASSERTION in adapters/versions.json",
+                license_url=default_license_url,
+            ),
+        )
+
+    if source == "pypi":
+        pkg = entry["package"]
+        ver_url = f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/{urllib.parse.quote(candidate.version)}/json"
+        try:
+            cand_payload = fetch_json(ver_url, None)
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            return (
+                "unreadable",
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license="unreadable",
+                    reason=f"could not read PyPI metadata for {pkg}=={candidate.version} ({exc})",
+                    license_url=default_license_url,
+                ),
+            )
+        cand_info = cand_payload.get("info") if isinstance(cand_payload, dict) else None
+        cand_lic = extract_pypi_license(cand_info or {})
+        lic_url = resolve_pypi_license_url(pkg, candidate.version, cand_info, seed_repo_url)
+        if is_unverified_license(cand_lic):
+            return (
+                cand_lic or "unreadable",
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic or "unreadable",
+                    reason=f"candidate {pkg}=={candidate.version} license is missing or NOASSERTION",
+                    license_url=lic_url,
+                ),
+            )
+        assert cand_lic is not None
+        if not licenses_match(baseline, cand_lic):
+            return (
+                cand_lic,
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic,
+                    reason=f"license changed on {pkg}=={candidate.version}",
+                    license_url=lic_url,
+                ),
+            )
+
+        # Also inspect every runtime dependency pinned exactly (`==`) by the candidate.
+        active_extras = read_requested_pypi_extras(repo_root, entry)
+        cand_exact_deps = extract_pypi_exact_deps(
+            (cand_info or {}).get("requires_dist"),
+            active_extras=active_extras,
+        )
+        if cand_exact_deps:
+            cur_exact_map: dict[str, str] = {}
+            cur_url = f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/{urllib.parse.quote(current_ver)}/json"
+            try:
+                cur_payload = fetch_json(cur_url, None)
+                cur_info = cur_payload.get("info") if isinstance(cur_payload, dict) else None
+                for dep_name, dep_ver in extract_pypi_exact_deps(
+                    (cur_info or {}).get("requires_dist"),
+                    active_extras=active_extras,
+                ):
+                    cur_exact_map[normalize_pypi_name(dep_name)] = dep_ver
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError):
+                cur_exact_map = {}
+
+            for dep_name, cand_dep_ver in cand_exact_deps:
+                dep_norm = normalize_pypi_name(dep_name)
+                dep_url = f"https://pypi.org/pypi/{urllib.parse.quote(dep_name)}/{urllib.parse.quote(cand_dep_ver)}/json"
+                try:
+                    dep_payload = fetch_json(dep_url, None)
+                except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                    return (
+                        "unreadable",
+                        LicenseHold(
+                            slug=slug,
+                            source=source,
+                            current_version=current_ver,
+                            candidate_version=candidate.version,
+                            old_license=baseline,
+                            new_license="unreadable",
+                            reason=f"could not read PyPI metadata for exact dependency {dep_name}=={cand_dep_ver} ({exc})",
+                            license_url=f"https://pypi.org/project/{urllib.parse.quote(dep_name)}/{urllib.parse.quote(cand_dep_ver)}/",
+                            dependency=f"{dep_name}=={cand_dep_ver}",
+                        ),
+                    )
+                dep_info = dep_payload.get("info") if isinstance(dep_payload, dict) else None
+                cand_dep_lic = extract_pypi_license(dep_info or {})
+                dep_lic_url = resolve_pypi_license_url(dep_name, cand_dep_ver, dep_info)
+                if is_unverified_license(cand_dep_lic):
+                    return (
+                        cand_dep_lic or "unreadable",
+                        LicenseHold(
+                            slug=slug,
+                            source=source,
+                            current_version=current_ver,
+                            candidate_version=candidate.version,
+                            old_license=baseline,
+                            new_license=cand_dep_lic or "unreadable",
+                            reason=f"exact dependency {dep_name}=={cand_dep_ver} license is missing or NOASSERTION",
+                            license_url=dep_lic_url,
+                            dependency=f"{dep_name}=={cand_dep_ver}",
+                        ),
+                    )
+                assert cand_dep_lic is not None
+                prev_dep_ver = cur_exact_map.get(dep_norm)
+                if prev_dep_ver is not None:
+                    if prev_dep_ver != cand_dep_ver:
+                        prev_dep_url = f"https://pypi.org/pypi/{urllib.parse.quote(dep_name)}/{urllib.parse.quote(prev_dep_ver)}/json"
+                        try:
+                            prev_dep_payload = fetch_json(prev_dep_url, None)
+                        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                            return (
+                                cand_dep_lic,
+                                LicenseHold(
+                                    slug=slug,
+                                    source=source,
+                                    current_version=current_ver,
+                                    candidate_version=candidate.version,
+                                    old_license="unreadable",
+                                    new_license=cand_dep_lic,
+                                    reason=f"could not read baseline license for exact dependency {dep_name}=={prev_dep_ver} ({exc})",
+                                    license_url=dep_lic_url,
+                                    dependency=f"{dep_name}=={cand_dep_ver}",
+                                ),
+                            )
+                        prev_dep_info = prev_dep_payload.get("info") if isinstance(prev_dep_payload, dict) else None
+                        prev_dep_lic = extract_pypi_license(prev_dep_info or {})
+                        if is_unverified_license(prev_dep_lic) or not licenses_match(prev_dep_lic, cand_dep_lic):
+                            return (
+                                cand_dep_lic,
+                                LicenseHold(
+                                    slug=slug,
+                                    source=source,
+                                    current_version=current_ver,
+                                    candidate_version=candidate.version,
+                                    old_license=prev_dep_lic or "unreadable",
+                                    new_license=cand_dep_lic,
+                                    reason=f"exact dependency {dep_name} changed license ({prev_dep_ver} -> {cand_dep_ver})",
+                                    license_url=dep_lic_url,
+                                    dependency=f"{dep_name}=={cand_dep_ver}",
+                                ),
+                            )
+                else:
+                    # Brand-new exact-pinned dependency not present in the current pin:
+                    # require its license to match the contender baseline or hold for decision.
+                    if not licenses_match(baseline, cand_dep_lic):
+                        return (
+                            cand_dep_lic,
+                            LicenseHold(
+                                slug=slug,
+                                source=source,
+                                current_version=current_ver,
+                                candidate_version=candidate.version,
+                                old_license=baseline,
+                                new_license=cand_dep_lic,
+                                reason=f"new exact dependency {dep_name}=={cand_dep_ver} has different license than baseline",
+                                license_url=dep_lic_url,
+                                dependency=f"{dep_name}=={cand_dep_ver}",
+                            ),
+                        )
+
+        return cand_lic, None
+
+    if source == "npm":
+        versions_map = registry_payload.get("versions") if isinstance(registry_payload, dict) else None
+        meta = versions_map.get(candidate.raw_tag) if isinstance(versions_map, dict) else None
+        cand_lic = extract_npm_license(meta)
+        lic_url = resolve_npm_license_url(meta, candidate.source_url, seed_repo_url)
+        if is_unverified_license(cand_lic):
+            return (
+                cand_lic or "unreadable",
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic or "unreadable",
+                    reason=f"npm package version {candidate.raw_tag} license is missing or NOASSERTION",
+                    license_url=lic_url,
+                ),
+            )
+        assert cand_lic is not None
+        if not licenses_match(baseline, cand_lic):
+            return (
+                cand_lic,
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic,
+                    reason=f"license changed on npm version {candidate.raw_tag}",
+                    license_url=lic_url,
+                ),
+            )
+        return cand_lic, None
+
+    if source == "crates_io":
+        versions_list = registry_payload.get("versions") if isinstance(registry_payload, dict) else None
+        version_meta = None
+        if isinstance(versions_list, list):
+            for item in versions_list:
+                if isinstance(item, dict) and str(item.get("num") or "").strip() == candidate.raw_tag:
+                    version_meta = item
+                    break
+        cand_lic = extract_crates_io_license(version_meta)
+        lic_url = resolve_crates_license_url(registry_payload, candidate.source_url, seed_repo_url)
+        if is_unverified_license(cand_lic):
+            return (
+                cand_lic or "unreadable",
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic or "unreadable",
+                    reason=f"crates.io version {candidate.raw_tag} license is missing or NOASSERTION",
+                    license_url=lic_url,
+                ),
+            )
+        assert cand_lic is not None
+        if not licenses_match(baseline, cand_lic):
+            return (
+                cand_lic,
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic,
+                    reason=f"license changed on crates.io version {candidate.raw_tag}",
+                    license_url=lic_url,
+                ),
+            )
+        return cand_lic, None
+
+    if source == "github_release":
+        repo = entry["repo"]
+        tag = candidate.raw_tag
+        fallback_gh_lic_url = f"https://github.com/{repo}/blob/{urllib.parse.quote(tag, safe='.')}/LICENSE"
+        lic_api_url = f"https://api.github.com/repos/{repo}/license?ref={urllib.parse.quote(tag)}"
+        try:
+            lic_payload = fetch_json(lic_api_url, gh_headers)
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            return (
+                "unreadable",
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license="unreadable",
+                    reason=f"could not read GitHub license at tag {tag} ({exc})",
+                    license_url=fallback_gh_lic_url,
+                ),
+            )
+        lic_obj = lic_payload.get("license") if isinstance(lic_payload, dict) else None
+        raw_spdx = lic_obj.get("spdx_id") if isinstance(lic_obj, dict) else None
+        lic_url = (
+            str(lic_payload.get("html_url"))
+            if isinstance(lic_payload, dict) and lic_payload.get("html_url")
+            else fallback_gh_lic_url
+        )
+        cand_lic = str(raw_spdx).strip() if isinstance(raw_spdx, str) and raw_spdx.strip() else None
+        if is_unverified_license(cand_lic):
+            return (
+                cand_lic or "unreadable",
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic or "unreadable",
+                    reason=f"GitHub license spdx_id at tag {tag} is missing or NOASSERTION",
+                    license_url=lic_url,
+                ),
+            )
+        assert cand_lic is not None
+        if not licenses_match(baseline, cand_lic):
+            return (
+                cand_lic,
+                LicenseHold(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    old_license=baseline,
+                    new_license=cand_lic,
+                    reason=f"GitHub repository license changed at tag {tag}",
+                    license_url=lic_url,
+                ),
+            )
+        return cand_lic, None
+
+    return (
+        "unreadable",
+        LicenseHold(
+            slug=slug,
+            source=source,
+            current_version=current_ver,
+            candidate_version=candidate.version,
+            old_license=baseline,
+            new_license="unreadable",
+            reason=f"unsupported source {source!r} for license verification",
+            license_url=default_license_url,
+        ),
+    )
+
+
 def check_all_contenders(
     repo_root: Path,
     *,
@@ -458,13 +1266,16 @@ def check_all_contenders(
     apply: bool = False,
     fetch_json: Callable[[str, dict[str, str] | None], Any] = default_fetch_json,
     github_token: str = "",
-) -> tuple[list[VersionBump], list[str]]:
+) -> CheckResult:
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     manifest_path = repo_root / "adapters" / "versions.json"
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    seed_repo_urls = _load_seed_repo_urls(repo_root)
 
     bumps: list[VersionBump] = []
+    license_holds: list[LicenseHold] = []
     warnings: list[str] = []
+    statuses: list[ContenderStatus] = []
 
     gh_headers: dict[str, str] = {}
     if github_token.strip():
@@ -472,32 +1283,58 @@ def check_all_contenders(
 
     for entry in entries:
         slug = entry["slug"]
-        if entry.get("frozen", False):
-            continue
-        source = entry.get("source")
+        source = str(entry.get("source") or "")
+        baseline_license = str(entry.get("license") or "").strip() or "<missing>"
         current_ver = read_current_pin(repo_root, entry)
-        if not current_ver:
-            warnings.append(f"{slug}: could not read current pinned version")
+
+        if entry.get("frozen", False):
+            statuses.append(
+                ContenderStatus(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver or str(entry.get("frozen_version") or "?"),
+                    candidate_version="-",
+                    baseline_license=baseline_license,
+                    candidate_license=baseline_license,
+                    status="frozen",
+                )
+            )
             continue
 
+        if not current_ver:
+            warnings.append(f"{slug}: could not read current pinned version")
+            statuses.append(
+                ContenderStatus(
+                    slug=slug,
+                    source=source,
+                    current_version="?",
+                    candidate_version="-",
+                    baseline_license=baseline_license,
+                    candidate_license="-",
+                    status="warning",
+                )
+            )
+            continue
+
+        registry_payload: Any = None
         try:
             candidate: CandidateRelease | None = None
             if source == "pypi":
                 pkg = entry["package"]
-                payload = fetch_json(f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/json", None)
-                candidate = select_latest_pypi_release(pkg, payload, now=now_utc, cooldown_hours=cooldown_hours)
+                registry_payload = fetch_json(f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/json", None)
+                candidate = select_latest_pypi_release(pkg, registry_payload, now=now_utc, cooldown_hours=cooldown_hours)
             elif source == "npm":
                 pkg = entry["package"]
-                payload = fetch_json(f"https://registry.npmjs.org/{urllib.parse.quote(pkg, safe='@/')}", None)
-                candidate = select_latest_npm_release(pkg, payload, now=now_utc, cooldown_hours=cooldown_hours)
+                registry_payload = fetch_json(f"https://registry.npmjs.org/{urllib.parse.quote(pkg, safe='@/')}", None)
+                candidate = select_latest_npm_release(pkg, registry_payload, now=now_utc, cooldown_hours=cooldown_hours)
             elif source == "crates_io":
                 pkg = entry["package"]
-                payload = fetch_json(f"https://crates.io/api/v1/crates/{urllib.parse.quote(pkg)}", None)
-                candidate = select_latest_crates_io_release(pkg, payload, now=now_utc, cooldown_hours=cooldown_hours)
+                registry_payload = fetch_json(f"https://crates.io/api/v1/crates/{urllib.parse.quote(pkg)}", None)
+                candidate = select_latest_crates_io_release(pkg, registry_payload, now=now_utc, cooldown_hours=cooldown_hours)
             elif source == "github_release":
                 repo = entry["repo"]
-                payload = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=15", gh_headers)
-                candidate = select_latest_github_release(repo, payload, now=now_utc, cooldown_hours=cooldown_hours)
+                registry_payload = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=15", gh_headers)
+                candidate = select_latest_github_release(repo, registry_payload, now=now_utc, cooldown_hours=cooldown_hours)
             elif source == "chrome_for_testing":
                 channel = urllib.parse.quote(str(entry.get("channel") or "Stable"))
                 platform = urllib.parse.quote(str(entry.get("platform") or "Linux"))
@@ -519,14 +1356,76 @@ def check_all_contenders(
                 )
             else:
                 warnings.append(f"{slug}: unknown source {source!r}")
+                statuses.append(
+                    ContenderStatus(
+                        slug=slug,
+                        source=source,
+                        current_version=current_ver,
+                        candidate_version="-",
+                        baseline_license=baseline_license,
+                        candidate_license="-",
+                        status="warning",
+                    )
+                )
                 continue
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
             warnings.append(f"{slug}: registry check failed ({exc})")
+            statuses.append(
+                ContenderStatus(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version="-",
+                    baseline_license=baseline_license,
+                    candidate_license="-",
+                    status="warning",
+                )
+            )
             continue
 
-        if candidate is None:
+        if candidate is None or compare_versions(candidate.version, current_ver) <= 0:
+            cand_label = candidate.version if candidate is not None else current_ver
+            lic_display = (
+                f"{baseline_license} (skipped)"
+                if source == "chrome_for_testing"
+                else baseline_license
+            )
+            statuses.append(
+                ContenderStatus(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=cand_label,
+                    baseline_license=baseline_license,
+                    candidate_license=lic_display,
+                    status="up-to-date",
+                )
+            )
             continue
-        if compare_versions(candidate.version, current_ver) <= 0:
+
+        verified_license, hold = _verify_candidate_license(
+            repo_root=repo_root,
+            entry=entry,
+            current_ver=current_ver,
+            candidate=candidate,
+            registry_payload=registry_payload,
+            fetch_json=fetch_json,
+            gh_headers=gh_headers,
+            seed_repo_url=seed_repo_urls.get(slug),
+        )
+        if hold is not None:
+            license_holds.append(hold)
+            statuses.append(
+                ContenderStatus(
+                    slug=slug,
+                    source=source,
+                    current_version=current_ver,
+                    candidate_version=candidate.version,
+                    baseline_license=baseline_license,
+                    candidate_license=f"{hold.old_license} -> {hold.new_license}",
+                    status="license-hold",
+                )
+            )
             continue
 
         tag_prefix = str(entry.get("tag_prefix") or "")
@@ -550,35 +1449,106 @@ def check_all_contenders(
                 age_hours=age_hours,
                 source_url=candidate.source_url,
                 files_changed=tuple(changed_files),
+                license=verified_license or baseline_license,
+            )
+        )
+        statuses.append(
+            ContenderStatus(
+                slug=slug,
+                source=source,
+                current_version=current_ver,
+                candidate_version=candidate.version,
+                baseline_license=baseline_license,
+                candidate_license=verified_license or baseline_license,
+                status="bump",
             )
         )
 
-    return bumps, warnings
+    return CheckResult(
+        bumps=bumps,
+        license_holds=license_holds,
+        warnings=warnings,
+        statuses=statuses,
+    )
 
 
-def format_pr_summary(bumps: list[VersionBump], warnings: list[str], cooldown_hours: float) -> str:
+def format_license_holds_section(license_holds: list[LicenseHold]) -> list[str]:
+    if not license_holds:
+        return []
+    lines = [
+        "### License changed: needs a decision",
+        "",
+        "The following contenders were **held** (pins left untouched) because the candidate release's license (or an exact `==`-pinned PyPI dependency's license) differs from the baseline, could not be read, or returned `NOASSERTION`:",
+        "",
+        "| Contender | Current | Candidate | Old License | New License | Details | License File |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for h in license_holds:
+        details = h.reason
+        if h.dependency and h.dependency not in details:
+            details = f"{details} (`{h.dependency}`)"
+        lines.append(
+            f"| `{h.slug}` | `{h.current_version}` | `{h.candidate_version}` | `{h.old_license}` | `{h.new_license}` | {details} | [LICENSE]({h.license_url}) |"
+        )
+    return lines
+
+
+def format_status_table(statuses: list[ContenderStatus]) -> str:
+    lines = [
+        "### Contender Check Status",
+        "",
+        "| Contender | Source | Current | Candidate | License | Status |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for s in statuses:
+        lines.append(
+            f"| `{s.slug}` | `{s.source}` | `{s.current_version}` | `{s.candidate_version}` | `{s.candidate_license}` | {s.status} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def format_pr_summary(
+    bumps: list[VersionBump],
+    warnings: list[str],
+    cooldown_hours: float,
+    license_holds: list[LicenseHold] | None = None,
+) -> str:
+    holds = license_holds or []
     lines = [
         "## Proposed Contender Version Updates",
         "",
-        f"Automated daily check across PyPI, npm, crates.io, and GitHub Releases enforcing a **>={cooldown_hours:g}-hour release cooldown** (frozen contenders remain pinned).",
+        f"Automated daily check across PyPI, npm, crates.io, GitHub Releases, and Chrome for Testing enforcing a **>={cooldown_hours:g}-hour release cooldown** and SPDX license verification (frozen contenders remain pinned).",
         "",
-        "| Contender | Source | Current | Proposed | Published (UTC) | Age | Release |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for b in bumps:
-        pub = b.published_at.strftime("%Y-%m-%d %H:%M UTC")
-        lines.append(
-            f"| `{b.slug}` | `{b.source}` | `{b.current_version}` | `{b.proposed_version}` | {pub} | {b.age_hours:.1f}h | [Link]({b.source_url}) |"
+    if bumps:
+        lines.extend(
+            [
+                "| Contender | Source | Current | Proposed | License | Published (UTC) | Age | Release |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
         )
-    lines.extend(
-        [
-            "",
-            "### Rollout Checklist",
-            "- [ ] Review upstream changelogs for breaking changes",
-            "- [ ] Run CI and staging adapter build + smoke test before merging",
-            "- [ ] Verify `/healthz` reports the updated `tool_version` after deploy",
-        ]
-    )
+        for b in bumps:
+            pub = b.published_at.strftime("%Y-%m-%d %H:%M UTC")
+            lines.append(
+                f"| `{b.slug}` | `{b.source}` | `{b.current_version}` | `{b.proposed_version}` | `{b.license}` | {pub} | {b.age_hours:.1f}h | [Link]({b.source_url}) |"
+            )
+        lines.extend(
+            [
+                "",
+                "### Rollout Checklist",
+                "- [ ] Review upstream changelogs for breaking changes",
+                "- [ ] Confirm old and new versions match the expected license baseline",
+                "- [ ] Run CI and staging adapter build + smoke test before merging",
+                "- [ ] Verify `/healthz` reports the updated `tool_version` after deploy",
+            ]
+        )
+    else:
+        lines.append("No eligible version bumps found.")
+
+    if holds:
+        lines.append("")
+        lines.extend(format_license_holds_section(holds))
+
     if warnings:
         lines.extend(["", "### Checker Warnings"])
         for w in warnings:
@@ -586,12 +1556,32 @@ def format_pr_summary(bumps: list[VersionBump], warnings: list[str], cooldown_ho
     return "\n".join(lines) + "\n"
 
 
+def format_holds_issue_body(license_holds: list[LicenseHold], cooldown_hours: float) -> str:
+    lines = [
+        "## Contender License Holds",
+        "",
+        f"Automated daily check (>= {cooldown_hours:g}-hour release cooldown) held the following contender updates because a license changed, could not be verified, or returned `NOASSERTION`. No adapter pins were bumped.",
+        "",
+    ]
+    lines.extend(format_license_holds_section(license_holds))
+    lines.extend(
+        [
+            "",
+            "### Required Action",
+            "- Inspect the upstream `LICENSE` file for each held contender.",
+            '- Either freeze the contender in `adapters/versions.json` at the last acceptable version, or approve and update the baseline `"license"` in `adapters/versions.json` before bumping.',
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Check contender versions with >=24h cooldown.")
+    parser = argparse.ArgumentParser(description="Check contender versions with >=24h cooldown and license guard.")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--cooldown-hours", type=float, default=DEFAULT_COOLDOWN_HOURS)
     parser.add_argument("--apply", action="store_true", help="Apply eligible version bumps to adapter manifests")
     parser.add_argument("--summary-file", default="", help="Write Markdown PR summary to path")
+    parser.add_argument("--holds-file", default="", help="Write Markdown license-holds issue body to path (only when holds exist)")
     args = parser.parse_args(argv)
 
     if args.cooldown_hours < 24:
@@ -599,24 +1589,39 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     repo_root = Path(args.repo_root).resolve()
-    bumps, warnings = check_all_contenders(
+    result = check_all_contenders(
         repo_root,
         cooldown_hours=args.cooldown_hours,
         apply=args.apply,
         github_token=os.environ.get("GITHUB_TOKEN", ""),
     )
 
-    for w in warnings:
+    for w in result.warnings:
         print(f"WARN: {w}", file=sys.stderr)
 
-    if not bumps:
-        print("All non-frozen contenders are up to date (respecting >=24h release cooldown).")
+    if args.holds_file and result.license_holds:
+        Path(args.holds_file).write_text(
+            format_holds_issue_body(result.license_holds, args.cooldown_hours),
+            encoding="utf-8",
+        )
+
+    summary = format_pr_summary(
+        result.bumps,
+        result.warnings,
+        args.cooldown_hours,
+        license_holds=result.license_holds,
+    )
+    if args.summary_file and (result.bumps or result.license_holds):
+        Path(args.summary_file).write_text(summary, encoding="utf-8")
+
+    if not args.apply:
+        print(format_status_table(result.statuses))
+
+    if not result.bumps and not result.license_holds:
+        print("All non-frozen contenders are up to date (respecting >=24h release cooldown and license baselines).")
         return 0
 
-    summary = format_pr_summary(bumps, warnings, args.cooldown_hours)
     print(summary)
-    if args.summary_file:
-        Path(args.summary_file).write_text(summary, encoding="utf-8")
     return 0
 
 
