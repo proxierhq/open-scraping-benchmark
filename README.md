@@ -1,3 +1,13 @@
+<p align="left">
+  <a href="https://proxier.com/benchmarks/open-scraping">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/proxier-logo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./assets/proxier-logo-light.svg" />
+      <img alt="Proxier" src="./assets/proxier-logo-light.svg" width="56" height="56" />
+    </picture>
+  </a>
+</p>
+
 # Open Scraping Benchmark
 
 Daily, reproducible, open-source benchmark comparing 20 HTTP and browser web scraping tools across 150 real public websites — measuring **Success Rate (%)**, **Speed (p50/p95 latency)**, and **Memory Usage (p50/p95 container or stack cgroup peak MB)**.
