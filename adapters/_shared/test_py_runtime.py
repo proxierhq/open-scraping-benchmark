@@ -3009,6 +3009,59 @@ if __name__ == "__main__":
             ),
             "proxy_error",
         )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError("RuntimeError: GeoIP resolution timed out after 20.0s")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError("GeoIP resolution failed: could not discover the egress IP")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://docs.example.com/geoip-resolution")
+            ),
+            "network_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('DNS resolution failed for "https://docs.example.com/?q=why geoip resolution failed"')
+            ),
+            "network_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('DNS resolution failed for "https://docs.example.com/?q=why geoip resolution failed".')
+            ),
+            "network_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('DNS resolution failed for "https://docs.example.com/?q=why "geoip resolution failed""')
+            ),
+            "network_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('Error: "https://example.com/ failed: "ERR_TUNNEL_CONNECTION_FAILED"')
+            ),
+            "proxy_error",
+        )
+        # Unicode characters that expand in length under str.lower() (like U+0130 'İ')
+        # must never cause _strip_urls to desynchronize or hang.
+        from _shared.py_runtime import _detect_chrome_proxy_error_code
+
+        self.assertEqual(
+            _detect_chrome_proxy_error_code(
+                "chrome-error://chromewebdata/",
+                "İ" * 8 + " http://x ERR_TUNNEL_CONNECTION_FAILED",
+            ),
+            "ERR_TUNNEL_CONNECTION_FAILED",
+        )
         # Ordinary page navigation timeouts must remain timeout, even when the call-log URL
         # contains an error code string like /ERR_TUNNEL_CONNECTION_FAILED.
         self.assertEqual(
@@ -3903,6 +3956,198 @@ if __name__ == "__main__":
         async_snap = asyncio.run(read_rendered_snapshot_async(AsyncPage(), max_text_chars=4000))
         self.assertEqual(async_snap["inner_text_len"], 7500)
         self.assertEqual(len(async_snap["inner_text"]), 4000)
+
+    def test_terminate_process_group_kills_and_reaps_when_timer_thread_exhausted(self) -> None:
+        import errno
+        import os
+        import signal
+        import threading
+        import time
+        from unittest import mock
+
+        from _shared import py_runtime
+
+        class FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.wait_calls: list[float | None] = []
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls.append(timeout)
+                self.returncode = -signal.SIGKILL
+                return self.returncode
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+        for start_exc in (
+            RuntimeError("can't start new thread"),
+            BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+        ):
+            proc = FakeProc(pid=424242)
+            killpg_calls: list[tuple[int, int]] = []
+            kill_calls: list[tuple[int, int]] = []
+            tagged_scans = [[900001, 900002], [900002], []]
+
+            def fake_iter_tagged(_tag: str, deadline: float | None = None):
+                self.assertIsNotNone(deadline)
+                self.assertGreater(deadline, time.monotonic())
+                return iter([900001, 900002])
+
+            def fake_find_tagged(_tag: str, deadline: float | None = None) -> list[int]:
+                self.assertIsNotNone(deadline)
+                return tagged_scans.pop(0) if tagged_scans else []
+
+            with (
+                mock.patch.object(threading.Timer, "start", side_effect=start_exc),
+                mock.patch.object(os, "killpg", side_effect=lambda p, sig: killpg_calls.append((p, sig))),
+                mock.patch.object(os, "kill", side_effect=lambda p, sig: kill_calls.append((p, sig))),
+                mock.patch.object(py_runtime, "_iter_tagged_pids", side_effect=fake_iter_tagged),
+                mock.patch.object(py_runtime, "_find_tagged_pids", side_effect=fake_find_tagged),
+            ):
+                # Pass an already-expired hard_stop to prove emergency cleanup still
+                # SIGKILLs the PGID and tagged descendants and reaps the child leader.
+                py_runtime._terminate_process_group(
+                    proc,  # type: ignore[arg-type]
+                    worker_tag="worker-pid-exhausted",
+                    already_exited=False,
+                    hard_stop=time.monotonic() - 0.1,
+                )
+
+            self.assertEqual(killpg_calls, [(424242, signal.SIGKILL)])
+            self.assertIn((900001, signal.SIGKILL), kill_calls)
+            self.assertIn((900002, signal.SIGKILL), kill_calls)
+            self.assertEqual(proc.returncode, -signal.SIGKILL)
+            self.assertEqual(len(proc.wait_calls), 1)
+            self.assertGreaterEqual(proc.wait_calls[0] or 0.0, 0.5)
+
+    def test_terminate_process_group_sweeps_detached_descendants_when_exited_at_expired_hard_stop(self) -> None:
+        import os
+        import signal
+        import time
+        from unittest import mock
+
+        from _shared import py_runtime
+
+        class ExitedProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+        proc = ExitedProc(pid=434343)
+        killpg_calls: list[tuple[int, int]] = []
+        kill_calls: list[tuple[int, int]] = []
+        straggler_scans = [[910002], []]
+
+        def fake_iter_tagged(_tag: str, deadline: float | None = None):
+            self.assertIsNotNone(deadline)
+            self.assertGreater(deadline, time.monotonic())
+            return iter([910001])
+
+        def fake_find_tagged(_tag: str, deadline: float | None = None) -> list[int]:
+            self.assertIsNotNone(deadline)
+            return straggler_scans.pop(0) if straggler_scans else []
+
+        with (
+            mock.patch.object(os, "killpg", side_effect=lambda p, sig: killpg_calls.append((p, sig))),
+            mock.patch.object(os, "kill", side_effect=lambda p, sig: kill_calls.append((p, sig))),
+            mock.patch.object(py_runtime, "_iter_tagged_pids", side_effect=fake_iter_tagged),
+            mock.patch.object(py_runtime, "_find_tagged_pids", side_effect=fake_find_tagged),
+        ):
+            py_runtime._terminate_process_group(
+                proc,  # type: ignore[arg-type]
+                worker_tag="worker-exited-expired",
+                already_exited=True,
+                hard_stop=time.monotonic() - 0.1,
+            )
+
+        self.assertEqual(killpg_calls, [(434343, signal.SIGKILL)])
+        self.assertIn((910001, signal.SIGKILL), kill_calls)
+        self.assertIn((910002, signal.SIGKILL), kill_calls)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_terminate_process_group_tracks_and_later_reaps_timed_out_leader(self) -> None:
+        import os
+        import signal
+        import subprocess
+        import time
+        from unittest import mock
+
+        from _shared import py_runtime
+
+        class SlowExitProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.poll_count = 0
+                self.ready_to_reap = False
+                self.raise_on_next_poll = False
+
+            def wait(self, timeout: float | None = None) -> int:
+                raise subprocess.TimeoutExpired(cmd=["python3"], timeout=timeout or 0.05)
+
+            def poll(self) -> int | None:
+                self.poll_count += 1
+                if self.raise_on_next_poll:
+                    self.raise_on_next_poll = False
+                    raise InterruptedError("interrupted waitpid")
+                if self.ready_to_reap:
+                    self.returncode = -signal.SIGKILL
+                return self.returncode
+
+        proc = SlowExitProc(pid=444444)
+        with (
+            mock.patch.object(os, "killpg"),
+            mock.patch.object(py_runtime, "_iter_tagged_pids", return_value=iter([])),
+            mock.patch.object(py_runtime, "_find_tagged_pids", return_value=[]),
+        ):
+            py_runtime._terminate_process_group(
+                proc,  # type: ignore[arg-type]
+                worker_tag="worker-slow-reap",
+                already_exited=True,
+                hard_stop=time.monotonic() + 0.1,
+            )
+
+        self.assertIn(proc, py_runtime._UNREAPED_PROCS)
+        self.assertIsNone(proc.returncode)
+
+        # A transient poll() failure must retain ownership so the next pass still reaps it.
+        proc.raise_on_next_poll = True
+        py_runtime._reap_pending_procs()
+        self.assertIn(proc, py_runtime._UNREAPED_PROCS)
+        self.assertIsNone(proc.returncode)
+
+        proc.ready_to_reap = True
+        py_runtime._reap_pending_procs()
+        self.assertNotIn(proc, py_runtime._UNREAPED_PROCS)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+    def test_memory_sampler_falls_back_gracefully_when_thread_start_fails(self) -> None:
+        import errno
+        import threading
+        from unittest import mock
+
+        from _shared.py_runtime import MemorySampler
+
+        for start_exc in (
+            RuntimeError("can't start new thread"),
+            BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+        ):
+            sampler = MemorySampler(cgroup_paths=())
+            with mock.patch.object(threading.Thread, "start", side_effect=start_exc):
+                sampler.start()
+            self.assertIsNone(sampler._thread)
+            peak_mb, scope = sampler.stop()
+            self.assertGreater(peak_mb, 0.0)
+            self.assertEqual(scope, "process_fallback")
 
 
 if __name__ == "__main__":

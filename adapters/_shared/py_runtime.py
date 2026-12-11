@@ -428,7 +428,71 @@ def encode_screenshot_webp_b64(
         return ""
 
 
-_URL_RE = re.compile(r'"(?:https?://(?:\\[^\s]|[^\s\\"<>]|"(?![:,}\]\s]))+)"|https?://[^\s<>]+', re.IGNORECASE)
+_URL_RE = re.compile(r'"(?:https?://(?:\\[^\r\n]|[^\\"<>\r\n]|"(?![:,}\]\)\s]|$))+)"|https?://[^\s<>]+', re.IGNORECASE)
+
+
+def _strip_urls(text: str) -> str:
+    """Strip http(s) URLs (including quoted URLs with literal spaces) without swallowing unclosed quotes."""
+    if not text:
+        return ""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i : i + 7].lower() == "http://" or text[i : i + 8].lower() == "https://":
+            quoted = i > 0 and text[i - 1] == '"'
+            if quoted:
+                j = i
+                closed_at = -1
+                seen_space = False
+                in_inner_quote = False
+                while j < n:
+                    ch = text[j]
+                    if ch in ("\n", "\r", "<", ">"):
+                        break
+                    if ch.isspace():
+                        seen_space = True
+                        j += 1
+                        continue
+                    if ch == "\\" and j + 1 < n and text[j + 1] not in ("\n", "\r"):
+                        j += 2
+                        continue
+                    if ch == '"':
+                        if in_inner_quote:
+                            in_inner_quote = False
+                            j += 1
+                            continue
+                        if j + 1 >= n or text[j + 1].isspace() or text[j + 1] in (",", ":", ".", ";", "}", "]", ")"):
+                            closed_at = j
+                            break
+                        if seen_space:
+                            # Distinguish an unclosed URL quote followed by a separate quoted
+                            # diagnostic (odd remaining quotes) from an embedded quoted query
+                            # inside a closed URL (even remaining quotes).
+                            rem_quotes = 0
+                            k = j + 1
+                            while k < n and text[k] not in ("\n", "\r", "<", ">"):
+                                if text[k] == "\\" and k + 1 < n and text[k + 1] not in ("\n", "\r"):
+                                    k += 2
+                                    continue
+                                if text[k] == '"':
+                                    rem_quotes += 1
+                                k += 1
+                            if rem_quotes % 2 == 1:
+                                break
+                            in_inner_quote = True
+                    j += 1
+                if closed_at != -1:
+                    i = closed_at
+                    continue
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in ("<", ">"):
+                j += 1
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 _CHROME_PROXY_ERROR_CODES = frozenset({
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -451,6 +515,8 @@ _EXPLICIT_PROXY_ERROR_TOKENS = (
     "proxyconnect",
     "geoiperror",
     "geotimezoneerror",
+    "geoip resolution",
+    "could not discover the egress ip",
     "egress ip through the proxy",
     "proxy's region",
     "proxy\u2019s region",
@@ -464,7 +530,7 @@ def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) ->
     if "\ncall log:" in msg:
         msg = msg.split("\ncall log:", 1)[0]
     if strip_urls:
-        msg = _URL_RE.sub("", msg)
+        msg = _strip_urls(msg)
     return f"{name} {msg}"
 
 
@@ -477,7 +543,7 @@ def _detect_chrome_proxy_error_code(final_url: str, visible_text: str, html_text
         if div_matches:
             code = div_matches[-1].upper()
             return code if code in _CHROME_PROXY_ERROR_CODES else ""
-    stripped = _URL_RE.sub("", visible_text or "")
+    stripped = _strip_urls(visible_text or "")
     matches = _CHROME_ANY_ERROR_CODE_RE.findall(stripped)
     if not matches:
         return ""
@@ -621,8 +687,13 @@ class MemorySampler:
     def start(self) -> None:
         self._pin_scope()
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="cgroup-mem-sampler", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run_loop, name="cgroup-mem-sampler", daemon=True)
+        try:
+            thread.start()
+        except (RuntimeError, OSError):
+            self._thread = None
+        else:
+            self._thread = thread
 
     def stop(self) -> tuple[float, str]:
         self._stop_event.set()
@@ -1484,6 +1555,37 @@ def _wait_child_without_reaping(pid: int, timeout_sec: float) -> bool:
         time.sleep(min(0.05, rem))
 
 
+_UNREAPED_PROCS_LOCK = threading.Lock()
+_UNREAPED_PROCS: list[subprocess.Popen[Any]] = []
+
+
+def _track_unreaped_proc(proc: subprocess.Popen[Any]) -> None:
+    """Retain ownership of a child whose bounded wait timed out so later passes reap it."""
+    if proc.returncode is not None:
+        return
+    with _UNREAPED_PROCS_LOCK:
+        if all(existing is not proc for existing in _UNREAPED_PROCS):
+            _UNREAPED_PROCS.append(proc)
+
+
+def _reap_pending_procs() -> None:
+    """Non-blockingly reap any previously timed-out child leaders that have since exited."""
+    with _UNREAPED_PROCS_LOCK:
+        if not _UNREAPED_PROCS:
+            return
+        remaining: list[subprocess.Popen[Any]] = []
+        for proc in _UNREAPED_PROCS:
+            try:
+                if proc.poll() is None:
+                    remaining.append(proc)
+            except ChildProcessError:
+                pass
+            except Exception:
+                if getattr(proc, "returncode", None) is None:
+                    remaining.append(proc)
+        _UNREAPED_PROCS[:] = remaining
+
+
 def _terminate_process_group(
     proc: subprocess.Popen[Any],
     *,
@@ -1521,15 +1623,30 @@ def _terminate_process_group(
                 pass
 
     hard_timer: threading.Timer | None = None
+    pid_exhausted = False
     if hard_stop is not None and proc.returncode is None and not already_exited:
-        hard_timer = threading.Timer(max(0.0, hard_stop - time.monotonic()), _sigkill_pgid_once)
-        hard_timer.daemon = True
-        hard_timer.start()
+        timer = threading.Timer(max(0.0, hard_stop - time.monotonic()), _sigkill_pgid_once)
+        timer.daemon = True
+        try:
+            timer.start()
+        except (RuntimeError, OSError):
+            # Container PID/thread limit is exhausted: skip graceful SIGTERM wait
+            # and escalate straight to SIGKILL so browser PIDs are reclaimed immediately.
+            pid_exhausted = True
+        else:
+            hard_timer = timer
+
+    emergency_floor = 0.5 if pid_exhausted else (0.15 if already_exited else 0.0)
+    kill_deadline = (
+        max(hard_stop, time.monotonic() + emergency_floor)
+        if emergency_floor > 0.0 and hard_stop is not None
+        else hard_stop
+    )
 
     try:
         if proc.returncode is None:
             known_tagged: list[int] = []
-            if not already_exited:
+            if not already_exited and not pid_exhausted:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
                 except ProcessLookupError:
@@ -1566,8 +1683,8 @@ def _terminate_process_group(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            # Rescan within hard_stop and signal any newly spawned detached children immediately.
-            for pid in _iter_tagged_pids(worker_tag, deadline=hard_stop):
+            # Rescan within kill_deadline and signal any newly spawned detached children immediately.
+            for pid in _iter_tagged_pids(worker_tag, deadline=kill_deadline):
                 if pid in already_killed:
                     continue
                 already_killed.add(pid)
@@ -1580,8 +1697,9 @@ def _terminate_process_group(
             hard_timer.cancel()
         with killpg_lock:
             killpg_done = True
+        reap_floor = 0.5 if pid_exhausted else 0.05
         reap_timeout = (
-            max(0.05, min(1.5, hard_stop - time.monotonic()))
+            max(reap_floor, min(1.5, hard_stop - time.monotonic()))
             if hard_stop is not None
             else 1.5
         )
@@ -1589,11 +1707,25 @@ def _terminate_process_group(
             proc.wait(timeout=reap_timeout)
         except Exception:
             pass
-    if worker_tag and (hard_stop is None or time.monotonic() < hard_stop):
-        for attempt in range(2):
-            if hard_stop is not None and time.monotonic() >= hard_stop:
+        if proc.returncode is None:
+            try:
+                if proc.poll() is None:
+                    _track_unreaped_proc(proc)
+            except Exception:
+                _track_unreaped_proc(proc)
+        _reap_pending_procs()
+    straggler_deadline = (
+        max(hard_stop, time.monotonic() + emergency_floor)
+        if emergency_floor > 0.0 and hard_stop is not None
+        else hard_stop
+    )
+    max_straggler_passes = 5 if pid_exhausted else 2
+    straggler_sleep = 0.05 if pid_exhausted else 0.02
+    if worker_tag and (straggler_deadline is None or time.monotonic() < straggler_deadline):
+        for attempt in range(max_straggler_passes):
+            if straggler_deadline is not None and time.monotonic() >= straggler_deadline:
                 break
-            stragglers = _find_tagged_pids(worker_tag, deadline=hard_stop)
+            stragglers = _find_tagged_pids(worker_tag, deadline=straggler_deadline)
             if not stragglers:
                 break
             for pid in stragglers:
@@ -1601,8 +1733,12 @@ def _terminate_process_group(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            if attempt == 0:
-                sleep_sec = 0.02 if hard_stop is None else max(0.0, min(0.02, hard_stop - time.monotonic()))
+            if attempt + 1 < max_straggler_passes:
+                sleep_sec = (
+                    straggler_sleep
+                    if straggler_deadline is None
+                    else max(0.0, min(straggler_sleep, straggler_deadline - time.monotonic()))
+                )
                 if sleep_sec > 0:
                     time.sleep(sleep_sec)
 
@@ -1621,6 +1757,7 @@ def run_scrape_in_subprocess(
     detached setsid() browser children) is killed unconditionally within
     timeout_ms + grace_sec, preventing a stalled target from deadlocking the mutex.
     """
+    _reap_pending_procs()
     total_budget = max(0.05, req.timeout_ms / 1000.0) + max(0.2, float(grace_sec))
     hard_stop = time.monotonic() + total_budget
     term_reserve_sec = min(0.8, max(0.05, float(grace_sec) * 0.25))

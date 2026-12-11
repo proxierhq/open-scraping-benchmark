@@ -928,8 +928,8 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	if resp == nil {
 		return false
 	}
-	// Never retry permanent proxy authentication (HTTP 407) or configuration failures.
-	if resp.HTTPStatus == 407 {
+	// Never retry permanent proxy authentication (HTTP 407) or policy denial (HTTP 403).
+	if resp.HTTPStatus == 407 || resp.HTTPStatus == 403 {
 		return false
 	}
 	kind := strings.ToLower(strings.TrimSpace(resp.ErrorKind))
@@ -987,6 +987,8 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		"socks_connection_failed",
 		"geoiperror",
 		"geotimezoneerror",
+		"geoip resolution",
+		"could not discover the egress ip",
 		"egress ip through the proxy",
 		"proxy's region",
 		"proxy\u2019s region",
@@ -1044,7 +1046,7 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 	}
 	isDialTarget := func(beforeWord string) bool {
 		b := strings.TrimRight(beforeWord, " \t")
-		for _, d := range []string{"dial tcp", "dial tcp4", "dial tcp6", "dial udp", "dial udp4", "dial udp6", "dial ip", "lookup", "connect to", "connecting to"} {
+		for _, d := range []string{"dial tcp", "dial tcp4", "dial tcp6", "dial udp", "dial udp4", "dial udp6", "dial ip", "lookup", "connect to", "connecting to", "at"} {
 			if strings.HasSuffix(b, d) {
 				prev := len(b) - len(d) - 1
 				if prev < 0 || !isIdentOrHostChar(b[prev]) {
@@ -1079,7 +1081,12 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 		afterIPv6Colon := isIPv6Continuation(end)
 		afterDotDigit := end+1 < len(s) && s[end] == '.' && isDigit(s[end+1])
 		if !beforeWordOrDot && !afterWord && !afterIPv6Colon && !afterDotDigit {
-			prefix := strings.TrimRight(s[:start], " \t")
+			parenWrapped := start > 0 && s[start-1] == '(' && end < len(s) && s[end] == ')'
+			prefixEnd := start
+			if parenWrapped {
+				prefixEnd = start - 1
+			}
+			prefix := strings.TrimRight(s[:prefixEnd], " \t")
 			suffix := strings.TrimLeft(s[end:], " \t:")
 			adjacentColonBefore := start > 0 && s[start-1] == ':'
 			for _, p := range []string{
@@ -1088,6 +1095,18 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 				"status",
 				"status:",
 				"status=",
+				"httpstatus",
+				"httpstatus:",
+				"httpstatus=",
+				"http_status",
+				"http_status:",
+				"http_status=",
+				"status_code",
+				"status_code:",
+				"status_code=",
+				"statuscode",
+				"statuscode:",
+				"statuscode=",
 				"code",
 				"code:",
 				"http",
@@ -1109,6 +1128,19 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 							continue
 						}
 						return true
+					}
+				}
+			}
+			if parenWrapped {
+				if end+1 < len(s) && s[end+1] == ':' {
+					return true
+				}
+				for _, p := range []string{"failed", "denied", "rejected", "blocked", "resolution", "proxy", "tunnel", "connect"} {
+					if strings.HasSuffix(prefix, p) {
+						prevIdx := len(prefix) - len(p) - 1
+						if prevIdx < 0 || !isIdentOrHostChar(prefix[prevIdx]) {
+							return true
+						}
 					}
 				}
 			}
@@ -1141,27 +1173,83 @@ func extractDiagnosticMessage(raw string) string {
 	for i := 0; i < len(lower); {
 		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
 			quoted := i > 0 && lower[i-1] == '"'
+			if quoted {
+				j := i
+				closedAt := -1
+				seenSpace := false
+				inInnerQuote := false
+				for j < len(lower) {
+					r, size := utf8.DecodeRuneInString(lower[j:])
+					if r == '\n' || r == '\r' || r == '<' || r == '>' {
+						break
+					}
+					if unicode.IsSpace(r) {
+						seenSpace = true
+						j += size
+						continue
+					}
+					if r == '\\' && j+size < len(lower) {
+						nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
+						if nextR != '\n' && nextR != '\r' {
+							j += size + nextSize
+							continue
+						}
+					}
+					if r == '"' {
+						if inInnerQuote {
+							inInnerQuote = false
+							j += size
+							continue
+						}
+						if j+size >= len(lower) {
+							closedAt = j
+							break
+						}
+						next, _ := utf8.DecodeRuneInString(lower[j+size:])
+						if unicode.IsSpace(next) || next == ',' || next == ':' || next == '.' || next == ';' || next == '}' || next == ']' || next == ')' {
+							closedAt = j
+							break
+						}
+						if seenSpace {
+							// Distinguish an unclosed URL quote followed by a separate quoted
+							// diagnostic (odd remaining quotes) from an embedded quoted query
+							// inside a closed URL (even remaining quotes).
+							remQuotes := 0
+							for k := j + size; k < len(lower); {
+								kr, ksize := utf8.DecodeRuneInString(lower[k:])
+								if kr == '\n' || kr == '\r' || kr == '<' || kr == '>' {
+									break
+								}
+								if kr == '\\' && k+ksize < len(lower) {
+									knr, knsize := utf8.DecodeRuneInString(lower[k+ksize:])
+									if knr != '\n' && knr != '\r' {
+										k += ksize + knsize
+										continue
+									}
+								}
+								if kr == '"' {
+									remQuotes++
+								}
+								k += ksize
+							}
+							if remQuotes%2 == 1 {
+								break
+							}
+							inInnerQuote = true
+						}
+					}
+					j += size
+				}
+				if closedAt != -1 {
+					i = closedAt
+					continue
+				}
+			}
 			j := i
 			for j < len(lower) {
 				r, size := utf8.DecodeRuneInString(lower[j:])
 				if unicode.IsSpace(r) || r == '<' || r == '>' {
 					break
-				}
-				if quoted && r == '\\' && j+size < len(lower) {
-					nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
-					if !unicode.IsSpace(nextR) {
-						j += size + nextSize
-						continue
-					}
-				}
-				if quoted && r == '"' {
-					if j+size >= len(lower) {
-						break
-					}
-					next, _ := utf8.DecodeRuneInString(lower[j+size:])
-					if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' {
-						break
-					}
 				}
 				j += size
 			}
