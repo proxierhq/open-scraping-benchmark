@@ -2802,6 +2802,7 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		{name: "CONNECT tunnel policy denial response:403: Access Denied", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response:403: Access Denied"}, want: false},
 		{name: "CONNECT tunnel policy denial response:403: Policy Denied", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "response:403: Policy Denied"}, want: false},
 		{name: "CONNECT tunnel policy denial response:403: Connection refused by policy", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response:403: Connection refused by policy"}, want: false},
+		{name: "CONNECT tunnel policy denial HTTP/2.0 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed: received HTTP/2.0 403"}, want: false},
 		{name: "http.client tunnel connection failed 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Tunnel connection failed: 403"}, want: false},
 		{name: "transient 502 with 403 inside port number", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp 10.0.0.1:14032: 502 Bad Gateway"}, want: true},
 		{name: "transient DNS error with 403proxy inside hostname", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp: dial tcp: lookup p403proxy.example on 127.0.0.11:53: server misbehaving"}, want: true},

@@ -1300,37 +1300,34 @@ func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.
 }
 
 func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
-	t.Run("human verification person or robot interstitial blocked", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			url  string
-			body string
-		}{
-			{
-				name: "scripts and bots copy",
-				url:  "https://travel.example.net/flights",
-				body: "Are you a person or a robot? Please don't take this personally - some scripts and bots are remarkably lifelike these days!",
-			},
-			{
-				name: "exact /px/captcha-v2/ endpoint",
-				url:  "https://travel.example.net/sttc/px/captcha-v2/",
-				body: "Are you a person or a robot? Complete this verification step to continue.",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				got := ClassifyTier1(Input{
-					TargetURL:         "https://travel.example.net/flights",
-					FinalURL:          tc.url,
-					HTTPStatus:        200,
-					Title:             "Travel Search",
-					ContentType:       "text/html",
-					BodyBytes:         7800,
-					VisibleTextSample: tc.body,
-				})
-				if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_human_verification" {
-					t.Fatalf("got (%q, %q), want (blocked, bot_wall_human_verification)", got.Outcome, got.Reason)
-				}
-			})
+	t.Run("human verification person or robot interstitial blocked or escalated", func(t *testing.T) {
+		exactPath := ClassifyTier1(Input{
+			TargetURL:         "https://travel.example.net/flights",
+			FinalURL:          "https://travel.example.net/sttc/px/captcha-v2/",
+			HTTPStatus:        200,
+			Title:             "Travel Search",
+			ContentType:       "text/html",
+			BodyBytes:         7800,
+			VisibleTextSample: "Are you a person or a robot? Complete this verification step to continue.",
+		})
+		if exactPath.Outcome != Tier1Blocked || exactPath.Reason != "bot_wall_human_verification" {
+			t.Fatalf("exact /px/captcha-v2/ got (%q, %q), want (blocked, bot_wall_human_verification)", exactPath.Outcome, exactPath.Reason)
+		}
+
+		// Without a CAPTCHA endpoint path, challenge copy above minHTMLPassRunes escalates
+		// to Tier 2 (fallback pass) rather than hard-blocking so support pages can pass.
+		copyOnly := ClassifyTier1(Input{
+			TargetURL:   "https://travel.example.net/flights",
+			FinalURL:    "https://travel.example.net/flights",
+			HTTPStatus:  200,
+			Title:       "Travel Search",
+			ContentType: "text/html",
+			BodyBytes:   7800,
+			VisibleTextSample: "Are you a person or a robot? Please don't take this personally - some scripts and bots are remarkably lifelike these days! " +
+				"Still having problems accessing the page? Try checking you have JavaScript and cookies turned on and that your browser isn't blocking them from loading.",
+		})
+		if copyOnly.Outcome != Tier1Ambiguous || copyOnly.FallbackVerdict != VerdictPass || copyOnly.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("copy-only got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", copyOnly.Outcome, copyOnly.FallbackVerdict, copyOnly.Reason)
 		}
 	})
 
@@ -1503,59 +1500,64 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		}
 	})
 
-	t.Run("spanish security captcha and trace-id login gate blocked", func(t *testing.T) {
+	t.Run("spanish security captcha and trace-id login gate escalate to Tier 2 without hard-blocking FAQs", func(t *testing.T) {
 		captcha := ClassifyTier1(Input{
-			TargetURL:         "https://shop.example.mx/items",
-			FinalURL:          "https://shop.example.mx/items",
-			HTTPStatus:        200,
-			Title:             "Seguridad — Tienda",
-			ContentType:       "text/html",
-			BodyBytes:         71000,
-			VisibleTextSample: "Por seguridad, completa este paso. No soy un robot reCAPTCHA. Trace ID: 31b5fec9-af8c-4289-ba69-1c15b8ba7350",
+			TargetURL:   "https://shop.example.mx/items",
+			FinalURL:    "https://shop.example.mx/items",
+			HTTPStatus:  200,
+			Title:       "Seguridad — Tienda",
+			ContentType: "text/html",
+			BodyBytes:   12000,
+			VisibleTextSample: "Por seguridad, completa este paso para continuar navegando en la tienda. " +
+				"No soy un robot reCAPTCHA. Si el problema persiste, comparte este codigo de referencia con soporte. " +
+				"Trace ID: 31b5fec9-af8c-4289-ba69-1c15b8ba7350",
 		})
-		if captcha.Outcome != Tier1Blocked || captcha.Reason != "bot_wall_human_verification" {
-			t.Fatalf("spanish captcha got (%q, %q), want (blocked, bot_wall_human_verification)", captcha.Outcome, captcha.Reason)
+		if captcha.Outcome != Tier1Ambiguous || captcha.FallbackVerdict != VerdictPass || captcha.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("spanish captcha got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", captcha.Outcome, captcha.FallbackVerdict, captcha.Reason)
 		}
 
 		review := ClassifyTier1(Input{
-			TargetURL:         "https://shop.example.mx/items",
-			FinalURL:          "https://shop.example.mx/items",
-			HTTPStatus:        200,
-			Title:             "Seguridad — Tienda",
-			ContentType:       "text/html",
-			BodyBytes:         5250,
-			VisibleTextSample: "Estamos haciendo una revisión de seguridad. Solo toma unos segundos. Protegido por reCAPTCHA.",
+			TargetURL:   "https://shop.example.mx/items",
+			FinalURL:    "https://shop.example.mx/items",
+			HTTPStatus:  200,
+			Title:       "Seguridad — Tienda",
+			ContentType: "text/html",
+			BodyBytes:   5250,
+			VisibleTextSample: "Estamos haciendo una revisión de seguridad. Solo toma unos segundos verificar tu conexion " +
+				"antes de mostrarte el catalogo completo de productos disponibles. Protegido por reCAPTCHA y politicas de privacidad.",
 		})
-		if review.Outcome != Tier1Blocked || review.Reason != "bot_wall_human_verification" {
-			t.Fatalf("spanish review got (%q, %q), want (blocked, bot_wall_human_verification)", review.Outcome, review.Reason)
+		if review.Outcome != Tier1Ambiguous || review.FallbackVerdict != VerdictPass || review.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("spanish review got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", review.Outcome, review.FallbackVerdict, review.Reason)
 		}
 
 		loginWall := ClassifyTier1(Input{
-			TargetURL:         "https://shop.example.mx/items",
-			FinalURL:          "https://shop.example.mx/items",
-			HTTPStatus:        200,
-			Title:             "Tienda",
-			ContentType:       "text/html",
-			BodyBytes:         24200,
-			VisibleTextSample: "¡Hola! Para continuar, ingresa a tu cuenta Soy nuevo Ya tengo cuenta trace-id: 2274ddd7-390e-434a-96ea-23b4b52e6939",
+			TargetURL:   "https://shop.example.mx/items",
+			FinalURL:    "https://shop.example.mx/items",
+			HTTPStatus:  200,
+			Title:       "Tienda",
+			ContentType: "text/html",
+			BodyBytes:   12000,
+			VisibleTextSample: "¡Hola! Para continuar, ingresa a tu cuenta. Soy nuevo o ya tengo cuenta registrada en la tienda. " +
+				"Necesitamos confirmar tu sesion antes de mostrar los resultados solicitados. trace-id: 2274ddd7-390e-434a-96ea-23b4b52e6939",
 		})
-		if loginWall.Outcome != Tier1Blocked || loginWall.Reason != "bot_wall_interstitial" {
-			t.Fatalf("spanish login gate got (%q, %q), want (blocked, bot_wall_interstitial)", loginWall.Outcome, loginWall.Reason)
+		if loginWall.Outcome != Tier1Ambiguous || loginWall.FallbackVerdict != VerdictPass || loginWall.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("spanish login gate got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", loginWall.Outcome, loginWall.FallbackVerdict, loginWall.Reason)
 		}
 	})
 
-	t.Run("real fan bot spinner blocked", func(t *testing.T) {
+	t.Run("real fan bot spinner escalates to Tier 2 without hard-blocking FAQs", func(t *testing.T) {
 		got := ClassifyTier1(Input{
-			TargetURL:         "https://tickets.example.com/concerts",
-			FinalURL:          "https://tickets.example.com/concerts",
-			HTTPStatus:        200,
-			Title:             "Tickets",
-			ContentType:       "text/html",
-			BodyBytes:         12000,
-			VisibleTextSample: "We're big on 100% authenticity. Confirm you're a real fan, not a click-happy bot trying to beat the crowd.",
+			TargetURL:   "https://tickets.example.com/concerts",
+			FinalURL:    "https://tickets.example.com/concerts",
+			HTTPStatus:  200,
+			Title:       "Tickets",
+			ContentType: "text/html",
+			BodyBytes:   12000,
+			VisibleTextSample: "We're big on 100% authenticity. Confirm you're a real fan, not a click-happy bot trying to beat the crowd. " +
+				"Please wait a moment while our checkout queue verifies your browser session before loading event listings.",
 		})
-		if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_human_verification" {
-			t.Fatalf("got (%q, %q), want (blocked, bot_wall_human_verification)", got.Outcome, got.Reason)
+		if got.Outcome != Tier1Ambiguous || got.FallbackVerdict != VerdictPass || got.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", got.Outcome, got.FallbackVerdict, got.Reason)
 		}
 	})
 

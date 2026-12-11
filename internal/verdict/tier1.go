@@ -234,6 +234,10 @@ func ClassifyTier1(input Input) Tier1Result {
 		}
 	}
 
+	if hasChallengePhraseSignals(lowerTitle, lowerText, uncappedRunes) {
+		return makeResult(Tier1Ambiguous, VerdictPass, "http_200_challenge_phrase_ambiguous")
+	}
+
 	return makeResult(Tier1Pass, VerdictPass, "ok_content_threshold")
 }
 
@@ -421,44 +425,7 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	if isChallengeSized &&
 		!isStructured &&
 		strings.Contains(lowerText, "are you a person or a robot") &&
-		(hasCaptchaEndpointPath(lowerFinalURL) ||
-			containsAny(lowerText,
-				"some scripts and bots are remarkably lifelike",
-				"try checking you have javascript and cookies turned on",
-				"press & hold",
-				"press and hold",
-				"complete the security check",
-				"px-captcha",
-			)) {
-		return "bot_wall_human_verification", true
-	}
-	if isChallengeSized &&
-		!isStructured &&
-		containsAny(lowerText,
-			"por seguridad, completa este paso",
-			"estamos haciendo una revisión de seguridad",
-			"estamos haciendo una revision de seguridad",
-		) &&
-		(strings.Contains(lowerTitle, "seguridad") ||
-			containsAny(lowerText, "recaptcha", "captcha", "no soy un robot", "trace id", "trace-id")) {
-		return "bot_wall_human_verification", true
-	}
-	if isChallengeSized &&
-		!isStructured &&
-		strings.Contains(lowerText, "para continuar, ingresa a tu cuenta") &&
-		containsAny(lowerText, "trace-id:", "trace id:") {
-		return "bot_wall_interstitial", true
-	}
-	if isChallengeSized &&
-		!isStructured &&
-		containsAny(lowerText,
-			"confirm you're a real fan",
-			"confirm you\u2019re a real fan",
-		) &&
-		containsAny(lowerText,
-			"click-happy bot",
-			"100% authenticity",
-		) {
+		hasCaptchaEndpointPath(lowerFinalURL) {
 		return "bot_wall_human_verification", true
 	}
 	if strings.Contains(lowerTitle, "enable javascript and cookies to continue") ||
@@ -617,6 +584,39 @@ func hasCaptchaEndpointPath(rawURL string) bool {
 		strings.HasSuffix(p, "/px/captcha") ||
 		strings.Contains(p, "/px/captcha-v2/") ||
 		strings.HasSuffix(p, "/px/captcha-v2")
+}
+
+func hasChallengePhraseSignals(lowerTitle, lowerText string, uncappedRunes int) bool {
+	if uncappedRunes >= maxGenericCaptchaPassRunes {
+		return false
+	}
+	if strings.Contains(lowerText, "are you a person or a robot") &&
+		containsAny(lowerText,
+			"some scripts and bots are remarkably lifelike",
+			"try checking you have javascript and cookies turned on",
+			"complete the security check",
+		) {
+		return true
+	}
+	if containsAny(lowerText,
+		"por seguridad, completa este paso",
+		"estamos haciendo una revisión de seguridad",
+		"estamos haciendo una revision de seguridad",
+	) && (strings.Contains(lowerTitle, "seguridad") ||
+		containsAny(lowerText, "recaptcha", "captcha", "no soy un robot", "trace id", "trace-id")) {
+		return true
+	}
+	if strings.Contains(lowerText, "para continuar, ingresa a tu cuenta") &&
+		containsAny(lowerText, "trace-id:", "trace id:") {
+		return true
+	}
+	if containsAny(lowerText,
+		"confirm you're a real fan",
+		"confirm you\u2019re a real fan",
+	) && containsAny(lowerText, "click-happy bot", "100% authenticity") {
+		return true
+	}
+	return false
 }
 
 func isShortUnavailableOrErrorPage(lowerTitle, lowerText string, bodyBytes int64, uncappedRunes int) bool {
