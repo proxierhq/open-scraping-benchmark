@@ -76,8 +76,8 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			if c.VersionPin == nil || *c.VersionPin != "0.62.0" {
 				t.Errorf("invisible-playwright version_pin = %v, want \"0.62.0\"", c.VersionPin)
 			}
-			if c.License != "MIT (pinned 0.62.0)" {
-				t.Errorf("invisible-playwright license = %q, want %q", c.License, "MIT (pinned 0.62.0)")
+			if c.License != "MIT AND Apache-2.0 (pinned 0.62.0)" {
+				t.Errorf("invisible-playwright license = %q, want %q", c.License, "MIT AND Apache-2.0 (pinned 0.62.0)")
 			}
 			if c.Notes == nil || !strings.Contains(*c.Notes, "0.62.0") || !strings.Contains(*c.Notes, "PolyForm Noncommercial") {
 				t.Errorf("invisible-playwright notes must document 0.62.0 pin and PolyForm Noncommercial change, got %v", c.Notes)

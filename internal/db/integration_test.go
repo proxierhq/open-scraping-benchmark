@@ -2415,12 +2415,12 @@ func TestMigration0014PinInvisiblePlaywright0620(t *testing.T) {
 	`).Scan(&versionPin, &license, &notes, &enabled, &liveTestEnabled, &updatedBefore); err != nil {
 		t.Fatalf("query invisible-playwright: %v", err)
 	}
-	const wantNotes = "Pinned to 0.62.0, the last MIT release. 0.63.1+ is PolyForm Noncommercial (source-available). Patched Firefox binary MPL-2.0."
+	const wantNotes = "Pinned to 0.62.0, the last MIT AND Apache-2.0 release (invisible-core 72.86.0). 0.63.1+ is PolyForm Noncommercial (source-available). Patched Firefox binary MPL-2.0."
 	if versionPin == nil || *versionPin != "0.62.0" {
 		t.Errorf("invisible-playwright version_pin = %v, want \"0.62.0\"", versionPin)
 	}
-	if license != "MIT (pinned 0.62.0)" {
-		t.Errorf("invisible-playwright license = %q, want %q", license, "MIT (pinned 0.62.0)")
+	if license != "MIT AND Apache-2.0 (pinned 0.62.0)" {
+		t.Errorf("invisible-playwright license = %q, want %q", license, "MIT AND Apache-2.0 (pinned 0.62.0)")
 	}
 	if notes == nil || *notes != wantNotes {
 		t.Errorf("invisible-playwright notes = %v, want %q", notes, wantNotes)
