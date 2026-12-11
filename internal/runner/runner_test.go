@@ -265,6 +265,36 @@ func (m *memRunStore) ListRunInstalledVersions(_ context.Context, runID string) 
 	return out, nil
 }
 
+func (m *memRunStore) RecordRunContenderVersion(_ context.Context, runID, slug, version string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run, ok := m.runs[runID]
+	if !ok || (run.Status != "queued" && run.Status != "running") {
+		return nil
+	}
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return nil
+	}
+	existing := m.rollups[runID]
+	for i := range existing {
+		if existing[i].ContenderSlug == slug {
+			if existing[i].InstalledVersion == nil || strings.TrimSpace(*existing[i].InstalledVersion) == "" {
+				cp := v
+				existing[i].InstalledVersion = &cp
+			}
+			m.rollups[runID] = existing
+			return nil
+		}
+	}
+	cp := v
+	m.rollups[runID] = append(existing, metrics.ContenderRollup{
+		ContenderSlug:    slug,
+		InstalledVersion: &cp,
+	})
+	return nil
+}
+
 func (m *memRunStore) EnqueueJob(_ context.Context, jobType, runID string, _ any, maxAttempts int) (*db.Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -705,9 +735,9 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 		t.Fatalf("live test attempts = %+v, want strictly 1 attempt for playwright (excluding cloakbrowser)", store.attempts)
 	}
 
-	// Expect 1 attempt event + 1 done event.
+	// Expect 1 status ("running") event + 1 attempt event + 1 done event.
 	var events []Event
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		select {
 		case ev := <-evCh:
 			events = append(events, ev)
@@ -715,18 +745,21 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 			t.Fatalf("timed out waiting for event %d", i)
 		}
 	}
-	if events[0].Type != EventTypeAttempt || events[0].Attempt == nil {
-		t.Fatalf("event[0] = %+v, want attempt event", events[0])
+	if events[0].Type != EventTypeStatus || events[0].Status == nil || events[0].Status.Status != "running" {
+		t.Fatalf("event[0] = %+v, want running status event", events[0])
+	}
+	if events[1].Type != EventTypeAttempt || events[1].Attempt == nil {
+		t.Fatalf("event[1] = %+v, want attempt event", events[1])
 	}
 	// Verify origin-only privacy on SSE attempt payload!
-	if events[0].Attempt.TargetURL != "https://example.org" {
-		t.Fatalf("SSE attempt target_url = %q, want https://example.org", events[0].Attempt.TargetURL)
+	if events[1].Attempt.TargetURL != "https://example.org" {
+		t.Fatalf("SSE attempt target_url = %q, want https://example.org", events[1].Attempt.TargetURL)
 	}
-	if events[0].Attempt.FinalURL == nil || *events[0].Attempt.FinalURL != "https://www.example.org" {
-		t.Fatalf("SSE attempt final_url = %v, want https://www.example.org", events[0].Attempt.FinalURL)
+	if events[1].Attempt.FinalURL == nil || *events[1].Attempt.FinalURL != "https://www.example.org" {
+		t.Fatalf("SSE attempt final_url = %v, want https://www.example.org", events[1].Attempt.FinalURL)
 	}
-	if events[1].Type != EventTypeDone || events[1].Done == nil || events[1].Done.Status != "completed" {
-		t.Fatalf("event[1] = %+v, want completed done event", events[1])
+	if events[2].Type != EventTypeDone || events[2].Done == nil || events[2].Done.Status != "completed" {
+		t.Fatalf("event[2] = %+v, want completed done event", events[2])
 	}
 
 	raw, _ := json.Marshal(events)
@@ -2488,6 +2521,155 @@ func TestRunnerPolicySkippedRetryDoesNotStampOldAttemptsWithNewVersion(t *testin
 	}
 	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion != nil {
 		t.Fatalf("rollup installed_version = %+v, want nil when retry dispatched zero scrapes", store.rollups[runID])
+	}
+}
+
+func TestRunnerResumedRunPreservesContenderVersionsRecordedBeforeRestart(t *testing.T) {
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	fastDone := make(chan struct{})
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var phase atomic.Int32
+	phase.Store(1)
+
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "0.73.0",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          80,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer fastSrv.Close()
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "0.5.3",
+			})
+			return
+		}
+		if phase.Load() == 1 {
+			select {
+			case <-slowStarted:
+			default:
+				close(slowStarted)
+			}
+			// Wait until phase 1 context is cancelled (simulating process restart
+			// after fast contender finished and persisted its version).
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusRequestTimeout)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          120,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer slowSrv.Close()
+
+	store := newMemRunStore()
+	runID := "88888888-8888-8888-8888-888888888888"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "clearcote", DisplayName: "Clearcote", Kind: "browser", Enabled: true},
+		{Slug: "scrapling", DisplayName: "Scrapling", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "site.example.org", URL: "https://site.example.org/", Enabled: true},
+	}
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL: func(c db.Contender) string {
+			if c.Slug == "clearcote" {
+				return fastSrv.URL
+			}
+			return slowSrv.URL
+		},
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Phase 1: fast contender finishes and persists its version, while slow
+	// contender is interrupted by a simulated process restart.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.ExecuteRun(ctx1, runID)
+	}()
+
+	<-slowStarted
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		versions, _ := store.ListRunInstalledVersions(context.Background(), runID)
+		if versions["clearcote"] == "0.73.0" {
+			close(fastDone)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-fastDone:
+	default:
+		t.Fatal("timed out waiting for fast contender to persist its per-run version")
+	}
+	cancel1()
+	close(releaseSlow)
+	if err := <-errCh; err == nil {
+		t.Fatal("expected phase 1 ExecuteRun to return cancellation error")
+	}
+
+	// Phase 2: resumed worker executes only the remaining slow contender.
+	// Clearcote executes zero attempts in phase 2, yet its rollup must still
+	// preserve installed_version="0.73.0".
+	phase.Store(2)
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("phase 2 ExecuteRun: %v", err)
+	}
+
+	gotVersions := make(map[string]string)
+	for _, rollup := range store.rollups[runID] {
+		if rollup.InstalledVersion != nil {
+			gotVersions[rollup.ContenderSlug] = *rollup.InstalledVersion
+		}
+	}
+	if gotVersions["clearcote"] != "0.73.0" {
+		t.Fatalf("clearcote rollup version = %q, want 0.73.0 (all=%+v)", gotVersions["clearcote"], gotVersions)
+	}
+	if gotVersions["scrapling"] != "0.5.3" {
+		t.Fatalf("scrapling rollup version = %q, want 0.5.3 (all=%+v)", gotVersions["scrapling"], gotVersions)
 	}
 }
 

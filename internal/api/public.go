@@ -565,6 +565,17 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	sentAttemptIDs := make(map[int64]struct{}, len(initialAttempts))
+	lastEmittedStatus := ""
+
+	emitStatus := func(statusPayload runner.StatusPayload) error {
+		if statusPayload.Status == "" || statusPayload.Status == lastEmittedStatus {
+			return nil
+		}
+		lastEmittedStatus = statusPayload.Status
+		return writeAndFlush(func() error {
+			return writeSSEEvent(w, runner.EventTypeStatus, statusPayload)
+		})
+	}
 
 	emitAttempt := func(att db.PublicAttempt) error {
 		if _, dup := sentAttemptIDs[att.ID]; dup {
@@ -599,12 +610,22 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	if run.Status == "running" {
+		if err := emitStatus(runner.StatusPayload{
+			RunID:     run.ID,
+			Status:    run.Status,
+			StartedAt: run.StartedAt,
+		}); err != nil {
+			return
+		}
+	}
+
 	for _, att := range initialAttempts {
 		if err := emitAttempt(att); err != nil {
 			return
 		}
 	}
-	if len(initialAttempts) == 0 {
+	if len(initialAttempts) == 0 && lastEmittedStatus == "" {
 		if err := writeAndFlush(func() error { return nil }); err != nil {
 			return
 		}
@@ -633,8 +654,8 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 			}); err != nil {
 				return
 			}
-			// Periodic reconciliation against DB so a missed done event or dropped
-			// buffered attempt still completes cleanly.
+			// Periodic reconciliation against DB so a missed status/done event
+			// or dropped buffered attempt still progresses cleanly.
 			if latestRun, latestErr := s.opts.BenchStore.GetRun(streamCtx, run.ID); latestErr == nil && latestRun != nil {
 				if latestRun.Status == "completed" || latestRun.Status == "failed" {
 					_ = emitTerminalDone(runner.DonePayload{
@@ -644,9 +665,25 @@ func (s *server) handleLiveTestEvents(w http.ResponseWriter, r *http.Request) {
 					})
 					return
 				}
+				if latestRun.Status == "running" {
+					if err := emitStatus(runner.StatusPayload{
+						RunID:     latestRun.ID,
+						Status:    latestRun.Status,
+						StartedAt: latestRun.StartedAt,
+					}); err != nil {
+						return
+					}
+				}
 			}
 		case ev := <-eventCh:
 			switch ev.Type {
+			case runner.EventTypeStatus:
+				if ev.Status == nil {
+					continue
+				}
+				if err := emitStatus(*ev.Status); err != nil {
+					return
+				}
 			case runner.EventTypeAttempt:
 				if ev.Attempt == nil {
 					continue

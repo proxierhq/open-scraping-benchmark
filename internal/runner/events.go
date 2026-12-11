@@ -8,6 +8,10 @@ import (
 )
 
 const (
+	// EventTypeStatus is emitted when a Live Test run transitions to an active
+	// non-terminal status (for example, "queued" -> "running").
+	EventTypeStatus = "status"
+
 	// EventTypeAttempt is emitted when a contender finishes a Live Test attempt.
 	EventTypeAttempt = "attempt"
 
@@ -16,6 +20,13 @@ const (
 
 	subscriberBufferSize = 64
 )
+
+// StatusPayload is emitted for EventTypeStatus transitions.
+type StatusPayload struct {
+	RunID     string     `json:"run_id"`
+	Status    string     `json:"status"`
+	StartedAt *time.Time `json:"started_at,omitempty"`
+}
 
 // DonePayload is the terminal SSE payload emitted for EventTypeDone.
 type DonePayload struct {
@@ -29,6 +40,7 @@ type DonePayload struct {
 type Event struct {
 	Type    string            `json:"type"`
 	RunID   string            `json:"run_id"`
+	Status  *StatusPayload    `json:"status,omitempty"`
 	Attempt *db.PublicAttempt `json:"attempt,omitempty"`
 	Done    *DonePayload      `json:"done,omitempty"`
 }

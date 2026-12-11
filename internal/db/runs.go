@@ -1215,6 +1215,56 @@ func (s *Store) ListRunInstalledVersions(ctx context.Context, runID string) (map
 	return out, nil
 }
 
+// RecordRunContenderVersion durably records the observed runtime version for a
+// contender on an active (queued/running) run so mid-run process restarts never
+// lose versions for contenders that already completed their attempts. Once a
+// run is completed or a version is already recorded for (runID, slug), this
+// method is a safe no-op.
+func (s *Store) RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error {
+	if s == nil || s.pool == nil {
+		return errors.New("db store pool is nil")
+	}
+	if !IsValidUUID(runID) {
+		return fmt.Errorf("%w: invalid run_id", ErrInvalidInput)
+	}
+	slug = strings.TrimSpace(slug)
+	version = strings.TrimSpace(version)
+	if slug == "" || version == "" {
+		return fmt.Errorf("%w: contender slug and version are required", ErrInvalidInput)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin record run contender version tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('proxier-rollup:' || $1))`, runID); err != nil {
+		return fmt.Errorf("acquire rollup lock for run %s: %w", runID, err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO bench.run_contender_rollups (
+			run_id, contender_slug, installed_version,
+			total_attempts, pass_count, blocked_count, error_count,
+			success_rate
+		)
+		SELECT r.id, $2, $3, 0, 0, 0, 0, 0
+		FROM bench.runs r
+		WHERE r.id = $1::uuid
+		  AND r.status IN ('queued', 'running')
+		ON CONFLICT (run_id, contender_slug) DO UPDATE SET
+			installed_version = COALESCE(bench.run_contender_rollups.installed_version, EXCLUDED.installed_version)
+	`, runID, slug, version); err != nil {
+		return fmt.Errorf("record run contender version (%s, %s): %w", runID, slug, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit record run contender version tx: %w", err)
+	}
+	return nil
+}
+
 // ListEvidenceMismatchesForAdmin returns `pass` attempts whose `evidence_quality`
 // indicates degraded or inconsistent evidence, optionally filtered by runID.
 // Includes internal `visible_text_sample` strictly for authenticated admin review.

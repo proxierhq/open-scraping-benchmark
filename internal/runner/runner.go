@@ -331,8 +331,20 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		}
 	}
 
-	if err := r.store.MarkRunRunning(ctx, run.ID, r.now().UTC()); err != nil {
+	startedAt := r.now().UTC()
+	if err := r.store.MarkRunRunning(ctx, run.ID, startedAt); err != nil {
 		return fmt.Errorf("runner: mark run %s running: %w", run.ID, err)
+	}
+	if run.RunType == "live" && r.events != nil {
+		r.events.Publish(run.ID, Event{
+			Type:  EventTypeStatus,
+			RunID: run.ID,
+			Status: &StatusPayload{
+				RunID:     run.ID,
+				Status:    "running",
+				StartedAt: &startedAt,
+			},
+		})
 	}
 
 	var contenders []db.Contender
@@ -492,6 +504,13 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					mu.Lock()
 					observedVersions[contender.Slug] = ver
 					mu.Unlock()
+					if runVersionRecorder, ok := r.store.(interface {
+						RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error
+					}); ok {
+						if recErr := runVersionRecorder.RecordRunContenderVersion(ctx, run.ID, contender.Slug, ver); recErr != nil && r.logger != nil {
+							r.logger.Printf("runner: record per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
+						}
+					}
 					if updater, ok := r.store.(interface {
 						UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
 					}); ok {
