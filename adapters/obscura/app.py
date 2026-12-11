@@ -494,18 +494,26 @@ class _ObscuraCDPSession:
                     return
                 if loader_id.startswith("loader-blank-"):
                     return
-                if self.main_loader_id:
-                    if loader_id and loader_id != self.main_loader_id:
-                        return
-                    if request_id and request_id != self.main_loader_id and loader_id != self.main_loader_id:
-                        return
                 resp = params.get("response") or {}
                 status = int(resp.get("status") or 0)
+                raw_h = resp.get("headers")
+                hdrs = dict(raw_h) if isinstance(raw_h, dict) else {}
+                resp_loader_id = loader_id.strip()
+                if self.main_loader_id:
+                    if loader_id and loader_id != self.main_loader_id:
+                        # Cache pending Document responses by loaderId without mutating the
+                        # currently committed document so iframes remain ignored while a
+                        # subsequent top-level Page.frameNavigated applies its true status/headers.
+                        if status > 0 and resp_loader_id:
+                            self._doc_responses_by_loader[resp_loader_id] = (status, dict(hdrs))
+                        return
+                    if request_id and request_id != self.main_loader_id and loader_id != self.main_loader_id:
+                        if status > 0 and resp_loader_id:
+                            self._doc_responses_by_loader[resp_loader_id] = (status, dict(hdrs))
+                        return
                 if status > 0:
                     self.main_status = status
-                    raw_h = resp.get("headers")
-                    self.main_headers = dict(raw_h) if isinstance(raw_h, dict) else {}
-                    resp_loader_id = loader_id.strip()
+                    self.main_headers = hdrs
                     self._main_response_loader_id = resp_loader_id
                     resp_url = str(resp.get("url") or "").strip()
                     if resp_url:

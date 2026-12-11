@@ -569,12 +569,21 @@ func hasCaptchaEndpointPath(rawURL string) bool {
 		return false
 	}
 	p := strings.TrimRight(strings.ToLower(u.Path), "/")
-	return p == "/captcha" ||
-		p == "/captcha.html" ||
-		strings.HasSuffix(p, "/px/captcha") ||
-		strings.HasSuffix(p, "/px/captcha/index.html") ||
-		strings.HasSuffix(p, "/px/captcha-v2") ||
-		strings.HasSuffix(p, "/px/captcha-v2/index.html")
+	switch p {
+	case "/captcha",
+		"/captcha.html",
+		"/px/captcha",
+		"/px/captcha/index.html",
+		"/px/captcha-v2",
+		"/px/captcha-v2/index.html",
+		"/sttc/px/captcha",
+		"/sttc/px/captcha/index.html",
+		"/sttc/px/captcha-v2",
+		"/sttc/px/captcha-v2/index.html":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL string, uncappedRunes int) bool {

@@ -1315,11 +1315,13 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 			t.Fatalf("exact /px/captcha-v2/ got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", exactPath.Outcome, exactPath.FallbackVerdict, exactPath.Reason)
 		}
 
-		// Nested help pages under /px/captcha-v2/ or /help/captcha must not match the endpoint check.
+		// Nested help pages under /px/captcha-v2/, /help/captcha, or prefixed /help/px/... must not match.
 		for _, helpURL := range []string{
 			"https://travel.example.net/px/captcha-v2/help",
 			"https://travel.example.net/help/captcha",
 			"https://travel.example.net/px/captcha-v2/help/captcha.html",
+			"https://travel.example.net/help/px/captcha-v2",
+			"https://travel.example.net/docs/px/captcha/index.html",
 		} {
 			helpPage := ClassifyTier1(Input{
 				TargetURL:   helpURL,
