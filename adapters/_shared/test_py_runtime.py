@@ -3040,6 +3040,12 @@ if __name__ == "__main__":
                 ),
                 "network_error",
             )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('ProxyError: "https://example.com/":net::ERR_TUNNEL_CONNECTION_FAILED')
+            ),
+            "proxy_error",
+        )
 
     def test_build_scrape_response_normalizes_chrome_error_url_without_affecting_http_pages(self) -> None:
         from _shared.py_runtime import (
@@ -3608,6 +3614,40 @@ if __name__ == "__main__":
             )
             self.assertEqual(ok_payload["error_kind"], "")
             self.assertEqual(ok_payload["http_status"], 200)
+
+            # A stalling cdp.page.enable() call must be bounded by the remaining scrape deadline
+            # so Zendriver never holds the adapter's only scrape slot indefinitely.
+            class _StallingPageEnable(_FakeZDPage):
+                async def send(self, cmd: Any) -> Any:
+                    if cmd == ("page.enable",):
+                        await _asyncio.sleep(10.0)
+                    return await super().send(cmd)
+
+            stalling_page = _StallingPageEnable(
+                target_url="https://docs.example.com/err",
+                emit_frame_nav=False,
+                status=200,
+            )
+
+            class _FakeBrowserStall:
+                async def get(self, _u: str) -> Any:
+                    return stalling_page
+
+                async def stop(self) -> None:
+                    return None
+
+            async def _fake_start_stall(**_kw: Any) -> Any:
+                return _FakeBrowserStall()
+
+            fake_zd.start = _fake_start_stall
+            t0_zd = time.monotonic()
+            stalling_res = _asyncio.run(
+                zd_mod._scrape_async(
+                    ScrapeRequest(url="https://docs.example.com/err", timeout_ms=5000, capture_screenshot=False)
+                )
+            )
+            self.assertLess(time.monotonic() - t0_zd, 3.0)
+            self.assertEqual(stalling_res.http_status, 200)
         finally:
             if prev_zd is None:
                 sys.modules.pop("zendriver", None)

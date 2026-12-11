@@ -1582,6 +1582,12 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
       "network_error"
     );
   }
+  assert.equal(
+    classifyErrorKind(
+      new Error('ProxyError: "https://example.com/":net::ERR_TUNNEL_CONNECTION_FAILED')
+    ),
+    "proxy_error"
+  );
 });
 
 test("readRenderedSnapshot uses trusted page.url for chrome-error:// and ignores spoofed page-JS URLs", async () => {

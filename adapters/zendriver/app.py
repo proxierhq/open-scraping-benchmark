@@ -337,21 +337,31 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
 
         captured = init_cdp_nav_state()
 
-        try:
-            frame_tree = await page.send(cdp.page.get_frame_tree())
-            frame = getattr(frame_tree, "frame", None)
-            frame_id = getattr(frame, "id_", None) or getattr(frame, "id", None)
-            if frame_id:
-                captured["main_frame_id"] = str(frame_id)
-        except Exception:
-            pass
+        rem_tree = deadline - time.monotonic()
+        if rem_tree > 0.05:
+            try:
+                frame_tree = await asyncio.wait_for(
+                    page.send(cdp.page.get_frame_tree()),
+                    timeout=min(2.0, rem_tree),
+                )
+                frame = getattr(frame_tree, "frame", None)
+                frame_id = getattr(frame, "id_", None) or getattr(frame, "id", None)
+                if frame_id:
+                    captured["main_frame_id"] = str(frame_id)
+            except Exception:
+                pass
 
-        await page.send(cdp.network.enable())
-        try:
-            if hasattr(cdp, "page") and hasattr(cdp.page, "enable"):
-                await page.send(cdp.page.enable())
-        except Exception:
-            pass
+        rem_net = deadline - time.monotonic()
+        if rem_net <= 0:
+            raise asyncio.TimeoutError("zendriver scrape exceeded timeout_ms before network.enable")
+        await asyncio.wait_for(page.send(cdp.network.enable()), timeout=min(3.0, rem_net))
+
+        rem_page = deadline - time.monotonic()
+        if rem_page > 0.05 and hasattr(cdp, "page") and hasattr(cdp.page, "enable"):
+            try:
+                await asyncio.wait_for(page.send(cdp.page.enable()), timeout=min(2.0, rem_page))
+            except Exception:
+                pass
 
         if proxy_auth is not None:
             async def _on_paused(event: cdp.fetch.RequestPaused) -> None:
