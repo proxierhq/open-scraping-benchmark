@@ -209,23 +209,62 @@ func main() {
 			log.Fatalf("initialize benchmark runner: %v", err)
 		}
 
-		worker, err := runner.NewWorker(runner.WorkerOptions{
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "engine"
+		}
+		pid := os.Getpid()
+
+		// Dedicated background worker for daily sweeps and snapshot publication.
+		dailyWorker, err := runner.NewWorker(runner.WorkerOptions{
 			Store:            store,
 			Executor:         benchRunner,
 			SnapshotExecutor: benchRunner,
 			Events:           eventHub,
+			WorkerID:         fmt.Sprintf("%s-daily-%d", host, pid),
+			JobTypes:         []string{"daily", "snapshot"},
 			Logger:           logger,
 		})
 		if err != nil {
-			log.Fatalf("initialize job worker: %v", err)
+			log.Fatalf("initialize daily job worker: %v", err)
 		}
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			if err := worker.Run(ctx); err != nil {
-				logger.Printf("job worker exited with error: %v", err)
+			if err := dailyWorker.Run(ctx); err != nil {
+				logger.Printf("daily job worker exited with error: %v", err)
 			}
 		}()
+
+		// Dedicated live-test worker pool so on-demand Live Tests run promptly
+		// even while a daily benchmark sweep is in progress. Per-contender
+		// priority gates inside benchRunner preserve strict concurrency = 1 per
+		// adapter container during measurement.
+		liveWorkerCount := cfg.LiveTestMaxConcurrent
+		if liveWorkerCount <= 0 {
+			liveWorkerCount = 1
+		}
+		for i := 0; i < liveWorkerCount; i++ {
+			workerIdx := i + 1
+			liveWorker, err := runner.NewWorker(runner.WorkerOptions{
+				Store:    store,
+				Executor: benchRunner,
+				Events:   eventHub,
+				WorkerID: fmt.Sprintf("%s-live-%d-%d", host, pid, workerIdx),
+				JobTypes: []string{"live"},
+				Logger:   logger,
+			})
+			if err != nil {
+				log.Fatalf("initialize live job worker %d: %v", workerIdx, err)
+			}
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				if err := liveWorker.Run(ctx); err != nil {
+					logger.Printf("live job worker %d exited with error: %v", workerIdx, err)
+				}
+			}()
+		}
 
 		scheduler, err := runner.NewDailyScheduler(runner.DailySchedulerOptions{
 			Store:          store,

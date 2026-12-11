@@ -1716,3 +1716,116 @@ test("buildScrapeResponse normalizes chrome-error:// proxy pages without erasing
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+test("/healthz toolVersion callback never overlaps an active or disconnected scrape", async () => {
+  let activeOps = 0;
+  let maxConcurrentOps = 0;
+  let versionCalls = 0;
+
+  let markScrapeStarted;
+  const scrapeStarted = new Promise((r) => {
+    markScrapeStarted = r;
+  });
+  let releaseScrape;
+  const scrapeGate = new Promise((r) => {
+    releaseScrape = r;
+  });
+
+  let markVersionStarted;
+  const versionStarted = new Promise((r) => {
+    markVersionStarted = r;
+  });
+  let releaseVersion;
+  const versionGate = new Promise((r) => {
+    releaseVersion = r;
+  });
+  let blockVersion = false;
+
+  const { baseUrl, close } = await startTestServer({
+    cgroupPaths: ["/nonexistent"],
+    async scrapeFn(req) {
+      activeOps += 1;
+      maxConcurrentOps = Math.max(maxConcurrentOps, activeOps);
+      try {
+        if (req.url.includes("hold-scrape")) {
+          markScrapeStarted();
+          await scrapeGate;
+        }
+        return {
+          http_status: 200,
+          final_url: req.url,
+          title: "OK",
+          content_type: "text/html",
+          html: "<html><body>ok</body></html>",
+          visible_text: "ok",
+          headers_subset: { "content-type": "text/html" },
+        };
+      } finally {
+        activeOps -= 1;
+      }
+    },
+    async toolVersion() {
+      activeOps += 1;
+      maxConcurrentOps = Math.max(maxConcurrentOps, activeOps);
+      versionCalls += 1;
+      try {
+        if (blockVersion) {
+          markVersionStarted();
+          await versionGate;
+        }
+        return "2.8.0";
+      } finally {
+        activeOps -= 1;
+      }
+    },
+  });
+
+  try {
+    // 1. Start a scrape and disconnect the HTTP client while scrapeFn is still running.
+    const abortCtrl = new AbortController();
+    const scrapeReq = fetch(`${baseUrl}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/hold-scrape", timeout_ms: 5000 }),
+      signal: abortCtrl.signal,
+    }).catch(() => {});
+
+    await scrapeStarted;
+    abortCtrl.abort();
+    await scrapeReq;
+
+    // 2. While the disconnected scrape is still holding the mutex, /healthz must
+    // return 200 immediately WITHOUT invoking toolVersion().
+    const busyHealth = await fetch(`${baseUrl}/healthz`).then((r) => r.json());
+    assert.equal(busyHealth.status, "ok");
+    assert.equal(versionCalls, 0);
+    assert.equal(maxConcurrentOps, 1);
+
+    // Release the disconnected scrape and let the mutex drain.
+    releaseScrape();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 3. Once idle, /healthz runs toolVersion() under the mutex, and a /scrape
+    // arriving during toolVersion() waits until toolVersion() completes.
+    blockVersion = true;
+    const idleHealthPromise = fetch(`${baseUrl}/healthz`).then((r) => r.json());
+    await versionStarted;
+
+    const queuedScrapePromise = postScrape(baseUrl, {
+      url: "https://example.com/after-healthz",
+      timeout_ms: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(maxConcurrentOps, 1);
+
+    releaseVersion();
+    const idleHealth = await idleHealthPromise;
+    const queuedScrape = await queuedScrapePromise;
+    assert.equal(idleHealth.tool_version, "2.8.0");
+    assert.equal(queuedScrape.status, 200);
+    assert.equal(versionCalls, 1);
+    assert.equal(maxConcurrentOps, 1);
+  } finally {
+    await close();
+  }
+});

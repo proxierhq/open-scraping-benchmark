@@ -121,6 +121,32 @@ func (s *Store) EnqueueJob(ctx context.Context, jobType, runID string, payload a
 // issuing a fresh UUID fencing claim_token and lease_expires_at = NOW() + leaseDuration.
 // Returns (nil, nil) if no job is currently claimable.
 func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration time.Duration) (*Job, error) {
+	return s.claimNextJob(ctx, workerID, leaseDuration, nil)
+}
+
+// ClaimNextJobForTypes behaves like ClaimNextJob, restricted to the specified
+// job_type values (e.g. `[]string{"live"}` or `[]string{"daily", "snapshot"}`).
+// When jobTypes is empty, any job type may be claimed.
+func (s *Store) ClaimNextJobForTypes(ctx context.Context, workerID string, leaseDuration time.Duration, jobTypes []string) (*Job, error) {
+	var normalized []string
+	if len(jobTypes) > 0 {
+		seen := make(map[string]struct{}, len(jobTypes))
+		normalized = make([]string, 0, len(jobTypes))
+		for _, raw := range jobTypes {
+			jt := strings.TrimSpace(raw)
+			if jt != "daily" && jt != "live" && jt != "snapshot" {
+				return nil, fmt.Errorf("%w: unsupported job_type %q", ErrInvalidInput, raw)
+			}
+			if _, ok := seen[jt]; !ok {
+				seen[jt] = struct{}{}
+				normalized = append(normalized, jt)
+			}
+		}
+	}
+	return s.claimNextJob(ctx, workerID, leaseDuration, normalized)
+}
+
+func (s *Store) claimNextJob(ctx context.Context, workerID string, leaseDuration time.Duration, jobTypes []string) (*Job, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("db store pool is nil")
 	}
@@ -146,7 +172,7 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 
 	// Step 1: Terminalize any expired running jobs that already exhausted max_attempts
 	// so retry budgets are strictly enforced even across crashed workers.
-	rows, err := tx.Query(ctx, `
+	reapQuery := `
 		WITH expired_exhausted AS (
 			SELECT id
 			FROM bench.jobs
@@ -154,6 +180,7 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 			  AND lease_expires_at IS NOT NULL
 			  AND lease_expires_at <= NOW()
 			  AND attempts >= max_attempts
+			  AND ($1::text[] IS NULL OR job_type = ANY($1::text[]))
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE bench.jobs j
@@ -167,7 +194,12 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 		FROM expired_exhausted
 		WHERE j.id = expired_exhausted.id
 		RETURNING j.job_type, j.run_id::text
-	`)
+	`
+	var typeFilter []string
+	if len(jobTypes) > 0 {
+		typeFilter = jobTypes
+	}
+	rows, err := tx.Query(ctx, reapQuery, typeFilter)
 	if err != nil {
 		return nil, fmt.Errorf("reap exhausted expired jobs: %w", err)
 	}
@@ -212,6 +244,7 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 				OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW())
 			)
 			  AND attempts < max_attempts
+			  AND ($4::text[] IS NULL OR job_type = ANY($4::text[]))
 			ORDER BY run_after ASC, id ASC
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -229,7 +262,7 @@ func (s *Store) ClaimNextJob(ctx context.Context, workerID string, leaseDuration
 		RETURNING j.id, j.job_type, j.run_id::text, j.status, j.payload, j.attempts, j.max_attempts,
 		          j.run_after, j.locked_at, j.locked_by, j.claim_token::text, j.lease_expires_at,
 		          j.last_error, j.created_at, j.updated_at
-	`, workerID, claimToken, leaseMS).Scan(
+	`, workerID, claimToken, leaseMS, typeFilter).Scan(
 		&job.ID,
 		&job.JobType,
 		&job.RunID,

@@ -26,7 +26,41 @@ type JobQueueStore interface {
 	FailJob(ctx context.Context, jobID int64, claimToken, errMsg string) (*db.Job, error)
 }
 
+// TypedJobQueueStore is optionally implemented by stores that support claiming
+// jobs filtered to a specific set of job_type values (e.g., dedicated live-test
+// vs daily/snapshot workers).
+type TypedJobQueueStore interface {
+	ClaimNextJobForTypes(ctx context.Context, workerID string, leaseDuration time.Duration, jobTypes []string) (*db.Job, error)
+}
+
 var _ JobQueueStore = (*db.Store)(nil)
+var _ TypedJobQueueStore = (*db.Store)(nil)
+
+// JobClaim identifies the active bench.jobs lease fencing a worker's execution.
+type JobClaim struct {
+	JobID      int64
+	ClaimToken string
+}
+
+type jobClaimContextKey struct{}
+
+// WithJobClaim attaches an active job claim to ctx so Runner finalization can
+// atomically fence run completion against the active lease.
+func WithJobClaim(ctx context.Context, claim JobClaim) context.Context {
+	return context.WithValue(ctx, jobClaimContextKey{}, claim)
+}
+
+// JobClaimFromContext extracts the active job claim attached by Worker, if any.
+func JobClaimFromContext(ctx context.Context) (JobClaim, bool) {
+	if ctx == nil {
+		return JobClaim{}, false
+	}
+	claim, ok := ctx.Value(jobClaimContextKey{}).(JobClaim)
+	if !ok || claim.JobID <= 0 || strings.TrimSpace(claim.ClaimToken) == "" {
+		return JobClaim{}, false
+	}
+	return claim, true
+}
 
 // RunExecutor executes a claimed benchmark run by ID.
 type RunExecutor interface {
@@ -45,6 +79,7 @@ type WorkerOptions struct {
 	SnapshotExecutor  SnapshotExecutor
 	Events            *EventHub
 	WorkerID          string
+	JobTypes          []string
 	PollInterval      time.Duration
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
@@ -61,6 +96,7 @@ type Worker struct {
 	snapshotExecutor  SnapshotExecutor
 	events            *EventHub
 	workerID          string
+	jobTypes          []string
 	pollInterval      time.Duration
 	leaseDuration     time.Duration
 	heartbeatInterval time.Duration
@@ -111,12 +147,28 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 		}
 	}
 
+	var jobTypes []string
+	if len(opts.JobTypes) > 0 {
+		if _, ok := opts.Store.(TypedJobQueueStore); !ok {
+			return nil, errors.New("runner worker: store does not support typed job claiming")
+		}
+		jobTypes = make([]string, 0, len(opts.JobTypes))
+		for _, jt := range opts.JobTypes {
+			trimmed := strings.TrimSpace(jt)
+			if trimmed == "" {
+				return nil, errors.New("runner worker: job_types must not contain empty values")
+			}
+			jobTypes = append(jobTypes, trimmed)
+		}
+	}
+
 	return &Worker{
 		store:             opts.Store,
 		executor:          opts.Executor,
 		snapshotExecutor:  snapExec,
 		events:            opts.Events,
 		workerID:          workerID,
+		jobTypes:          jobTypes,
 		pollInterval:      pollInterval,
 		leaseDuration:     leaseDuration,
 		heartbeatInterval: heartbeatInterval,
@@ -129,7 +181,16 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 // It returns (true, nil) when a job was processed (whether it succeeded or failed cleanly),
 // (false, nil) when no job was available, or an error if queue polling itself failed.
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	job, err := w.store.ClaimNextJob(ctx, w.workerID, w.leaseDuration)
+	claimStart := time.Now()
+	var (
+		job *db.Job
+		err error
+	)
+	if len(w.jobTypes) > 0 {
+		job, err = w.store.(TypedJobQueueStore).ClaimNextJobForTypes(ctx, w.workerID, w.leaseDuration, w.jobTypes)
+	} else {
+		job, err = w.store.ClaimNextJob(ctx, w.workerID, w.leaseDuration)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -143,11 +204,24 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	}
 
 	jobCtx, cancelJob := context.WithCancel(ctx)
+	if claimToken != "" {
+		jobCtx = WithJobClaim(jobCtx, JobClaim{JobID: job.ID, ClaimToken: claimToken})
+	}
+	// Anchor the local lease deadline to claimStart (before DB claim returned)
+	// so it never extends past PostgreSQL's granted lease_expires_at.
+	leaseDeadline := claimStart.Add(w.leaseDuration)
+	initialWait := time.Until(leaseDeadline)
+	if initialWait <= 0 {
+		cancelJob()
+		return true, nil
+	}
+	leaseTimer := time.NewTimer(initialWait)
 	hbDone := make(chan struct{})
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
 	go func() {
 		defer hbWG.Done()
+		defer leaseTimer.Stop()
 		ticker := time.NewTicker(w.heartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -156,13 +230,39 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 				return
 			case <-jobCtx.Done():
 				return
+			case <-leaseTimer.C:
+				if w.logger != nil {
+					w.logger.Printf("worker %s: local lease expired for job %d without renewal; canceling execution", w.workerID, job.ID)
+				}
+				cancelJob()
+				return
 			case <-ticker.C:
-				renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				rem := time.Until(leaseDeadline)
+				if rem <= 0 {
+					if w.logger != nil {
+						w.logger.Printf("worker %s: local lease expired for job %d before renewal; canceling execution", w.workerID, job.ID)
+					}
+					cancelJob()
+					return
+				}
+				renewStart := time.Now()
+				renewTimeout := 5 * time.Second
+				if rem < renewTimeout {
+					renewTimeout = rem
+				}
+				renewCtx, renewCancel := context.WithTimeout(context.Background(), renewTimeout)
 				renewed, renewErr := w.store.RenewJobLease(renewCtx, job.ID, claimToken, w.leaseDuration)
 				renewCancel()
 				if renewErr != nil {
 					if w.logger != nil {
 						w.logger.Printf("worker %s: lease renewal error for job %d: %v", w.workerID, job.ID, renewErr)
+					}
+					if !time.Now().Before(leaseDeadline) {
+						if w.logger != nil {
+							w.logger.Printf("worker %s: lease expired after renewal errors for job %d; canceling execution", w.workerID, job.ID)
+						}
+						cancelJob()
+						return
 					}
 					continue
 				}
@@ -170,6 +270,19 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 					if w.logger != nil {
 						w.logger.Printf("worker %s: lost lease for job %d; canceling execution", w.workerID, job.ID)
 					}
+					cancelJob()
+					return
+				}
+				leaseDeadline = renewStart.Add(w.leaseDuration)
+				if !leaseTimer.Stop() {
+					select {
+					case <-leaseTimer.C:
+					default:
+					}
+				}
+				if nextWait := time.Until(leaseDeadline); nextWait > 0 {
+					leaseTimer.Reset(nextWait)
+				} else {
 					cancelJob()
 					return
 				}
@@ -192,6 +305,13 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	close(hbDone)
 	hbWG.Wait()
 	cancelJob()
+
+	if errors.Is(execErr, db.ErrJobLeaseLost) {
+		if w.logger != nil {
+			w.logger.Printf("worker %s: stale lease during execution of job %d; ignoring result", w.workerID, job.ID)
+		}
+		return true, nil
+	}
 
 	if execErr == nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
