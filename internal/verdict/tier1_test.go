@@ -1704,5 +1704,18 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 		if privateSub.Outcome != Tier1Ambiguous {
 			t.Fatalf("private subreddit got (%q, %q), want ambiguous for Tier 2 Jev", privateSub.Outcome, privateSub.Reason)
 		}
+
+		richEditorial := ClassifyTier1(Input{
+			TargetURL:         "https://news.example.com/essays/prove-your-humanity",
+			FinalURL:          "https://news.example.com/essays/prove-your-humanity",
+			HTTPStatus:        200,
+			Title:             "Why modern websites make you prove your humanity online",
+			ContentType:       "text/html",
+			BodyBytes:         12_000,
+			VisibleTextSample: strings.Repeat("Long editorial essay examining how web authentication evolved over two decades. ", 12),
+		})
+		if richEditorial.Outcome != Tier1Pass {
+			t.Fatalf("rich editorial with 'prove your humanity' title got (%q, %q), want pass", richEditorial.Outcome, richEditorial.Reason)
+		}
 	})
 }
