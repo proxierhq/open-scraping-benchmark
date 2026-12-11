@@ -445,6 +445,7 @@ def _strip_urls(text: str) -> str:
                 j = i
                 closed_at = -1
                 seen_space = False
+                in_inner_quote = False
                 while j < n:
                     ch = text[j]
                     if ch in ("\n", "\r", "<", ">"):
@@ -457,12 +458,29 @@ def _strip_urls(text: str) -> str:
                         j += 2
                         continue
                     if ch == '"':
+                        if in_inner_quote:
+                            in_inner_quote = False
+                            j += 1
+                            continue
                         if j + 1 >= n or text[j + 1].isspace() or text[j + 1] in (",", ":", ".", ";", "}", "]", ")"):
                             closed_at = j
                             break
                         if seen_space:
-                            # Unclosed URL quote followed by a separate quoted diagnostic token.
-                            break
+                            # Distinguish an unclosed URL quote followed by a separate quoted
+                            # diagnostic (odd remaining quotes) from an embedded quoted query
+                            # inside a closed URL (even remaining quotes).
+                            rem_quotes = 0
+                            k = j + 1
+                            while k < n and text[k] not in ("\n", "\r", "<", ">"):
+                                if text[k] == "\\" and k + 1 < n and text[k + 1] not in ("\n", "\r"):
+                                    k += 2
+                                    continue
+                                if text[k] == '"':
+                                    rem_quotes += 1
+                                k += 1
+                            if rem_quotes % 2 == 1:
+                                break
+                            in_inner_quote = True
                     j += 1
                 if closed_at != -1:
                     i = closed_at

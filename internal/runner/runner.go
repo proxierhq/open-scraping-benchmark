@@ -1046,7 +1046,7 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 	}
 	isDialTarget := func(beforeWord string) bool {
 		b := strings.TrimRight(beforeWord, " \t")
-		for _, d := range []string{"dial tcp", "dial tcp4", "dial tcp6", "dial udp", "dial udp4", "dial udp6", "dial ip", "lookup", "connect to", "connecting to"} {
+		for _, d := range []string{"dial tcp", "dial tcp4", "dial tcp6", "dial udp", "dial udp4", "dial udp6", "dial ip", "lookup", "connect to", "connecting to", "at"} {
 			if strings.HasSuffix(b, d) {
 				prev := len(b) - len(d) - 1
 				if prev < 0 || !isIdentOrHostChar(b[prev]) {
@@ -1177,6 +1177,7 @@ func extractDiagnosticMessage(raw string) string {
 				j := i
 				closedAt := -1
 				seenSpace := false
+				inInnerQuote := false
 				for j < len(lower) {
 					r, size := utf8.DecodeRuneInString(lower[j:])
 					if r == '\n' || r == '\r' || r == '<' || r == '>' {
@@ -1195,6 +1196,11 @@ func extractDiagnosticMessage(raw string) string {
 						}
 					}
 					if r == '"' {
+						if inInnerQuote {
+							inInnerQuote = false
+							j += size
+							continue
+						}
 						if j+size >= len(lower) {
 							closedAt = j
 							break
@@ -1205,8 +1211,31 @@ func extractDiagnosticMessage(raw string) string {
 							break
 						}
 						if seenSpace {
-							// Unclosed URL quote followed by a separate quoted diagnostic token.
-							break
+							// Distinguish an unclosed URL quote followed by a separate quoted
+							// diagnostic (odd remaining quotes) from an embedded quoted query
+							// inside a closed URL (even remaining quotes).
+							remQuotes := 0
+							for k := j + size; k < len(lower); {
+								kr, ksize := utf8.DecodeRuneInString(lower[k:])
+								if kr == '\n' || kr == '\r' || kr == '<' || kr == '>' {
+									break
+								}
+								if kr == '\\' && k+ksize < len(lower) {
+									knr, knsize := utf8.DecodeRuneInString(lower[k+ksize:])
+									if knr != '\n' && knr != '\r' {
+										k += ksize + knsize
+										continue
+									}
+								}
+								if kr == '"' {
+									remQuotes++
+								}
+								k += ksize
+							}
+							if remQuotes%2 == 1 {
+								break
+							}
+							inInnerQuote = true
 						}
 					}
 					j += size

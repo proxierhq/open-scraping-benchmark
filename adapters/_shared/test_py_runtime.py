@@ -3041,6 +3041,12 @@ if __name__ == "__main__":
         )
         self.assertEqual(
             classify_error_kind(
+                RuntimeError('DNS resolution failed for "https://docs.example.com/?q=why "geoip resolution failed""')
+            ),
+            "network_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
                 RuntimeError('Error: "https://example.com/ failed: "ERR_TUNNEL_CONNECTION_FAILED"')
             ),
             "proxy_error",
