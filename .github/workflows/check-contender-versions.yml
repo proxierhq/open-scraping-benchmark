@@ -57,12 +57,21 @@ jobs:
         if: steps.wreq_changed.outputs.changed == 'true'
         run: cargo update --manifest-path adapters/wreq/Cargo.toml -p wreq
 
-      - name: Open or update review PR if updates found
+      - name: Open, update, or close review PR based on eligible updates
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          BRANCH="chore/contender-version-updates"
+          EXISTING_PR="$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+
           if git diff --quiet; then
-            echo "No eligible contender updates found."
+            if [ -n "${EXISTING_PR}" ]; then
+              gh pr edit "${EXISTING_PR}" --body-file /tmp/version-bump-summary.md
+              gh pr close "${EXISTING_PR}" --delete-branch --comment "Closing stale contender version update PR: no eligible contender updates remain after release cooldown and license-guard checks."
+              echo "Closed stale version bump PR #${EXISTING_PR}"
+            else
+              echo "No eligible contender updates found."
+            fi
             exit 0
           fi
 
@@ -73,7 +82,6 @@ jobs:
             exit 1
           fi
 
-          BRANCH="chore/contender-version-updates"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -81,7 +89,6 @@ jobs:
           git add adapters/ compose.adapters.yaml
           git commit -m "chore(adapters): bump eligible contender versions (>=24h cooldown)"
 
-          EXISTING_PR="$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
           if [ -n "${EXISTING_PR}" ] && git rev-parse --verify "refs/remotes/origin/${BRANCH}" >/dev/null 2>&1 && git diff --quiet "refs/remotes/origin/${BRANCH}" HEAD; then
             echo "Open PR #${EXISTING_PR} already has identical tree; skipping duplicate force-push."
             exit 0

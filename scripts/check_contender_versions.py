@@ -289,30 +289,103 @@ def licenses_match(baseline: str | None, candidate: str | None) -> bool:
     return _canonical_license_key(baseline) == _canonical_license_key(candidate)
 
 
+_FULLTEXT_RESTRICTION_TOKENS = (
+    "noncommercial",
+    "non-commercial",
+    "polyform",
+    "proprietary",
+    "source-available",
+    "source available",
+    "additional restriction",
+    "additional terms",
+    "commercial use",
+    "no commercial",
+    "except for commercial",
+    "not open source",
+    "fair source",
+    "business source",
+    "elastic license",
+    "server side public",
+    "sspl",
+    "commons clause",
+    "functional source",
+    "subject to the following additional",
+)
+
+
 def _extract_license_from_full_text(text: str) -> str | None:
-    head = " ".join(text.strip()[:400].split())
+    stripped = text.strip()
+    if not stripped:
+        return None
+    head = " ".join(stripped[:400].split())
     lower_head = head.lower()
-    lower_full = text.lower()
-    if "polyform" in lower_head:
-        first_line = next((line.strip() for line in text.splitlines() if line.strip()), head[:80])
-        return first_line[:120]
-    if "bsd 3-clause" in lower_head or (
-        "redistribution and use in source and binary forms" in lower_head
+    lower_full = " ".join(stripped.lower().split())
+
+    # Reject any license text that carries noncommercial, proprietary, or
+    # custom additional restriction terms anywhere in the body.
+    if any(tok in lower_full for tok in _FULLTEXT_RESTRICTION_TOKENS):
+        return None
+
+    # Reject multi-license / modified composite full texts so no secondary terms
+    # are silently dropped.
+    family_hits: list[str] = []
+    if "mit license" in lower_full or "permission is hereby granted, free of charge" in lower_full:
+        family_hits.append("MIT")
+    if "bsd 3-clause" in lower_full or (
+        "redistribution and use in source and binary forms" in lower_full
         and "neither the name" in lower_full
     ):
-        return "BSD-3-Clause"
-    if "bsd 2-clause" in lower_head:
-        return "BSD-2-Clause"
-    if "gnu affero general public license" in lower_head and "version 3" in lower_head:
-        return "AGPL-3.0"
-    if "gnu general public license" in lower_head and "version 3" in lower_head:
-        return "GPL-3.0"
-    if "apache license" in lower_head and "version 2.0" in lower_head:
+        family_hits.append("BSD-3-Clause")
+    elif "bsd 2-clause" in lower_full:
+        family_hits.append("BSD-2-Clause")
+    if "gnu affero general public license" in lower_full and "version 3" in lower_full:
+        family_hits.append("AGPL-3.0")
+    elif "gnu general public license" in lower_full and "version 3" in lower_full:
+        family_hits.append("GPL-3.0")
+    if "apache license" in lower_full and "version 2.0" in lower_full:
+        family_hits.append("Apache-2.0")
+    if "mozilla public license" in lower_full and "version 2.0" in lower_full:
+        family_hits.append("MPL-2.0")
+    if len(family_hits) != 1:
+        return None
+
+    family = family_hits[0]
+    if family == "MIT":
+        # Require canonical MIT permission + warranty body and bounded length so
+        # custom riders appended to MIT text are held for human review.
+        if (
+            "permission is hereby granted, free of charge" in lower_full
+            and "the software is provided" in lower_full
+            and "as is" in lower_full
+            and len(lower_full) <= 1800
+        ):
+            return "MIT"
+        return None
+    if family == "BSD-3-Clause":
+        if (
+            "redistribution and use in source and binary forms" in lower_full
+            and "neither the name" in lower_full
+            and "this software is provided" in lower_full
+            and len(lower_full) <= 2200
+        ):
+            return "BSD-3-Clause"
+        return None
+    if family == "BSD-2-Clause":
+        if (
+            "redistribution and use in source and binary forms" in lower_full
+            and "this software is provided" in lower_full
+            and len(lower_full) <= 1800
+        ):
+            return "BSD-2-Clause"
+        return None
+    if family == "Apache-2.0" and "apache license" in lower_head and "version 2.0" in lower_head:
         return "Apache-2.0"
-    if "mozilla public license" in lower_head and "version 2.0" in lower_head:
+    if family == "MPL-2.0" and "mozilla public license" in lower_head and "version 2.0" in lower_head:
         return "MPL-2.0"
-    if "mit license" in lower_head or "permission is hereby granted, free of charge" in lower_head:
-        return "MIT"
+    if family == "AGPL-3.0" and "gnu affero general public license" in lower_head:
+        return "AGPL-3.0"
+    if family == "GPL-3.0" and "gnu general public license" in lower_head:
+        return "GPL-3.0"
     return None
 
 
@@ -393,42 +466,230 @@ def extract_crates_io_license(version_meta: dict[str, Any] | None) -> str | None
     return normalize_license_expression(cleaned)
 
 
+_ADAPTER_MARKER_ENV: dict[str, str] = {
+    "os_name": "posix",
+    "sys_platform": "linux",
+    "platform_machine": "x86_64",
+    "platform_python_implementation": "CPython",
+    "platform_release": "6.8.0",
+    "platform_system": "Linux",
+    "platform_version": "",
+    "python_version": "3.12",
+    "python_full_version": "3.12.0",
+    "implementation_name": "cpython",
+    "implementation_version": "3.12.0",
+}
+
+_PEP508_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s*\[[^\]]*\])?\s*(.*)$")
+_MARKER_TOKEN_RE = re.compile(
+    r"""\s*(?:
+        (?P<lparen>\() |
+        (?P<rparen>\)) |
+        (?P<str>'[^']*'|"[^"]*") |
+        (?P<op>not\s+in\b|===|==|!=|<=|>=|~=|in\b|<|>) |
+        (?P<logic>and\b|or\b) |
+        (?P<ident>[A-Za-z_][A-Za-z0-9_.-]*)
+    )""",
+    re.VERBOSE | re.IGNORECASE,
+)
+
+
+def _version_cmp_tuple(raw: str) -> tuple[int, ...] | None:
+    parts = raw.strip().split(".")
+    nums: list[int] = []
+    for part in parts:
+        m = re.match(r"^(\d+)", part)
+        if not m:
+            return None
+        nums.append(int(m.group(1)))
+    return tuple(nums) if nums else None
+
+
+def _compare_marker_values(lhs: str, op: str, rhs: str, *, is_version: bool) -> bool:
+    op_norm = " ".join(op.lower().split())
+    if op_norm == "in":
+        return lhs in rhs
+    if op_norm == "not in":
+        return lhs not in rhs
+    if is_version:
+        lv = _version_cmp_tuple(lhs)
+        rv = _version_cmp_tuple(rhs)
+        if lv is not None and rv is not None:
+            max_len = max(len(lv), len(rv))
+            lv_pad = lv + (0,) * (max_len - len(lv))
+            rv_pad = rv + (0,) * (max_len - len(rv))
+            if op_norm in ("==", "==="):
+                return lv_pad == rv_pad
+            if op_norm == "!=":
+                return lv_pad != rv_pad
+            if op_norm == "<":
+                return lv_pad < rv_pad
+            if op_norm == "<=":
+                return lv_pad <= rv_pad
+            if op_norm == ">":
+                return lv_pad > rv_pad
+            if op_norm == ">=":
+                return lv_pad >= rv_pad
+    if op_norm in ("==", "==="):
+        return lhs == rhs
+    if op_norm == "!=":
+        return lhs != rhs
+    if op_norm == "<":
+        return lhs < rhs
+    if op_norm == "<=":
+        return lhs <= rhs
+    if op_norm == ">":
+        return lhs > rhs
+    if op_norm == ">=":
+        return lhs >= rhs
+    raise ValueError(f"unsupported marker operator: {op}")
+
+
+def _eval_stdlib_marker(marker: str, env: dict[str, str]) -> bool:
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(marker):
+        if marker[pos].isspace():
+            pos += 1
+            continue
+        m = _MARKER_TOKEN_RE.match(marker, pos)
+        if not m:
+            raise ValueError(f"unexpected marker token at {marker[pos:]!r}")
+        kind = m.lastgroup or ""
+        tokens.append((kind, m.group(kind)))
+        pos = m.end()
+
+    idx = 0
+
+    def parse_or() -> bool:
+        nonlocal idx
+        val = parse_and()
+        while idx < len(tokens) and tokens[idx][0] == "logic" and tokens[idx][1].lower() == "or":
+            idx += 1
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        nonlocal idx
+        val = parse_atom()
+        while idx < len(tokens) and tokens[idx][0] == "logic" and tokens[idx][1].lower() == "and":
+            idx += 1
+            rhs = parse_atom()
+            val = val and rhs
+        return val
+
+    def resolve_val(kind: str, raw: str) -> tuple[str, bool]:
+        if kind == "str":
+            return raw[1:-1], False
+        if kind == "ident":
+            key = raw.lower()
+            if key not in env:
+                raise ValueError(f"unknown marker variable: {raw}")
+            return env[key], key in ("python_version", "python_full_version", "implementation_version")
+        raise ValueError(f"unexpected marker operand: {kind}:{raw}")
+
+    def parse_atom() -> bool:
+        nonlocal idx
+        if idx >= len(tokens):
+            raise ValueError("unexpected end of marker")
+        if tokens[idx][0] == "lparen":
+            idx += 1
+            val = parse_or()
+            if idx >= len(tokens) or tokens[idx][0] != "rparen":
+                raise ValueError("missing closing parenthesis in marker")
+            idx += 1
+            return val
+        if idx + 2 >= len(tokens):
+            raise ValueError("incomplete comparison in marker")
+        lhs_kind, lhs_raw = tokens[idx]
+        op_kind, op_raw = tokens[idx + 1]
+        rhs_kind, rhs_raw = tokens[idx + 2]
+        if op_kind != "op":
+            raise ValueError(f"expected operator in marker, got {op_raw!r}")
+        idx += 3
+        lhs_val, lhs_ver = resolve_val(lhs_kind, lhs_raw)
+        rhs_val, rhs_ver = resolve_val(rhs_kind, rhs_raw)
+        if lhs_kind == "ident" and lhs_raw.lower() == "extra":
+            lhs_val = lhs_val.lower()
+            rhs_val = rhs_val.lower()
+        elif rhs_kind == "ident" and rhs_raw.lower() == "extra":
+            lhs_val = lhs_val.lower()
+            rhs_val = rhs_val.lower()
+        return _compare_marker_values(lhs_val, op_raw, rhs_val, is_version=(lhs_ver or rhs_ver))
+
+    result = parse_or()
+    if idx != len(tokens):
+        raise ValueError(f"trailing marker tokens: {tokens[idx:]!r}")
+    return result
+
+
 def _marker_applies_to_linux_py312(marker: str, active_extras: set[str]) -> bool:
-    if not marker.strip():
+    cleaned = marker.strip()
+    if not cleaned:
         return True
-    extras = _EXTRA_MARKER_RE.findall(marker)
-    if extras:
-        if not any(ex.strip().lower() in active_extras for ex in extras):
-            return False
-    low = marker.lower().replace("'", '"')
-    if any(
-        non_linux in low
-        for non_linux in (
-            'platform_system == "windows"',
-            'sys_platform == "win32"',
-            'sys_platform == "darwin"',
-            'platform_system == "darwin"',
-            'os_name == "nt"',
+    extra_candidates = sorted(active_extras) if active_extras else [""]
+    try:
+        from packaging.markers import Marker  # type: ignore
+
+        parsed_marker = Marker(cleaned)
+        return any(
+            parsed_marker.evaluate({**_ADAPTER_MARKER_ENV, "extra": ex})
+            for ex in extra_candidates
         )
-    ):
-        return False
-    if any(
-        old_py in low
-        for old_py in (
-            'python_version == "3.8"',
-            'python_version == "3.9"',
-            'python_version == "3.10"',
-            'python_version == "3.11"',
-            'python_version < "3.9"',
-            'python_version < "3.10"',
-            'python_version < "3.11"',
-            'python_version < "3.12"',
-            'python_version <= "3.10"',
-            'python_version <= "3.11"',
+    except ImportError:
+        pass
+    except Exception:
+        # Fail closed on unparseable markers so we never skip a dependency license check.
+        return True
+
+    try:
+        return any(
+            _eval_stdlib_marker(cleaned, {**_ADAPTER_MARKER_ENV, "extra": ex})
+            for ex in extra_candidates
         )
-    ):
-        return False
-    return True
+    except Exception:
+        return True
+
+
+def _parse_pep508_exact_dep(item: str, extras_lower: set[str]) -> tuple[str, str] | None:
+    """Parse one PEP 508 requirement and return (pkg_name, exact_ver) if it applies and has an exact `==` pin."""
+    try:
+        from packaging.requirements import Requirement  # type: ignore
+
+        req = Requirement(item)
+        if req.marker is not None and not _marker_applies_to_linux_py312(str(req.marker), extras_lower):
+            return None
+        for spec in req.specifier:
+            if spec.operator == "==" and spec.version and not spec.version.endswith(".*"):
+                return req.name, spec.version
+        return None
+    except ImportError:
+        pass
+    except Exception:
+        # Fall through to stdlib parser below.
+        pass
+
+    req_part, _, marker = item.partition(";")
+    if not _marker_applies_to_linux_py312(marker, extras_lower):
+        return None
+    m = _PEP508_REQ_NAME_RE.match(req_part)
+    if not m:
+        return None
+    pkg_name = m.group(1).strip()
+    spec_str = m.group(2).strip()
+    if spec_str.startswith("(") and spec_str.endswith(")"):
+        spec_str = spec_str[1:-1].strip()
+    if not spec_str or spec_str.startswith("@"):
+        return None
+    for clause in spec_str.split(","):
+        clause_clean = clause.strip()
+        em = re.match(r"^==\s*([A-Za-z0-9._!+-]+)$", clause_clean)
+        if em:
+            ver = em.group(1).strip()
+            if ver and not ver.endswith(".*"):
+                return pkg_name, ver
+    return None
 
 
 def extract_pypi_exact_deps(
@@ -443,18 +704,12 @@ def extract_pypi_exact_deps(
     deps: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for item in requires_dist:
-        if not isinstance(item, str):
+        if not isinstance(item, str) or not item.strip():
             continue
-        req_part, _, marker = item.partition(";")
-        if not _marker_applies_to_linux_py312(marker, extras_lower):
+        parsed = _parse_pep508_exact_dep(item, extras_lower)
+        if parsed is None:
             continue
-        m = _EXACT_DEP_RE.match(req_part)
-        if not m:
-            continue
-        pkg_name = m.group(1).strip()
-        ver = m.group(2).strip()
-        if ver.endswith(".*") or not ver:
-            continue
+        pkg_name, ver = parsed
         key = (normalize_pypi_name(pkg_name), ver)
         if key not in seen:
             seen.add(key)
@@ -462,14 +717,54 @@ def extract_pypi_exact_deps(
     return deps
 
 
-def _github_license_url_from_any_url(raw_url: str | None, ref: str = "main") -> str | None:
+def _extract_github_repo(raw_url: str | None) -> str | None:
     if not raw_url or not isinstance(raw_url, str):
         return None
     m = _GITHUB_REPO_RE.search(raw_url.strip())
     if not m:
         return None
-    repo = m.group(1).rstrip("/")
-    return f"https://github.com/{repo}/blob/{urllib.parse.quote(ref, safe='.')}/LICENSE"
+    return m.group(1).rstrip("/")
+
+
+def _resolve_github_license_html_url(
+    repo: str | None,
+    refs: list[str],
+    *,
+    fetch_json: FetchJSONFn | None = None,
+    gh_headers: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve the actual license file html_url on GitHub at the candidate revision."""
+    if not repo or fetch_json is None:
+        return None
+    tried: list[str | None] = []
+    for ref in refs:
+        if ref and ref not in tried:
+            tried.append(ref)
+    tried.append(None)  # default branch fallback if tag name differs
+    for ref in tried:
+        api_url = (
+            f"https://api.github.com/repos/{repo}/license?ref={urllib.parse.quote(ref, safe='')}"
+            if ref
+            else f"https://api.github.com/repos/{repo}/license"
+        )
+        try:
+            payload = fetch_json(api_url, gh_headers)
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            html_url = payload.get("html_url")
+            if isinstance(html_url, str) and html_url.strip():
+                return html_url.strip()
+    return None
+
+
+def _candidate_github_refs(version: str) -> list[str]:
+    clean = version.strip()
+    if not clean:
+        return []
+    if clean.startswith("v"):
+        return [clean, clean[1:]]
+    return [f"v{clean}", clean]
 
 
 def resolve_pypi_license_url(
@@ -477,26 +772,39 @@ def resolve_pypi_license_url(
     version: str,
     info: dict[str, Any] | None,
     fallback_repo_url: str | None = None,
+    *,
+    fetch_json: FetchJSONFn | None = None,
+    gh_headers: dict[str, str] | None = None,
 ) -> str:
+    gh_repo: str | None = None
     if isinstance(info, dict):
         project_urls = info.get("project_urls")
         if isinstance(project_urls, dict):
             for key in ("Source", "Repository", "Source Code", "Homepage", "Code"):
                 for k, v in project_urls.items():
                     if isinstance(k, str) and k.lower() == key.lower():
-                        gh = _github_license_url_from_any_url(v)
-                        if gh:
-                            return gh
-            for v in project_urls.values():
-                gh = _github_license_url_from_any_url(v)
-                if gh:
-                    return gh
-        gh = _github_license_url_from_any_url(info.get("home_page"))
-        if gh:
-            return gh
-    gh = _github_license_url_from_any_url(fallback_repo_url)
-    if gh:
-        return gh
+                        gh_repo = _extract_github_repo(v)
+                        if gh_repo:
+                            break
+                if gh_repo:
+                    break
+            if not gh_repo:
+                for v in project_urls.values():
+                    gh_repo = _extract_github_repo(v)
+                    if gh_repo:
+                        break
+        if not gh_repo:
+            gh_repo = _extract_github_repo(info.get("home_page"))
+    if not gh_repo:
+        gh_repo = _extract_github_repo(fallback_repo_url)
+    resolved = _resolve_github_license_html_url(
+        gh_repo,
+        _candidate_github_refs(version),
+        fetch_json=fetch_json,
+        gh_headers=gh_headers,
+    )
+    if resolved:
+        return resolved
     return f"https://pypi.org/project/{urllib.parse.quote(package)}/{urllib.parse.quote(version)}/"
 
 
@@ -504,19 +812,26 @@ def resolve_npm_license_url(
     meta: dict[str, Any] | None,
     source_url: str,
     fallback_repo_url: str | None = None,
+    *,
+    version: str = "",
+    fetch_json: FetchJSONFn | None = None,
+    gh_headers: dict[str, str] | None = None,
 ) -> str:
+    gh_repo: str | None = None
     if isinstance(meta, dict):
         repo = meta.get("repository")
         repo_url = repo.get("url") if isinstance(repo, dict) else repo
-        gh = _github_license_url_from_any_url(repo_url)
-        if gh:
-            return gh
-        gh = _github_license_url_from_any_url(meta.get("homepage"))
-        if gh:
-            return gh
-    gh = _github_license_url_from_any_url(fallback_repo_url)
-    if gh:
-        return gh
+        gh_repo = _extract_github_repo(repo_url) or _extract_github_repo(meta.get("homepage"))
+    if not gh_repo:
+        gh_repo = _extract_github_repo(fallback_repo_url)
+    resolved = _resolve_github_license_html_url(
+        gh_repo,
+        _candidate_github_refs(version),
+        fetch_json=fetch_json,
+        gh_headers=gh_headers,
+    )
+    if resolved:
+        return resolved
     return source_url
 
 
@@ -524,16 +839,26 @@ def resolve_crates_license_url(
     payload: dict[str, Any] | None,
     source_url: str,
     fallback_repo_url: str | None = None,
+    *,
+    version: str = "",
+    fetch_json: FetchJSONFn | None = None,
+    gh_headers: dict[str, str] | None = None,
 ) -> str:
+    gh_repo: str | None = None
     if isinstance(payload, dict):
         crate_meta = payload.get("crate")
         if isinstance(crate_meta, dict):
-            gh = _github_license_url_from_any_url(crate_meta.get("repository"))
-            if gh:
-                return gh
-    gh = _github_license_url_from_any_url(fallback_repo_url)
-    if gh:
-        return gh
+            gh_repo = _extract_github_repo(crate_meta.get("repository"))
+    if not gh_repo:
+        gh_repo = _extract_github_repo(fallback_repo_url)
+    resolved = _resolve_github_license_html_url(
+        gh_repo,
+        _candidate_github_refs(version),
+        fetch_json=fetch_json,
+        gh_headers=gh_headers,
+    )
+    if resolved:
+        return resolved
     return source_url
 
 
@@ -918,7 +1243,13 @@ def _verify_candidate_license(
         return (baseline or "skipped") + " (skipped)", None
 
     default_license_url = (
-        _github_license_url_from_any_url(seed_repo_url) or candidate.source_url
+        _resolve_github_license_html_url(
+            _extract_github_repo(seed_repo_url),
+            _candidate_github_refs(candidate.version),
+            fetch_json=fetch_json,
+            gh_headers=gh_headers,
+        )
+        or candidate.source_url
     )
 
     if is_unverified_license(baseline):
@@ -957,7 +1288,14 @@ def _verify_candidate_license(
             )
         cand_info = cand_payload.get("info") if isinstance(cand_payload, dict) else None
         cand_lic = extract_pypi_license(cand_info or {})
-        lic_url = resolve_pypi_license_url(pkg, candidate.version, cand_info, seed_repo_url)
+        lic_url = resolve_pypi_license_url(
+            pkg,
+            candidate.version,
+            cand_info,
+            seed_repo_url,
+            fetch_json=fetch_json,
+            gh_headers=gh_headers,
+        )
         if is_unverified_license(cand_lic):
             return (
                 cand_lic or "unreadable",
@@ -999,14 +1337,40 @@ def _verify_candidate_license(
             cur_url = f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/{urllib.parse.quote(current_ver)}/json"
             try:
                 cur_payload = fetch_json(cur_url, None)
-                cur_info = cur_payload.get("info") if isinstance(cur_payload, dict) else None
-                for dep_name, dep_ver in extract_pypi_exact_deps(
-                    (cur_info or {}).get("requires_dist"),
-                    active_extras=active_extras,
-                ):
-                    cur_exact_map[normalize_pypi_name(dep_name)] = dep_ver
-            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError):
-                cur_exact_map = {}
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                return (
+                    "unreadable",
+                    LicenseHold(
+                        slug=slug,
+                        source=source,
+                        current_version=current_ver,
+                        candidate_version=candidate.version,
+                        old_license="unreadable",
+                        new_license=cand_lic,
+                        reason=f"could not read current PyPI metadata for {pkg}=={current_ver} to verify exact dependency baselines ({exc})",
+                        license_url=lic_url,
+                    ),
+                )
+            cur_info = cur_payload.get("info") if isinstance(cur_payload, dict) else None
+            if not isinstance(cur_info, dict):
+                return (
+                    "unreadable",
+                    LicenseHold(
+                        slug=slug,
+                        source=source,
+                        current_version=current_ver,
+                        candidate_version=candidate.version,
+                        old_license="unreadable",
+                        new_license=cand_lic,
+                        reason=f"current PyPI metadata for {pkg}=={current_ver} is unreadable; cannot verify exact dependency baselines",
+                        license_url=lic_url,
+                    ),
+                )
+            for dep_name, dep_ver in extract_pypi_exact_deps(
+                cur_info.get("requires_dist"),
+                active_extras=active_extras,
+            ):
+                cur_exact_map[normalize_pypi_name(dep_name)] = dep_ver
 
             for dep_name, cand_dep_ver in cand_exact_deps:
                 dep_norm = normalize_pypi_name(dep_name)
@@ -1030,7 +1394,13 @@ def _verify_candidate_license(
                     )
                 dep_info = dep_payload.get("info") if isinstance(dep_payload, dict) else None
                 cand_dep_lic = extract_pypi_license(dep_info or {})
-                dep_lic_url = resolve_pypi_license_url(dep_name, cand_dep_ver, dep_info)
+                dep_lic_url = resolve_pypi_license_url(
+                    dep_name,
+                    cand_dep_ver,
+                    dep_info,
+                    fetch_json=fetch_json,
+                    gh_headers=gh_headers,
+                )
                 if is_unverified_license(cand_dep_lic):
                     return (
                         cand_dep_lic or "unreadable",
@@ -1110,7 +1480,14 @@ def _verify_candidate_license(
         versions_map = registry_payload.get("versions") if isinstance(registry_payload, dict) else None
         meta = versions_map.get(candidate.raw_tag) if isinstance(versions_map, dict) else None
         cand_lic = extract_npm_license(meta)
-        lic_url = resolve_npm_license_url(meta, candidate.source_url, seed_repo_url)
+        lic_url = resolve_npm_license_url(
+            meta,
+            candidate.source_url,
+            seed_repo_url,
+            version=candidate.raw_tag,
+            fetch_json=fetch_json,
+            gh_headers=gh_headers,
+        )
         if is_unverified_license(cand_lic):
             return (
                 cand_lic or "unreadable",
@@ -1151,7 +1528,14 @@ def _verify_candidate_license(
                     version_meta = item
                     break
         cand_lic = extract_crates_io_license(version_meta)
-        lic_url = resolve_crates_license_url(registry_payload, candidate.source_url, seed_repo_url)
+        lic_url = resolve_crates_license_url(
+            registry_payload,
+            candidate.source_url,
+            seed_repo_url,
+            version=candidate.raw_tag,
+            fetch_json=fetch_json,
+            gh_headers=gh_headers,
+        )
         if is_unverified_license(cand_lic):
             return (
                 cand_lic or "unreadable",
@@ -1186,7 +1570,7 @@ def _verify_candidate_license(
     if source == "github_release":
         repo = entry["repo"]
         tag = candidate.raw_tag
-        fallback_gh_lic_url = f"https://github.com/{repo}/blob/{urllib.parse.quote(tag, safe='.')}/LICENSE"
+        fallback_gh_lic_url = f"https://github.com/{repo}/releases/tag/{urllib.parse.quote(tag, safe='.')}"
         lic_api_url = f"https://api.github.com/repos/{repo}/license?ref={urllib.parse.quote(tag)}"
         try:
             lic_payload = fetch_json(lic_api_url, gh_headers)
