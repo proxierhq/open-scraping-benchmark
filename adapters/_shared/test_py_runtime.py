@@ -3076,6 +3076,24 @@ if __name__ == "__main__":
         self.assertEqual(article_payload["http_status"], 200)
         self.assertIn("ERR_PROXY_CONNECTION_FAILED", article_payload["visible_text_sample"])
 
+        # data-class/data-id attributes and hyphenated class tokens like docs-neterror/docs-error-code
+        # must NEVER match Chromium's built-in neterror elements.
+        for decoy_html in (
+            '<html><body data-class="neterror"><div data-id="main-frame-error"><div data-class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+            '<html><body class="docs-neterror"><div id="main-frame-error"><div class="docs-error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        ):
+            decoy_payload = _build_scrape_response(
+                req,
+                ScrapeResult(http_status=200, final_url="https://docs.example.com/decoy", html=decoy_html),
+                timing_ms=100,
+                peak_memory_mb=12.0,
+                memory_scope="container_cgroup",
+                supports_screenshots=False,
+            )
+            self.assertEqual(decoy_payload["error_kind"], "")
+            self.assertEqual(decoy_payload["http_status"], 200)
+            self.assertIn("ERR_PROXY_CONNECTION_FAILED", decoy_payload["visible_text_sample"])
+
     def test_read_rendered_snapshot_preserves_full_inner_text_len(self) -> None:
         import asyncio
         from _shared.py_runtime import read_rendered_snapshot_async, read_rendered_snapshot_sync

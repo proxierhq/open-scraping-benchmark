@@ -429,22 +429,6 @@ def encode_screenshot_webp_b64(
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
-_HTML_COMMENT_OR_IGNORED_RE = re.compile(
-    r"<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>",
-    re.IGNORECASE | re.DOTALL,
-)
-_CHROME_NETERROR_BODY_RE = re.compile(
-    r"""<body\b[^>]*\bclass\s*=\s*["'][^"']*\bneterror\b[^"']*["']""",
-    re.IGNORECASE,
-)
-_CHROME_MAIN_FRAME_ERROR_RE = re.compile(
-    r"""<div\b[^>]*\bid\s*=\s*["']main-frame-error["']""",
-    re.IGNORECASE,
-)
-_CHROME_ERROR_CODE_EL_RE = re.compile(
-    r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED)\s*</div>""",
-    re.IGNORECASE,
-)
 _CHROME_PROXY_ERROR_CODES = (
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -463,6 +447,60 @@ _EXPLICIT_PROXY_ERROR_TOKENS = (
     "proxy's region",
     "proxy\u2019s region",
 )
+
+
+class _ChromeNeterrorParser(HTMLParser):
+    """Minimal HTML parser detecting Chromium's built-in proxy neterror DOM elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.has_neterror_body = False
+        self.has_main_frame_error = False
+        self.error_code = ""
+        self._skip_depth = 0
+        self._in_error_code_div = 0
+        self._error_code_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "template"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "body":
+            classes = attr_map.get("class", "").lower().split()
+            if "neterror" in classes:
+                self.has_neterror_body = True
+        elif t == "div":
+            if attr_map.get("id", "").strip().lower() == "main-frame-error":
+                self.has_main_frame_error = True
+            classes = attr_map.get("class", "").lower().split()
+            if self._in_error_code_div > 0:
+                self._in_error_code_div += 1
+            elif "error-code" in classes:
+                self._in_error_code_div = 1
+                self._error_code_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "template"):
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "div" and self._in_error_code_div > 0:
+            self._in_error_code_div -= 1
+            if self._in_error_code_div == 0 and not self.error_code:
+                candidate = "".join(self._error_code_parts).strip().upper()
+                if candidate in _CHROME_PROXY_ERROR_CODES:
+                    self.error_code = candidate
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and self._in_error_code_div == 1:
+            self._error_code_parts.append(data)
 
 
 def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) -> str:
@@ -487,15 +525,14 @@ def _detect_chrome_proxy_error_code(html: str, final_url: str, visible_text: str
 
     if not html:
         return ""
-    cleaned_html = _HTML_COMMENT_OR_IGNORED_RE.sub("", html)
-    if not (
-        _CHROME_NETERROR_BODY_RE.search(cleaned_html)
-        and _CHROME_MAIN_FRAME_ERROR_RE.search(cleaned_html)
-    ):
+    parser = _ChromeNeterrorParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
         return ""
-    match = _CHROME_ERROR_CODE_EL_RE.search(cleaned_html)
-    if match:
-        return match.group(1).upper()
+    if parser.has_neterror_body and parser.has_main_frame_error and parser.error_code:
+        return parser.error_code
     return ""
 
 

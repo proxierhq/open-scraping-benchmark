@@ -1588,6 +1588,20 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
           html: '<html><head><title>dest.example.net</title></head><body id="t" class="neterror"><div id="main-frame-error"><p>There is something wrong with the proxy server.</p><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
         };
       }
+      if (req.url.includes("data-attr")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body data-class="neterror"><div data-id="main-frame-error"><div data-class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
+      if (req.url.includes("hyphen-class")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body class="docs-neterror"><div id="main-frame-error"><div class="docs-error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
       return {
         http_status: 200,
         final_url: req.url,
@@ -1608,14 +1622,16 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
     assert.equal(rErr.http_status, 0);
     assert.equal(rErr.visible_text_sample, "");
 
-    const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url: "https://example.com/docs", timeout_ms: 5000 }),
-    }).then((r) => r.json());
-    assert.equal(rDoc.error_kind, "");
-    assert.equal(rDoc.http_status, 200);
-    assert.match(rDoc.visible_text_sample, /ERR_PROXY_CONNECTION_FAILED/);
+    for (const pathSuffix of ["docs", "data-attr", "hyphen-class"]) {
+      const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: `https://example.com/${pathSuffix}`, timeout_ms: 5000 }),
+      }).then((r) => r.json());
+      assert.equal(rDoc.error_kind, "");
+      assert.equal(rDoc.http_status, 200);
+      assert.match(rDoc.visible_text_sample, /ERR_PROXY_CONNECTION_FAILED/);
+    }
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

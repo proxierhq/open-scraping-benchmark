@@ -445,11 +445,11 @@ export async function encodeScreenshotWebpB64(
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
 const HTML_COMMENT_OR_IGNORED_RE =
-  /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi;
-const CHROME_NETERROR_BODY_RE = /<body\b[^>]*\bclass\s*=\s*["'][^"']*\bneterror\b[^"']*["']/i;
-const CHROME_MAIN_FRAME_ERROR_RE = /<div\b[^>]*\bid\s*=\s*["']main-frame-error["']/i;
-const CHROME_ERROR_CODE_EL_RE =
-  /<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED)\s*<\/div>/i;
+  /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<template\b[^>]*>[\s\S]*?<\/template>/gi;
+const HTML_TAG_ATTR_RE = /(?:^|\s)([a-z][a-z0-9_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
+const CHROME_BODY_TAG_RE = /<body(?=\s|>)([^>]*)>/gi;
+const CHROME_DIV_OPEN_RE = /<div(?=\s|>)([^>]*)>/gi;
+const CHROME_ERROR_CODE_DIV_RE = /<div(?=\s|>)([^>]*)>\s*(ERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED)\s*<\/div>/gi;
 const CHROME_PROXY_ERROR_CODES = [
   "ERR_TUNNEL_CONNECTION_FAILED",
   "ERR_PROXY_CONNECTION_FAILED",
@@ -463,6 +463,27 @@ const EXPLICIT_PROXY_ERROR_TOKENS = [
   "tunnel connection failed",
   "proxyconnect",
 ];
+
+function parseHtmlTagAttrs(attrText) {
+  const attrs = Object.create(null);
+  if (!attrText) return attrs;
+  HTML_TAG_ATTR_RE.lastIndex = 0;
+  let m;
+  while ((m = HTML_TAG_ATTR_RE.exec(attrText)) !== null) {
+    const name = m[1].toLowerCase();
+    const val = m[2] ?? m[3] ?? m[4] ?? "";
+    if (!(name in attrs)) {
+      attrs[name] = val;
+    }
+  }
+  return attrs;
+}
+
+function hasExactClassToken(attrText, token) {
+  const attrs = parseHtmlTagAttrs(attrText);
+  if (!attrs.class) return false;
+  return attrs.class.toLowerCase().split(/\s+/).includes(token);
+}
 
 function extractDiagnosticText(err, { stripUrls = false } = {}) {
   const name = String(err?.name || "").toLowerCase();
@@ -491,14 +512,40 @@ function detectChromeProxyErrorCode(html, finalUrl, visibleText) {
     return "";
   }
   const cleanedHtml = String(html).replace(HTML_COMMENT_OR_IGNORED_RE, "");
-  if (
-    !CHROME_NETERROR_BODY_RE.test(cleanedHtml) ||
-    !CHROME_MAIN_FRAME_ERROR_RE.test(cleanedHtml)
-  ) {
+
+  let hasNeterrorBody = false;
+  CHROME_BODY_TAG_RE.lastIndex = 0;
+  let m;
+  while ((m = CHROME_BODY_TAG_RE.exec(cleanedHtml)) !== null) {
+    if (hasExactClassToken(m[1], "neterror")) {
+      hasNeterrorBody = true;
+      break;
+    }
+  }
+  if (!hasNeterrorBody) {
     return "";
   }
-  const match = CHROME_ERROR_CODE_EL_RE.exec(cleanedHtml);
-  return match ? match[1].toUpperCase() : "";
+
+  let hasMainFrameError = false;
+  CHROME_DIV_OPEN_RE.lastIndex = 0;
+  while ((m = CHROME_DIV_OPEN_RE.exec(cleanedHtml)) !== null) {
+    const attrs = parseHtmlTagAttrs(m[1]);
+    if (String(attrs.id || "").trim().toLowerCase() === "main-frame-error") {
+      hasMainFrameError = true;
+      break;
+    }
+  }
+  if (!hasMainFrameError) {
+    return "";
+  }
+
+  CHROME_ERROR_CODE_DIV_RE.lastIndex = 0;
+  while ((m = CHROME_ERROR_CODE_DIV_RE.exec(cleanedHtml)) !== null) {
+    if (hasExactClassToken(m[1], "error-code")) {
+      return m[2].toUpperCase();
+    }
+  }
+  return "";
 }
 
 export function classifyErrorKind(err) {

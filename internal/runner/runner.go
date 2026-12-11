@@ -945,7 +945,7 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	if msg == "" {
 		return true
 	}
-	if containsStandaloneStatusCode(msg, "403") {
+	if isExplicitHTTP403ProxyDenial(msg) {
 		return false
 	}
 	for _, permanent := range []string{
@@ -1005,24 +1005,56 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	return false
 }
 
-// containsStandaloneStatusCode reports whether code appears in s without an
-// immediately adjacent ASCII digit (so HTTP 403 matches "403", "response: 403",
-// or "failed: 403", without matching ports/IDs like "14032" or "4030").
-func containsStandaloneStatusCode(s, code string) bool {
-	if code == "" {
-		return false
+// isExplicitHTTP403ProxyDenial reports whether msg describes an HTTP 403 CONNECT/proxy
+// policy denial (such as "response 403", "response: 403", "failed: 403", "HTTP/1.1 403",
+// or "403 Forbidden") without false-matching ports (:14032) or IPv6 hex segments ([2001:db8:403::1]).
+func isExplicitHTTP403ProxyDenial(s string) bool {
+	isHexOrDotOrColon := func(ch byte) bool {
+		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || ch == '.' || ch == ':'
 	}
 	for offset := 0; offset < len(s); {
-		idx := strings.Index(s[offset:], code)
+		idx := strings.Index(s[offset:], "403")
 		if idx == -1 {
 			return false
 		}
 		start := offset + idx
-		end := start + len(code)
-		beforeDigit := start > 0 && s[start-1] >= '0' && s[start-1] <= '9'
-		afterDigit := end < len(s) && s[end] >= '0' && s[end] <= '9'
-		if !beforeDigit && !afterDigit {
-			return true
+		end := start + 3
+		beforeBad := start > 0 && isHexOrDotOrColon(s[start-1])
+		afterBad := end < len(s) && isHexOrDotOrColon(s[end])
+		if !beforeBad && !afterBad {
+			prefix := strings.TrimRight(s[:start], " \t")
+			suffix := strings.TrimLeft(s[end:], " \t")
+			for _, p := range []string{
+				"response",
+				"response:",
+				"status",
+				"status:",
+				"status=",
+				"code",
+				"code:",
+				"http",
+				"http/1.0",
+				"http/1.1",
+				"http/2",
+				"failed:",
+				"returned",
+				"error:",
+				"error",
+			} {
+				if strings.HasSuffix(prefix, p) {
+					return true
+				}
+			}
+			for _, sf := range []string{
+				"forbidden",
+				"proxy",
+				"denied",
+				"not allowed",
+			} {
+				if strings.HasPrefix(suffix, sf) {
+					return true
+				}
+			}
 		}
 		offset = start + 1
 	}
