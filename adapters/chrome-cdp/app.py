@@ -22,6 +22,7 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    classify_error_kind,
     extract_html_metadata_with_count,
     filter_headers_subset,
     is_navigation_in_flight_error,
@@ -552,10 +553,13 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=nav_budget)
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
+            err_kind = classify_error_kind(RuntimeError(err_txt))
+            if err_kind != "proxy_error":
+                err_kind = "network_error"
             return ScrapeResult(
                 http_status=0,
                 final_url=req.url,
-                error_kind="proxy_error" if "proxy" in err_txt.lower() or "tunnel" in err_txt.lower() else "network_error",
+                error_kind=err_kind,
                 error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
             )
         if nav_res.get("frameId"):

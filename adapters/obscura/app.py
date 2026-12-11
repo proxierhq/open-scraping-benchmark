@@ -24,6 +24,7 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    classify_error_kind,
     extract_html_metadata_with_count,
     filter_headers_subset,
     looks_like_challenge,
@@ -836,10 +837,13 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             cdp.main_loader_id = str(nav_res["loaderId"])
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
+            err_kind = classify_error_kind(RuntimeError(err_txt))
+            if err_kind != "proxy_error":
+                err_kind = "network_error"
             return ScrapeResult(
                 http_status=0,
                 final_url=req.url,
-                error_kind="network_error" if "proxy" not in err_txt.lower() else "proxy_error",
+                error_kind=err_kind,
                 error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
             )
 
@@ -848,10 +852,13 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
         if cdp.loading_failed_error and cdp.main_status <= 0:
             err_txt = cdp.loading_failed_error
+            err_kind = classify_error_kind(RuntimeError(err_txt))
+            if err_kind != "proxy_error":
+                err_kind = "network_error"
             return ScrapeResult(
                 http_status=0,
                 final_url=req.url,
-                error_kind="proxy_error" if "proxy" in err_txt.lower() else "network_error",
+                error_kind=err_kind,
                 error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
             )
 

@@ -1060,6 +1060,25 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 		}
 		return false
 	}
+	hasSocketErrorSuffix := func(suffix string) bool {
+		for _, se := range []string{
+			"connect:",
+			"connection refused",
+			"connection reset",
+			"i/o timeout",
+			"timed out",
+			"broken pipe",
+			"eof",
+			"no route",
+			"network is unreachable",
+			"host is unreachable",
+		} {
+			if strings.HasPrefix(suffix, se) {
+				return true
+			}
+		}
+		return false
+	}
 	for offset := 0; offset < len(s); {
 		idx := strings.Index(s[offset:], "403")
 		if idx == -1 {
@@ -1099,7 +1118,7 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 						if adjacentColonBefore && isDialTarget(prefix[:len(prefix)-len(p)]) {
 							continue
 						}
-						if adjacentColonBefore && adjacentColonAfter && !hasExplicit403Suffix(suffix) {
+						if adjacentColonBefore && adjacentColonAfter && hasSocketErrorSuffix(suffix) {
 							continue
 						}
 						return true
