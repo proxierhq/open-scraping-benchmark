@@ -332,6 +332,9 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 	}
 
 	startedAt := r.now().UTC()
+	if run.StartedAt != nil {
+		startedAt = run.StartedAt.UTC()
+	}
 	if err := r.store.MarkRunRunning(ctx, run.ID, startedAt); err != nil {
 		return fmt.Errorf("runner: mark run %s running: %w", run.ID, err)
 	}
@@ -451,7 +454,76 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 		go func() {
 			defer wg.Done()
 			baseURL := r.adapterURL(contender)
-			executedAnyAttempt := false
+			versionRecorded := savedRunVersions[contender.Slug] != ""
+
+			// Probe GET /healthz once per contender before committing its first
+			// dispatched attempt so a restart immediately after InsertAttempt
+			// cannot leave a finished contender without a recorded version.
+			// Policy-skipped targets return before adapter dispatch, so
+			// zero-dispatch retries never probe /healthz.
+			recordVersionOnce := func(probeCtx context.Context) error {
+				if err := probeCtx.Err(); err != nil {
+					return err
+				}
+				if versionRecorded {
+					return nil
+				}
+				versionRecorded = true
+
+				var ver string
+				if r.contenderGates != nil {
+					if releaseSlot, gateErr := r.contenderGates.Acquire(probeCtx, contender.Slug, run.RunType == "live"); gateErr == nil {
+						ver = func() string {
+							defer releaseSlot()
+							return r.probeAdapterVersion(probeCtx, baseURL)
+						}()
+					}
+				} else {
+					ver = r.probeAdapterVersion(probeCtx, baseURL)
+				}
+				if ver == "" {
+					return nil
+				}
+
+				if claim, hasClaim := JobClaimFromContext(probeCtx); hasClaim {
+					if fencedRecorder, ok := r.store.(interface {
+						RecordRunContenderVersionWithClaim(ctx context.Context, runID, slug, version string, jobID int64, claimToken string) error
+					}); ok {
+						if recErr := fencedRecorder.RecordRunContenderVersionWithClaim(probeCtx, run.ID, contender.Slug, ver, claim.JobID, claim.ClaimToken); recErr != nil {
+							if errors.Is(recErr, db.ErrJobLeaseLost) {
+								return recErr
+							}
+							if r.logger != nil {
+								r.logger.Printf("runner: record fenced per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
+							}
+						}
+					} else if runVersionRecorder, ok := r.store.(interface {
+						RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error
+					}); ok {
+						if recErr := runVersionRecorder.RecordRunContenderVersion(probeCtx, run.ID, contender.Slug, ver); recErr != nil && r.logger != nil {
+							r.logger.Printf("runner: record per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
+						}
+					}
+				} else if runVersionRecorder, ok := r.store.(interface {
+					RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error
+				}); ok {
+					if recErr := runVersionRecorder.RecordRunContenderVersion(probeCtx, run.ID, contender.Slug, ver); recErr != nil && r.logger != nil {
+						r.logger.Printf("runner: record per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
+					}
+				}
+
+				mu.Lock()
+				observedVersions[contender.Slug] = ver
+				mu.Unlock()
+				if updater, ok := r.store.(interface {
+					UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
+				}); ok {
+					if updErr := updater.UpdateContenderInstalledVersion(probeCtx, contender.Slug, ver); updErr != nil && r.logger != nil {
+						r.logger.Printf("runner: record installed_version for %s: %v", contender.Slug, updErr)
+					}
+				}
+				return nil
+			}
 
 			for _, target := range targets {
 				if ctx.Err() != nil {
@@ -461,7 +533,7 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					continue
 				}
 
-				pubAtt, inserted, attErr := r.executeAttempt(ctx, run, contender, baseURL, target)
+				pubAtt, inserted, attErr := r.executeAttempt(ctx, run, contender, baseURL, target, recordVersionOnce)
 				if attErr != nil {
 					mu.Lock()
 					if firstFatalErr == nil {
@@ -470,9 +542,6 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 					mu.Unlock()
 					return
 				}
-				if pubAtt != nil {
-					executedAnyAttempt = true
-				}
 
 				if run.RunType == "live" && r.events != nil && pubAtt != nil && inserted {
 					r.events.Publish(run.ID, Event{
@@ -480,44 +549,6 @@ func (r *Runner) ExecuteRun(ctx context.Context, runID string) error {
 						RunID:   run.ID,
 						Attempt: pubAtt,
 					})
-				}
-			}
-
-			// Probe GET /healthz once per contender only when this execution actually
-			// ran attempts and no per-run version is already persisted for this run.
-			// Serialize the probe behind the contender gate so adapters whose /healthz
-			// hits a shared sidecar (e.g., Firecrawl) cannot overlap measured scrapes,
-			// and release the slot before writing to PostgreSQL.
-			if ctx.Err() == nil && executedAnyAttempt && savedRunVersions[contender.Slug] == "" {
-				var ver string
-				if r.contenderGates != nil {
-					if releaseSlot, gateErr := r.contenderGates.Acquire(ctx, contender.Slug, run.RunType == "live"); gateErr == nil {
-						ver = func() string {
-							defer releaseSlot()
-							return r.probeAdapterVersion(ctx, baseURL)
-						}()
-					}
-				} else {
-					ver = r.probeAdapterVersion(ctx, baseURL)
-				}
-				if ver != "" {
-					mu.Lock()
-					observedVersions[contender.Slug] = ver
-					mu.Unlock()
-					if runVersionRecorder, ok := r.store.(interface {
-						RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error
-					}); ok {
-						if recErr := runVersionRecorder.RecordRunContenderVersion(ctx, run.ID, contender.Slug, ver); recErr != nil && r.logger != nil {
-							r.logger.Printf("runner: record per-run installed_version for %s/%s: %v", run.ID, contender.Slug, recErr)
-						}
-					}
-					if updater, ok := r.store.(interface {
-						UpdateContenderInstalledVersion(ctx context.Context, slug, version string) error
-					}); ok {
-						if updErr := updater.UpdateContenderInstalledVersion(ctx, contender.Slug, ver); updErr != nil && r.logger != nil {
-							r.logger.Printf("runner: record installed_version for %s: %v", contender.Slug, updErr)
-						}
-					}
 				}
 			}
 		}()
@@ -765,6 +796,7 @@ func (r *Runner) executeAttempt(
 	contender db.Contender,
 	baseURL string,
 	target runTarget,
+	beforeCommit func(context.Context) error,
 ) (*db.PublicAttempt, bool, error) {
 	dispatchURL := target.DispatchURL
 	if dispatchURL == "" {
@@ -930,6 +962,12 @@ func (r *Runner) executeAttempt(
 		ScreenshotID:        screenshotID,
 		ScreenshotExpiresAt: screenshotExpiresAt,
 		ScreenshotPinned:    false,
+	}
+
+	if beforeCommit != nil {
+		if err := beforeCommit(ctx); err != nil {
+			return nil, false, err
+		}
 	}
 
 	attemptID, inserted, err := r.store.InsertAttemptIdempotent(ctx, att)

@@ -1221,6 +1221,32 @@ func (s *Store) ListRunInstalledVersions(ctx context.Context, runID string) (map
 // run is completed or a version is already recorded for (runID, slug), this
 // method is a safe no-op.
 func (s *Store) RecordRunContenderVersion(ctx context.Context, runID, slug, version string) error {
+	return s.recordRunContenderVersion(ctx, runID, slug, version, 0, "")
+}
+
+// RecordRunContenderVersionWithClaim is the lease-fenced variant of
+// RecordRunContenderVersion. It verifies the caller still owns the active,
+// unexpired job claim (jobID, claimToken) before acquiring the per-run rollup
+// advisory lock and recording installed_version, returning ErrJobLeaseLost if
+// the lease expired or was reclaimed by another worker.
+func (s *Store) RecordRunContenderVersionWithClaim(
+	ctx context.Context,
+	runID, slug, version string,
+	jobID int64,
+	claimToken string,
+) error {
+	if jobID <= 0 || !IsValidUUID(claimToken) {
+		return ErrJobLeaseLost
+	}
+	return s.recordRunContenderVersion(ctx, runID, slug, version, jobID, claimToken)
+}
+
+func (s *Store) recordRunContenderVersion(
+	ctx context.Context,
+	runID, slug, version string,
+	jobID int64,
+	claimToken string,
+) error {
 	if s == nil || s.pool == nil {
 		return errors.New("db store pool is nil")
 	}
@@ -1238,6 +1264,37 @@ func (s *Store) RecordRunContenderVersion(ctx context.Context, runID, slug, vers
 		return fmt.Errorf("begin record run contender version tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if jobID > 0 {
+		var lockedID int64
+		if err := tx.QueryRow(ctx, `
+			SELECT id
+			FROM bench.jobs
+			WHERE id = $1
+			  AND run_id = $2::uuid
+			  AND status = 'running'
+			  AND claim_token = $3::uuid
+			  AND lease_expires_at IS NOT NULL
+			FOR UPDATE
+		`, jobID, runID, claimToken).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrJobLeaseLost
+			}
+			return fmt.Errorf("verify active claim for run %s job %d: %w", runID, jobID, err)
+		}
+
+		var unexpired bool
+		if err := tx.QueryRow(ctx, `
+			SELECT lease_expires_at > clock_timestamp()
+			FROM bench.jobs
+			WHERE id = $1
+		`, lockedID).Scan(&unexpired); err != nil {
+			return fmt.Errorf("check active lease expiry for run %s job %d: %w", runID, jobID, err)
+		}
+		if !unexpired {
+			return ErrJobLeaseLost
+		}
+	}
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('proxier-rollup:' || $1))`, runID); err != nil {
 		return fmt.Errorf("acquire rollup lock for run %s: %w", runID, err)

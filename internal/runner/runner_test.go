@@ -52,6 +52,8 @@ type memRunStore struct {
 	failInsertOnce        bool
 	failMarkCompletedOnce bool
 	listRunVersionsErr    error
+	activeClaimJobID      int64
+	activeClaimToken      string
 	nextAttID             int64
 	nextJobID             int64
 }
@@ -80,7 +82,10 @@ func (m *memRunStore) MarkRunRunning(_ context.Context, runID string, startedAt 
 	defer m.mu.Unlock()
 	r := m.runs[runID]
 	r.Status = "running"
-	r.StartedAt = &startedAt
+	if r.StartedAt == nil {
+		cp := startedAt
+		r.StartedAt = &cp
+	}
 	return nil
 }
 
@@ -266,6 +271,21 @@ func (m *memRunStore) ListRunInstalledVersions(_ context.Context, runID string) 
 }
 
 func (m *memRunStore) RecordRunContenderVersion(_ context.Context, runID, slug, version string) error {
+	return m.recordRunContenderVersion(runID, slug, version)
+}
+
+func (m *memRunStore) RecordRunContenderVersionWithClaim(_ context.Context, runID, slug, version string, jobID int64, claimToken string) error {
+	m.mu.Lock()
+	activeJob := m.activeClaimJobID
+	activeToken := m.activeClaimToken
+	m.mu.Unlock()
+	if activeJob > 0 && (jobID != activeJob || claimToken != activeToken) {
+		return db.ErrJobLeaseLost
+	}
+	return m.recordRunContenderVersion(runID, slug, version)
+}
+
+func (m *memRunStore) recordRunContenderVersion(runID, slug, version string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	run, ok := m.runs[runID]
@@ -2631,19 +2651,24 @@ func TestRunnerResumedRunPreservesContenderVersionsRecordedBeforeRestart(t *test
 	}()
 
 	<-slowStarted
+	// Cancel immediately as soon as clearcote's attempt commits (NOT waiting for
+	// any post-loop work) to verify there is zero restart window between attempt
+	// commit and durable version persistence.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		versions, _ := store.ListRunInstalledVersions(context.Background(), runID)
-		if versions["clearcote"] == "0.73.0" {
+		store.mu.Lock()
+		committed := len(store.attempts) > 0
+		store.mu.Unlock()
+		if committed {
 			close(fastDone)
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	select {
 	case <-fastDone:
 	default:
-		t.Fatal("timed out waiting for fast contender to persist its per-run version")
+		t.Fatal("timed out waiting for fast contender attempt to commit")
 	}
 	cancel1()
 	close(releaseSlow)
@@ -2670,6 +2695,97 @@ func TestRunnerResumedRunPreservesContenderVersionsRecordedBeforeRestart(t *test
 	}
 	if gotVersions["scrapling"] != "0.5.3" {
 		t.Fatalf("scrapling rollup version = %q, want 0.5.3 (all=%+v)", gotVersions["scrapling"], gotVersions)
+	}
+}
+
+func TestRunnerStaleLeaseCannotRecordContenderVersionAndRetryPreservesStartedAt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "0.99.9",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          80,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	runID := "99999999-9999-9999-9999-999999999999"
+	origStartedAt := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	retryNow := time.Date(2026, 6, 1, 10, 5, 0, 0, time.UTC)
+	targetURL := "https://site.example.org/"
+	host := "site.example.org"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "live",
+		Status:         "running",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+		StartedAt:      &origStartedAt,
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true, LiveTestEnabled: true},
+	}
+	// Simulate another worker currently holding the active claim token.
+	store.activeClaimJobID = 42
+	store.activeClaimToken = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+	hub := NewEventHub()
+	evCh, unsub := hub.Subscribe(runID)
+	defer unsub()
+
+	r, err := New(Options{
+		Store:           store,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		Events:          hub,
+		RunnerMode:      "mock",
+		Now:             func() time.Time { return retryNow },
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Execute with a stale claim token: must fail with ErrJobLeaseLost without
+	// persisting the stale version or committing the attempt, AND the emitted
+	// running SSE event must preserve the original run StartedAt.
+	staleCtx := WithJobClaim(context.Background(), JobClaim{
+		JobID:      42,
+		ClaimToken: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+	})
+	err = r.ExecuteRun(staleCtx, runID)
+	if !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("ExecuteRun with stale claim err = %v, want ErrJobLeaseLost", err)
+	}
+	if versions, _ := store.ListRunInstalledVersions(context.Background(), runID); len(versions) != 0 {
+		t.Fatalf("stale worker persisted versions = %+v, want empty", versions)
+	}
+	if len(store.attempts) != 0 {
+		t.Fatalf("stale worker committed %d attempts, want 0", len(store.attempts))
+	}
+
+	select {
+	case ev := <-evCh:
+		if ev.Type != EventTypeStatus || ev.Status == nil || ev.Status.StartedAt == nil {
+			t.Fatalf("first SSE event = %+v, want status event with StartedAt", ev)
+		}
+		if !ev.Status.StartedAt.Equal(origStartedAt) {
+			t.Fatalf("SSE status started_at = %v, want preserved %v", ev.Status.StartedAt, origStartedAt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for status SSE event")
 	}
 }
 
