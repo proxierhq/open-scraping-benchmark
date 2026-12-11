@@ -431,6 +431,163 @@ class TestObscuraProxyGating(unittest.TestCase):
         self.assertIsNone(res_c)
         self.assertLess(elapsed_c, 0.35, f"slow CONNECT headers exceeded wall-clock bound: {elapsed_c:.2f}s")
 
+    def test_scrape_classifies_cdp_tunnel_errors_as_proxy_error(self) -> None:
+        from unittest import mock as _mock
+        from obscura import app as obscura_app
+
+        for mode in ("page_navigate", "loading_failed"):
+            class _FakeCDP:
+                def __init__(self, _ws: Any) -> None:
+                    self.session_id = ""
+                    self.main_frame_id = ""
+                    self.main_loader_id = ""
+                    self.main_status = 0
+                    self.main_headers: dict[str, Any] = {}
+                    self.final_url = ""
+                    self.nav_seq = 0
+                    self.load_fired = False
+                    self.network_idle_fired = False
+                    self.loading_failed_error = ""
+
+                def call(
+                    self,
+                    method: str,
+                    params: dict[str, Any] | None = None,
+                    *,
+                    use_session: bool = True,
+                    deadline: float = 0.0,
+                ) -> dict[str, Any]:
+                    if method == "Target.createTarget":
+                        return {"targetId": "t1"}
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": "s1"}
+                    if method == "Page.navigate":
+                        if mode == "page_navigate":
+                            return {"errorText": "net::ERR_TUNNEL_CONNECTION_FAILED"}
+                        return {"frameId": "f1", "loaderId": "l1"}
+                    return {}
+
+                def drain_until(self, _deadline: float, stop_predicate: Any = None) -> None:
+                    if mode == "loading_failed":
+                        self.loading_failed_error = "net::ERR_TUNNEL_CONNECTION_FAILED"
+
+            class _FakeProc:
+                pid = 999999
+                stderr = None
+
+                def poll(self) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            class _FakeWS:
+                def __init__(self, _host: str, _port: int, _path: str, timeout: float = 0.0) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+            with (
+                _mock.patch.object(obscura_app, "_pick_free_port", return_value=45123),
+                _mock.patch.object(obscura_app.subprocess, "Popen", return_value=_FakeProc()),
+                _mock.patch.object(obscura_app, "_wait_for_cdp_ready", return_value=None),
+                _mock.patch.object(obscura_app, "_MinimalWS", _FakeWS),
+                _mock.patch.object(obscura_app, "_ObscuraCDPSession", _FakeCDP),
+            ):
+                res = obscura_app.scrape(ScrapeRequest(url="https://example.com/", timeout_ms=5000))
+                self.assertEqual(res.error_kind, "proxy_error", msg=mode)
+                self.assertIn("ERR_TUNNEL_CONNECTION_FAILED", res.error_message, msg=mode)
+
+    def test_obscura_cdp_second_main_navigation_preserves_status_and_headers(self) -> None:
+        from obscura.app import _ObscuraCDPSession
+
+        class _DummyWS:
+            pass
+
+        sess = _ObscuraCDPSession(_DummyWS())  # type: ignore[arg-type]
+        # Navigation 1 commits HTTP 200.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-1",
+                    "requestId": "loader-1",
+                    "response": {
+                        "status": 200,
+                        "url": "https://example.com/step1",
+                        "headers": {"content-type": "text/html", "x-step": "1"},
+                    },
+                },
+            }
+        )
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "frame": {"id": "main-1", "loaderId": "loader-1", "url": "https://example.com/step1"}
+                },
+            }
+        )
+        self.assertEqual(sess.main_status, 200)
+        self.assertEqual(sess.main_headers.get("x-step"), "1")
+
+        # Unrelated iframe Document response with a distinct loaderId must NOT mutate nav 1.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-iframe",
+                    "requestId": "loader-iframe",
+                    "response": {
+                        "status": 404,
+                        "url": "https://ads.example.net/frame",
+                        "headers": {"x-iframe": "1"},
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.main_status, 200)
+        self.assertEqual(sess.main_headers.get("x-step"), "1")
+
+        # Navigation 2's Network.responseReceived arrives before Page.frameNavigated.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-2",
+                    "requestId": "loader-2",
+                    "response": {
+                        "status": 200,
+                        "url": "https://example.com/step2",
+                        "headers": {"content-type": "text/html", "x-step": "2"},
+                    },
+                },
+            }
+        )
+        seq_before = sess.nav_seq
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "frame": {"id": "main-1", "loaderId": "loader-2", "url": "https://example.com/step2"}
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "https://example.com/step2")
+        self.assertEqual(sess.main_status, 200)
+        self.assertEqual(sess.main_headers.get("x-step"), "2")
+        self.assertGreater(sess.nav_seq, seq_before)
+
 
 if __name__ == "__main__":
     unittest.main()

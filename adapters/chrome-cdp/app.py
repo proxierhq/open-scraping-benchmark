@@ -22,6 +22,7 @@ from _shared.py_runtime import (
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    classify_error_kind,
     extract_html_metadata_with_count,
     filter_headers_subset,
     is_navigation_in_flight_error,
@@ -113,6 +114,9 @@ class _CDPSession:
         self.main_headers: dict[str, Any] = {}
         self.final_url: str = ""
         self.nav_seq: int = 0
+        self._main_response_loader_id: str = ""
+        self._doc_responses_by_loader: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._doc_responses_by_url: dict[str, tuple[int, dict[str, Any]]] = {}
         self.load_fired: bool = False
         self.dom_ready_fired: bool = False
 
@@ -139,10 +143,70 @@ class _CDPSession:
             status = int(resp.get("status") or 0)
             if status > 0:
                 self.main_status = status
-                self.main_headers = resp.get("headers") or {}
-                if resp.get("url"):
-                    self.final_url = str(resp["url"])
+                raw_h = resp.get("headers") or {}
+                self.main_headers = dict(raw_h) if isinstance(raw_h, dict) else {}
+                loader_id = str(params.get("loaderId") or "").strip()
+                self._main_response_loader_id = loader_id
+                resp_url = str(resp.get("url") or "").strip()
+                if resp_url:
+                    self.final_url = resp_url
+                    self._doc_responses_by_url[resp_url] = (status, dict(self.main_headers))
+                if loader_id:
+                    self._doc_responses_by_loader[loader_id] = (status, dict(self.main_headers))
                 self.nav_seq += 1
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if not frame.get("parentId"):
+                frame_id = str(frame.get("id") or "")
+                if frame_id and not self.main_frame_id:
+                    self.main_frame_id = frame_id
+                if not self.main_frame_id or not frame_id or frame_id == self.main_frame_id:
+                    nav_url = str(frame.get("url") or "").strip()
+                    nav_loader_id = str(frame.get("loaderId") or "").strip()
+                    nav_type = str(params.get("type") or "")
+                    was_chrome_error = self.final_url.lower().startswith("chrome-error://")
+                    if nav_url.lower().startswith("chrome-error://"):
+                        self.final_url = nav_url
+                        self.main_status = 0
+                        self.main_headers = {}
+                        self._main_response_loader_id = nav_loader_id
+                        self.nav_seq += 1
+                    elif nav_url and (nav_url != "about:blank" or was_chrome_error):
+                        changed = nav_url != self.final_url
+                        self.final_url = nav_url
+                        is_bfcache = nav_type == "BackForwardCacheRestore"
+                        loader_changed = bool(
+                            nav_loader_id
+                            and nav_loader_id != self._main_response_loader_id
+                        )
+                        if is_bfcache or was_chrome_error or loader_changed:
+                            cached = (
+                                self._doc_responses_by_loader.get(nav_loader_id)
+                                if nav_loader_id
+                                else None
+                            )
+                            if cached is None and not nav_loader_id:
+                                cached = self._doc_responses_by_url.get(nav_url)
+                            if cached is not None:
+                                self.main_status, cached_headers = cached
+                                self.main_headers = dict(cached_headers)
+                                self._main_response_loader_id = nav_loader_id
+                            elif is_bfcache or loader_changed:
+                                self.main_status = 0
+                                self.main_headers = {}
+                                self._main_response_loader_id = nav_loader_id
+                        if changed or was_chrome_error or is_bfcache or loader_changed:
+                            self.nav_seq += 1
+        elif method == "Page.navigatedWithinDocument":
+            frame_id = str(params.get("frameId") or "")
+            if not self.main_frame_id or not frame_id or frame_id == self.main_frame_id:
+                nav_url = str(params.get("url") or "").strip()
+                if nav_url and nav_url != "about:blank" and not nav_url.lower().startswith("chrome-error://"):
+                    if nav_url != self.final_url:
+                        self.final_url = nav_url
+                        if self.main_status > 0:
+                            self._doc_responses_by_url[nav_url] = (self.main_status, dict(self.main_headers))
+                        self.nav_seq += 1
         elif method == "Page.domContentEventFired":
             self.dom_ready_fired = True
         elif method == "Page.loadEventFired":
@@ -275,7 +339,9 @@ def _read_cdp_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
                         {"expression": "window.location.href", "returnByValue": True},
                         timeout_sec=min(5.0, rem_url),
                     )
-                    url_val = str((url_res.get("result") or {}).get("value") or "")
+                    url_val = str((url_res.get("result") or {}).get("value") or "").strip()
+                    if url_val.lower().startswith("chrome-error://"):
+                        url_val = ""
                 except Exception:
                     url_val = ""
             title_val = ""
@@ -487,10 +553,13 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=nav_budget)
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
+            err_kind = classify_error_kind(RuntimeError(err_txt))
+            if err_kind != "proxy_error":
+                err_kind = "network_error"
             return ScrapeResult(
                 http_status=0,
                 final_url=req.url,
-                error_kind="proxy_error" if "proxy" in err_txt.lower() or "tunnel" in err_txt.lower() else "network_error",
+                error_kind=err_kind,
                 error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
             )
         if nav_res.get("frameId"):
@@ -524,9 +593,14 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
 
         html_text = str(snap["html"] or "")
         headers_subset = filter_headers_subset(snap["headers"], req.proxy_url)
-        final_url = str(snap["url"] or "")
-        if not final_url or final_url == "about:blank":
-            final_url = str(snap["cdp_url"] or req.url)
+        cdp_url = str(snap.get("cdp_url") or "").strip()
+        cur_url = str(snap["url"] or "").strip()
+        if cdp_url.lower().startswith("chrome-error://"):
+            final_url = cdp_url
+        elif cur_url and cur_url != "about:blank" and not cur_url.lower().startswith("chrome-error://"):
+            final_url = cur_url
+        else:
+            final_url = cdp_url or req.url
 
         has_inner_text = bool(snap["has_inner_text"])
         if has_inner_text:

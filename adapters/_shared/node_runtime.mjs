@@ -443,36 +443,90 @@ export async function encodeScreenshotWebpB64(
   }
 }
 
+const URL_IN_ERROR_RE = /"(?:https?:\/\/(?:\\[^\s]|[^\s\\"<>]|"(?![:,}\]\s]))+)"|https?:\/\/[^\s<>]+/gi;
+const CHROME_PROXY_ERROR_CODES = new Set([
+  "ERR_TUNNEL_CONNECTION_FAILED",
+  "ERR_PROXY_CONNECTION_FAILED",
+  "ERR_SOCKS_CONNECTION_FAILED",
+]);
+const CHROME_ERROR_CODE_DIV_RE =
+  /<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_[A-Z0-9_]+)\s*<\/div>/gi;
+const CHROME_ANY_ERROR_CODE_RE =
+  /(?<![A-Za-z0-9_./"'-])(ERR_[A-Z0-9_]+)(?![A-Za-z0-9_./"'-])/gi;
+const EXPLICIT_PROXY_ERROR_TOKENS = [
+  "err_tunnel_connection_failed",
+  "err_proxy_connection_failed",
+  "err_socks_connection_failed",
+  "connect tunnel failed",
+  "tunnel connection failed",
+  "proxyconnect",
+];
+
+function extractDiagnosticText(err, { stripUrls = false } = {}) {
+  const name = String(err?.name || "").toLowerCase();
+  let msg = String(err?.message || err || "").toLowerCase();
+  const callLogIdx = msg.indexOf("\ncall log:");
+  if (callLogIdx !== -1) {
+    msg = msg.slice(0, callLogIdx);
+  }
+  if (stripUrls) {
+    msg = msg.replace(URL_IN_ERROR_RE, "");
+  }
+  return `${name} ${msg}`;
+}
+
+function detectChromeProxyErrorCode(finalUrl, visibleText, htmlText = "") {
+  if (!String(finalUrl || "").trim().toLowerCase().startsWith("chrome-error://")) {
+    return "";
+  }
+  if (htmlText) {
+    const divMatches = [...String(htmlText).matchAll(CHROME_ERROR_CODE_DIV_RE)];
+    if (divMatches.length > 0) {
+      const code = divMatches[divMatches.length - 1][1].toUpperCase();
+      return CHROME_PROXY_ERROR_CODES.has(code) ? code : "";
+    }
+  }
+  const stripped = String(visibleText || "").replace(URL_IN_ERROR_RE, "");
+  const matches = [...stripped.matchAll(CHROME_ANY_ERROR_CODE_RE)];
+  if (matches.length === 0) {
+    return "";
+  }
+  const lastCode = matches[matches.length - 1][1].toUpperCase();
+  return CHROME_PROXY_ERROR_CODES.has(lastCode) ? lastCode : "";
+}
+
 export function classifyErrorKind(err) {
   const name = String(err?.name || "").toLowerCase();
-  const msg = String(err?.message || err || "").toLowerCase();
-  const combined = `${name} ${msg}`;
-  if (combined.includes("timeout") || combined.includes("timed out") || name === "aborterror") {
+  const primaryNoUrls = extractDiagnosticText(err, { stripUrls: true });
+  if (EXPLICIT_PROXY_ERROR_TOKENS.some((token) => primaryNoUrls.includes(token))) {
+    return "proxy_error";
+  }
+  if (primaryNoUrls.includes("timeout") || primaryNoUrls.includes("timed out") || name === "aborterror") {
     return "timeout";
   }
-  if (combined.includes("proxy") || combined.includes("407") || combined.includes("tunnel")) {
+  if (primaryNoUrls.includes("proxy") || primaryNoUrls.includes("407") || primaryNoUrls.includes("tunnel")) {
     return "proxy_error";
   }
   if (
-    combined.includes("econn") ||
-    combined.includes("enotfound") ||
-    combined.includes("dns") ||
-    combined.includes("err_name_not_resolved") ||
-    combined.includes("err_connection") ||
-    combined.includes("tls") ||
-    combined.includes("ssl") ||
-    combined.includes("socket") ||
-    combined.includes("network")
+    primaryNoUrls.includes("econn") ||
+    primaryNoUrls.includes("enotfound") ||
+    primaryNoUrls.includes("dns") ||
+    primaryNoUrls.includes("err_name_not_resolved") ||
+    primaryNoUrls.includes("err_connection") ||
+    primaryNoUrls.includes("tls") ||
+    primaryNoUrls.includes("ssl") ||
+    primaryNoUrls.includes("socket") ||
+    primaryNoUrls.includes("network")
   ) {
     return "network_error";
   }
   if (
-    combined.includes("browser") ||
-    combined.includes("target closed") ||
-    combined.includes("crash") ||
-    combined.includes("chromium") ||
-    combined.includes("firefox") ||
-    combined.includes("cdp")
+    primaryNoUrls.includes("browser") ||
+    primaryNoUrls.includes("target closed") ||
+    primaryNoUrls.includes("crash") ||
+    primaryNoUrls.includes("chromium") ||
+    primaryNoUrls.includes("firefox") ||
+    primaryNoUrls.includes("cdp")
   ) {
     return "browser_error";
   }
@@ -758,29 +812,52 @@ async function buildScrapeResponse({
     String(r.final_url ?? r.finalUrl ?? req.url).trim() || req.url,
     req.proxy_url,
   );
-  const errorMessage = scrubProxyCredentials(
+  let httpStatus = Number(r.http_status ?? r.httpStatus ?? 0) || 0;
+  let errorKind = String(r.error_kind ?? r.errorKind ?? "");
+  let errorMessage = scrubProxyCredentials(
     String(r.error_message ?? r.errorMessage ?? ""),
     req.proxy_url,
   );
+  let finalContentType = contentType;
+  let finalHeadersSubset = headersSubset;
+  let finalVisibleIsRendered = visibleTextIsRendered;
+  let skipScreenshot = false;
+
+  if (!errorKind && httpStatus !== 407) {
+    const chromeProxyCode = detectChromeProxyErrorCode(finalUrl, visibleText, html);
+    if (chromeProxyCode) {
+      httpStatus = 0;
+      title = "";
+      finalContentType = "";
+      bodyBytes = 0;
+      visibleText = "";
+      visibleTextChars = 0;
+      finalVisibleIsRendered = false;
+      finalHeadersSubset = {};
+      errorKind = "proxy_error";
+      errorMessage = `chrome error page: net::${chromeProxyCode}`;
+      skipScreenshot = true;
+    }
+  }
 
   const payload = {
-    http_status: Number(r.http_status ?? r.httpStatus ?? 0) || 0,
+    http_status: httpStatus,
     final_url: finalUrl,
     title,
-    content_type: contentType,
+    content_type: finalContentType,
     body_bytes: bodyBytes,
     visible_text_sample: visibleText,
     visible_text_chars: visibleTextChars,
-    visible_text_is_rendered: visibleTextIsRendered,
-    headers_subset: headersSubset,
+    visible_text_is_rendered: finalVisibleIsRendered,
+    headers_subset: finalHeadersSubset,
     timing_ms: Math.max(1, Math.round(timingMs)),
     peak_memory_mb: peakMemoryMb,
     memory_scope: memoryScope,
-    error_kind: String(r.error_kind ?? r.errorKind ?? ""),
+    error_kind: errorKind,
     error_message: errorMessage,
   };
 
-  if (req.capture_screenshot && supportsScreenshots) {
+  if (req.capture_screenshot && supportsScreenshots && !skipScreenshot) {
     let rawShot = r.screenshot_bytes ?? r.screenshotBytes ?? null;
     const rawB64 = String(r.screenshot_webp_b64 ?? r.screenshotWebpB64 ?? "").trim();
     if (!rawShot && rawB64) {
@@ -1335,7 +1412,10 @@ export async function readRenderedSnapshot(
             ? countCodePointsAndSlice(raw.title.replace(/\s+/g, " ").trim(), MAX_TITLE_CHARS).sample
             : "";
           const pageUrl = readPageUrlSafe(page);
-          const url = (typeof raw.url === "string" && raw.url.trim()) ? raw.url.trim() : pageUrl;
+          const rawUrl = (typeof raw.url === "string" && raw.url.trim()) ? raw.url.trim() : "";
+          const url = pageUrl.toLowerCase().startsWith("chrome-error://")
+            ? pageUrl
+            : (rawUrl && !rawUrl.toLowerCase().startsWith("chrome-error://") ? rawUrl : pageUrl);
 
           if (!html && allowContentFallback && typeof page.content === "function") {
             if (deadlineMs === null || Date.now() < deadlineMs) {

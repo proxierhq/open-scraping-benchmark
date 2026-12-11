@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/proxierhq/open-scraping-benchmark/internal/adapter"
 	"github.com/proxierhq/open-scraping-benchmark/internal/blobstore"
@@ -756,6 +757,7 @@ func (r *Runner) executeAttempt(
 		if err != nil {
 			return nil, false, err
 		}
+		normalizeChromeProxyErrorResponse(resp)
 		if tryIdx+1 < maxTries && isRetryableProxyError(resp) {
 			if r.logger != nil {
 				r.logger.Printf("runner: retrying %s on %q after transient proxy error (try %d/%d)",
@@ -939,12 +941,21 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	default:
 		return false
 	}
-	msg := strings.ToLower(strings.TrimSpace(resp.ErrorMessage))
-	if msg == "" {
+	rawMsg := strings.TrimSpace(resp.ErrorMessage)
+	if rawMsg == "" {
 		return true
+	}
+	msg := extractDiagnosticMessage(rawMsg)
+	if msg == "" {
+		return false
+	}
+	if isExplicitHTTP403ProxyDenial(msg) {
+		return false
 	}
 	for _, permanent := range []string{
 		"407",
+		"proxy denied",
+		"blocked by proxy",
 		"proxy authentication",
 		"authentication required",
 		"proxy_auth",
@@ -974,6 +985,11 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		"proxy_connection_failed",
 		"tunnel_connection_failed",
 		"socks_connection_failed",
+		"geoiperror",
+		"geotimezoneerror",
+		"egress ip through the proxy",
+		"proxy's region",
+		"proxy\u2019s region",
 		"connection reset",
 		"connection refused",
 		"broken pipe",
@@ -991,6 +1007,245 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 		}
 	}
 	return false
+}
+
+// isExplicitHTTP403ProxyDenial reports whether msg describes an HTTP 403 CONNECT/proxy
+// policy denial (such as "response 403", "response:403", "response 403.", "failed: 403",
+// "HTTP/1.1 403", or "403 Forbidden") without false-matching ports (:14032), IPv4 octets,
+// or IPv6 hex segments ([2001:db8:403::1]).
+func isExplicitHTTP403ProxyDenial(s string) bool {
+	isHex := func(ch byte) bool {
+		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+	}
+	isDigit := func(ch byte) bool {
+		return ch >= '0' && ch <= '9'
+	}
+	isIdentOrHostChar := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
+	}
+	isWordChar := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+	}
+	isIPv6Continuation := func(idx int) bool {
+		if idx >= len(s) || s[idx] != ':' {
+			return false
+		}
+		if idx+1 < len(s) && s[idx+1] == ':' {
+			return true
+		}
+		j := idx + 1
+		for j < len(s) && j < idx+5 && isHex(s[j]) {
+			j++
+		}
+		if j == idx+1 {
+			return false
+		}
+		return j < len(s) && (s[j] == ':' || s[j] == ']')
+	}
+	isDialTarget := func(beforeWord string) bool {
+		b := strings.TrimRight(beforeWord, " \t")
+		for _, d := range []string{"dial tcp", "dial tcp4", "dial tcp6", "dial udp", "dial udp4", "dial udp6", "dial ip", "lookup", "connect to", "connecting to"} {
+			if strings.HasSuffix(b, d) {
+				prev := len(b) - len(d) - 1
+				if prev < 0 || !isIdentOrHostChar(b[prev]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasExplicit403Suffix := func(suffix string) bool {
+		for _, sf := range []string{
+			"forbidden",
+			"proxy",
+			"denied",
+			"not allowed",
+		} {
+			if strings.HasPrefix(suffix, sf) {
+				return true
+			}
+		}
+		return false
+	}
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], "403")
+		if idx == -1 {
+			return false
+		}
+		start := offset + idx
+		end := start + 3
+		beforeWordOrDot := start > 0 && (isWordChar(s[start-1]) || s[start-1] == '.')
+		afterWord := end < len(s) && isWordChar(s[end])
+		afterIPv6Colon := isIPv6Continuation(end)
+		afterDotDigit := end+1 < len(s) && s[end] == '.' && isDigit(s[end+1])
+		if !beforeWordOrDot && !afterWord && !afterIPv6Colon && !afterDotDigit {
+			prefix := strings.TrimRight(s[:start], " \t")
+			suffix := strings.TrimLeft(s[end:], " \t:")
+			adjacentColonBefore := start > 0 && s[start-1] == ':'
+			for _, p := range []string{
+				"response",
+				"response:",
+				"status",
+				"status:",
+				"status=",
+				"code",
+				"code:",
+				"http",
+				"http/1.0",
+				"http/1.1",
+				"http/2",
+				"http/2.0",
+				"http/3",
+				"http/3.0",
+				"failed:",
+				"returned",
+				"error:",
+				"error",
+			} {
+				if strings.HasSuffix(prefix, p) {
+					prevIdx := len(prefix) - len(p) - 1
+					if prevIdx < 0 || !isIdentOrHostChar(prefix[prevIdx]) {
+						if adjacentColonBefore && isDialTarget(prefix[:len(prefix)-len(p)]) {
+							continue
+						}
+						return true
+					}
+				}
+			}
+			// Require non-colon before 403 and separator after 403 for suffix-only matches
+			// like "403 forbidden" so hostnames (p403proxy.example) and host:403 never match.
+			hasSepAfter := end < len(s) && (s[end] == ' ' || s[end] == '\t' || s[end] == ':')
+			if !adjacentColonBefore && hasSepAfter && hasExplicit403Suffix(suffix) {
+				return true
+			}
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+// extractDiagnosticMessage strips Playwright call-log sections and http(s) URLs
+// from an error message so URL path segments (for example docs pages mentioning
+// error codes) cannot trigger false proxy-retry classification.
+func extractDiagnosticMessage(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return ""
+	}
+	if idx := strings.Index(lower, "\ncall log:"); idx != -1 {
+		lower = lower[:idx]
+	}
+	// Strip http:// and https:// URLs while preserving surrounding diagnostic text.
+	var b strings.Builder
+	b.Grow(len(lower))
+	for i := 0; i < len(lower); {
+		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
+			quoted := i > 0 && lower[i-1] == '"'
+			j := i
+			for j < len(lower) {
+				r, size := utf8.DecodeRuneInString(lower[j:])
+				if unicode.IsSpace(r) || r == '<' || r == '>' {
+					break
+				}
+				if quoted && r == '\\' && j+size < len(lower) {
+					nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
+					if !unicode.IsSpace(nextR) {
+						j += size + nextSize
+						continue
+					}
+				}
+				if quoted && r == '"' {
+					if j+size >= len(lower) {
+						break
+					}
+					next, _ := utf8.DecodeRuneInString(lower[j+size:])
+					if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' {
+						break
+					}
+				}
+				j += size
+			}
+			i = j
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(lower[i:])
+		b.WriteString(lower[i : i+size])
+		i += size
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// detectChromeProxyErrorCode identifies Chromium's built-in proxy/tunnel error page
+// when an adapter forwards a browser-internal `chrome-error://` URL rather than
+// raising a transport error. Requiring `chrome-error://` ensures ordinary HTTP/HTTPS
+// troubleshooting pages are never rewritten even when HTTP status is unavailable (0).
+func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
+	if resp == nil || strings.TrimSpace(resp.ErrorKind) != "" || resp.HTTPStatus == 407 {
+		return ""
+	}
+	lowerFinalURL := strings.ToLower(strings.TrimSpace(resp.FinalURL))
+	if !strings.HasPrefix(lowerFinalURL, "chrome-error://") {
+		return ""
+	}
+	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, len(resp.VisibleTextSample))
+	// Strip reflected http(s):// destination URLs, reject quote/path/host-adjacent tokens,
+	// and inspect ONLY the final standalone ERR_* token (Chromium's dedicated error code
+	// rendered at the end of chrome-error:// pages) so non-proxy errors like
+	// ERR_ADDRESS_UNREACHABLE reflecting a quoted URL like /"ERR_TUNNEL_CONNECTION_FAILED"
+	// are never misclassified as proxy_error.
+	lowerText := extractDiagnosticMessage(sample)
+	isErrChar := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+	}
+	isTokenAdj := func(ch byte) bool {
+		return isErrChar(ch) || ch == '.' || ch == '/' || ch == '-' || ch == '"' || ch == '\''
+	}
+	lastCode := ""
+	for i := 0; i+4 < len(lowerText); i++ {
+		if !strings.HasPrefix(lowerText[i:], "err_") {
+			continue
+		}
+		if i > 0 && isTokenAdj(lowerText[i-1]) {
+			continue
+		}
+		j := i + 4
+		for j < len(lowerText) && isErrChar(lowerText[j]) {
+			j++
+		}
+		if j == i+4 {
+			continue
+		}
+		if j < len(lowerText) && isTokenAdj(lowerText[j]) {
+			continue
+		}
+		lastCode = lowerText[i:j]
+		i = j - 1
+	}
+	switch lastCode {
+	case "err_tunnel_connection_failed",
+		"err_proxy_connection_failed",
+		"err_socks_connection_failed":
+		return strings.ToUpper(lastCode)
+	default:
+		return ""
+	}
+}
+
+func normalizeChromeProxyErrorResponse(resp *adapter.ScrapeResponse) {
+	code := detectChromeProxyErrorCode(resp)
+	if code == "" {
+		return
+	}
+	resp.HTTPStatus = 0
+	resp.Title = ""
+	resp.ContentType = ""
+	resp.BodyBytes = 0
+	resp.VisibleTextSample = ""
+	resp.VisibleTextChars = 0
+	resp.VisibleTextIsRendered = false
+	resp.ScreenshotWebPB64 = ""
+	resp.ErrorKind = "proxy_error"
+	resp.ErrorMessage = "chrome error page: net::" + code
 }
 
 func (r *Runner) invokeAttemptOnce(

@@ -2982,6 +2982,928 @@ if __name__ == "__main__":
             else:
                 sys.modules["crawl4ai"] = prev_c4
 
+    def test_classify_error_kind_proxy_tunnel_and_geoip_errors(self) -> None:
+        from _shared.py_runtime import classify_error_kind
+
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://example.com")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                ConnectionError("Failed to perform, curl: (7) CONNECT tunnel failed, response 502")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError("GeoipError: geoip: could not resolve the proxy's region")
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError("GeoTimezoneError: could not discover the egress IP through the proxy")
+            ),
+            "proxy_error",
+        )
+        # Ordinary page navigation timeouts must remain timeout, even when the call-log URL
+        # contains an error code string like /ERR_TUNNEL_CONNECTION_FAILED.
+        self.assertEqual(
+            classify_error_kind(TimeoutError("Page.goto: Timeout 60000ms exceeded")),
+            "timeout",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                TimeoutError(
+                    'Page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED", waiting until "load"'
+                )
+            ),
+            "timeout",
+        )
+        # Destination URL paths (including parentheses like /(draft)/) containing
+        # ERR_TUNNEL/ERR_PROXY_CONNECTION_FAILED must not turn DNS errors into proxy_error.
+        for path_url in (
+            "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED",
+            "https://docs.example.com/errors/ERR_PROXY_CONNECTION_FAILED",
+            "https://docs.example.com/(draft)/ERR_PROXY_CONNECTION_FAILED",
+            "https://docs.example.com/(draft)/ERR_TUNNEL_CONNECTION_FAILED",
+            "https://docs.example.com/guide's/ERR_PROXY_CONNECTION_FAILED",
+            'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED"',
+            'https://docs.example.com/"label":ERR_TUNNEL_CONNECTION_FAILED',
+        ):
+            self.assertEqual(
+                classify_error_kind(
+                    RuntimeError(f"Page.goto: net::ERR_NAME_NOT_RESOLVED at {path_url}")
+                ),
+                "network_error",
+            )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('ProxyError: "https://example.com/":net::ERR_TUNNEL_CONNECTION_FAILED')
+            ),
+            "proxy_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError(
+                    r'DNS resolution failed for "https://docs.example.com/?ref=\"label\":ERR_TUNNEL_CONNECTION_FAILED"'
+                )
+            ),
+            "network_error",
+        )
+
+    def test_build_scrape_response_normalizes_chrome_error_url_without_affecting_http_pages(self) -> None:
+        from _shared.py_runtime import (
+            RENDERED_SNAPSHOT_CDP_JS,
+            RENDERED_SNAPSHOT_PLAYWRIGHT_JS,
+            ScrapeRequest,
+            ScrapeResult,
+            _build_scrape_response,
+            read_rendered_snapshot_sync,
+        )
+
+        # Snapshot JS scripts must NOT read configurable document.documentURI from untrusted page JS.
+        self.assertNotIn("document.documentURI", RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
+        self.assertNotIn("document.documentURI", RENDERED_SNAPSHOT_CDP_JS)
+
+        class TrustedChromeErrorPage:
+            url = "chrome-error://chromewebdata/"
+
+            def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                    "innerText": "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
+                    "innerTextLen": 54,
+                    "title": "dest.example.net",
+                    "url": "https://dest.example.net/page",
+                }
+
+        class SpoofedEvalPage:
+            url = "https://docs.example.com/chrome-errors"
+
+            def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                    "innerText": "Docs about ERR_TUNNEL_CONNECTION_FAILED",
+                    "innerTextLen": 39,
+                    "title": "Docs",
+                    "url": "chrome-error://chromewebdata/",
+                }
+
+        self.assertEqual(
+            read_rendered_snapshot_sync(TrustedChromeErrorPage())["url"],
+            "chrome-error://chromewebdata/",
+        )
+        self.assertEqual(
+            read_rendered_snapshot_sync(SpoofedEvalPage())["url"],
+            "https://docs.example.com/chrome-errors",
+        )
+
+        # Direct CDP adapters (obscura, chrome-cdp) also ignore spoofed chrome-error:// from JS
+        # and only accept chrome-error:// from trusted cdp_url.
+        from _shared.py_runtime import parse_rendered_snapshot_payload
+        from obscura.app import _build_obscura_scrape_result
+
+        parsed_spoof = parse_rendered_snapshot_payload(
+            {"html": "<html></html>", "innerText": "ERR_TUNNEL_CONNECTION_FAILED", "url": "chrome-error://chromewebdata/"}
+        )
+        self.assertEqual(parsed_spoof["url"], "")
+        obscura_res = _build_obscura_scrape_result(
+            {
+                "status": 200,
+                "url": "  chrome-error://chromewebdata/",
+                "cdp_url": "https://docs.example.com/err",
+                "html": "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                "inner_text": "ERR_TUNNEL_CONNECTION_FAILED",
+                "inner_text_len": 28,
+                "has_inner_text": True,
+                "title": "Docs",
+                "headers": {"content-type": "text/html"},
+            },
+            ScrapeRequest(url="https://docs.example.com/err", timeout_ms=5000),
+        )
+        self.assertEqual(obscura_res.final_url, "https://docs.example.com/err")
+        self.assertEqual(obscura_res.http_status, 200)
+
+        # Chrome CDP tracks trusted main-frame Page.frameNavigated chrome-error:// commits
+        # and strips whitespace-prefixed evaluated chrome-error:// URLs on fallback reads.
+        import importlib.util
+        import pathlib
+        import types
+
+        cdp_path = pathlib.Path(__file__).resolve().parents[1] / "chrome-cdp" / "app.py"
+        prev_ws = sys.modules.get("websocket")
+        fake_ws = types.ModuleType("websocket")
+        fake_ws.WebSocketTimeoutException = TimeoutError
+        sys.modules["websocket"] = fake_ws
+        try:
+            spec = importlib.util.spec_from_file_location("chrome_cdp_app_r10", cdp_path)
+            cdp_mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(cdp_mod)
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("websocket", None)
+            else:
+                sys.modules["websocket"] = prev_ws
+
+        class _DummyWS:
+            def send(self, _data: str) -> None:
+                pass
+
+        sess = cdp_mod._CDPSession(_DummyWS())
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-1",
+                    "response": {
+                        "status": 200,
+                        "url": "https://dest.example.net/",
+                        "headers": {"content-type": "text/html; charset=utf-8"},
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.main_status, 200)
+        # Same-document history.pushState changes the URL while keeping loader-1.
+        sess._handle_event(
+            {
+                "method": "Page.navigatedWithinDocument",
+                "params": {"frameId": "main-1", "url": "https://dest.example.net/pushed"},
+            }
+        )
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-err",
+                        "url": "chrome-error://chromewebdata/",
+                    }
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "chrome-error://chromewebdata/")
+        self.assertEqual(sess.main_status, 0)
+        nav_seq_after_error = sess.nav_seq
+        # BackForwardCacheRestore after chrome-error:// restores loader-1 metadata even when
+        # the URL changed via history.pushState before leaving the page.
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-1",
+                        "url": "https://dest.example.net/pushed-step-2",
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "https://dest.example.net/pushed-step-2")
+        self.assertEqual(sess.main_status, 200)
+        self.assertEqual(sess.main_headers.get("content-type"), "text/html; charset=utf-8")
+        self.assertGreater(sess.nav_seq, nav_seq_after_error)
+
+        # BackForwardCacheRestore after a 403 challenge page must restore loader-1's 200
+        # metadata and NEVER inherit the 403 status or headers.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-403",
+                    "response": {
+                        "status": 403,
+                        "url": "https://dest.example.net/challenge",
+                        "headers": {"cf-mitigated": "challenge"},
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.main_status, 403)
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-1",
+                        "url": "https://dest.example.net/pushed-step-3",
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "https://dest.example.net/pushed-step-3")
+        self.assertEqual(sess.main_status, 200)
+        self.assertNotIn("cf-mitigated", sess.main_headers)
+
+        # Unseen loaderId on BackForwardCacheRestore must clear prior 403 metadata rather than
+        # inheriting it.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-403-b",
+                    "response": {
+                        "status": 403,
+                        "url": "https://dest.example.net/challenge-2",
+                        "headers": {"cf-mitigated": "challenge"},
+                    },
+                },
+            }
+        )
+        sess._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-unseen",
+                        "url": "https://docs.example.com/restored",
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "https://docs.example.com/restored")
+        self.assertEqual(sess.main_status, 0)
+        self.assertEqual(sess.main_headers, {})
+
+        # Verify Obscura CDP session mirrors loader-keyed BackForwardCacheRestore handling.
+        from obscura.app import _ObscuraCDPSession
+
+        obs = _ObscuraCDPSession(_DummyWS())
+        obs._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-1",
+                    "requestId": "loader-1",
+                    "response": {
+                        "status": 200,
+                        "url": "https://dest.example.net/",
+                        "headers": {"content-type": "text/html"},
+                    },
+                },
+            }
+        )
+        obs._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-403",
+                    "requestId": "loader-403",
+                    "response": {
+                        "status": 403,
+                        "url": "https://dest.example.net/challenge",
+                        "headers": {"cf-mitigated": "challenge"},
+                    },
+                },
+            }
+        )
+        obs._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-1",
+                        "url": "https://dest.example.net/pushed-url",
+                    },
+                },
+            }
+        )
+        self.assertEqual(obs.final_url, "https://dest.example.net/pushed-url")
+        self.assertEqual(obs.main_status, 200)
+        self.assertNotIn("cf-mitigated", obs.main_headers)
+
+        # Same-URL new loader commit must clear prior 403 metadata AND advance nav_seq so
+        # snapshot readers retry rather than pairing new DOM with stale 403 metadata.
+        for label, s in (("chrome-cdp", cdp_mod._CDPSession(_DummyWS())), ("obscura", _ObscuraCDPSession(_DummyWS()))):
+            s._handle_event(
+                {
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "type": "Document",
+                        "frameId": "main-1",
+                        "loaderId": "loader-a",
+                        "requestId": "loader-a",
+                        "response": {
+                            "status": 403,
+                            "url": "https://dest.example.net/same",
+                            "headers": {"cf-mitigated": "challenge"},
+                        },
+                    },
+                }
+            )
+            seq_before = s.nav_seq
+            s._handle_event(
+                {
+                    "method": "Page.frameNavigated",
+                    "params": {
+                        "frame": {
+                            "id": "main-1",
+                            "loaderId": "loader-b",
+                            "url": "https://dest.example.net/same",
+                        }
+                    },
+                }
+            )
+            self.assertEqual(s.main_status, 0, msg=label)
+            self.assertEqual(s.main_headers, {}, msg=label)
+            self.assertGreater(s.nav_seq, seq_before, msg=label)
+
+            # Loader-less 403 response followed by a known uncached loader commit must also
+            # clear stale 403 metadata and advance nav_seq.
+            s2 = cdp_mod._CDPSession(_DummyWS()) if label == "chrome-cdp" else _ObscuraCDPSession(_DummyWS())
+            s2._handle_event(
+                {
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "type": "Document",
+                        "frameId": "main-1",
+                        "response": {
+                            "status": 403,
+                            "url": "https://dest.example.net/prior",
+                            "headers": {"cf-mitigated": "challenge"},
+                        },
+                    },
+                }
+            )
+            seq_before_2 = s2.nav_seq
+            s2._handle_event(
+                {
+                    "method": "Page.frameNavigated",
+                    "params": {
+                        "frame": {
+                            "id": "main-1",
+                            "loaderId": "loader-next",
+                            "url": "https://dest.example.net/next",
+                        }
+                    },
+                }
+            )
+            self.assertEqual(s2.main_status, 0, msg=label)
+            self.assertEqual(s2.main_headers, {}, msg=label)
+            self.assertGreater(s2.nav_seq, seq_before_2, msg=label)
+
+        # Shared CDP nav state + mocked Zendriver scrape: genuine Chromium proxy error page
+        # (both via FrameNavigated and via browser-protocol page.url fallback) must preserve
+        # chrome-error:// and normalize to retryable proxy_error, while ordinary HTTPS pages
+        # mentioning ERR_TUNNEL_CONNECTION_FAILED must remain untouched HTTP 200.
+        from _shared.py_runtime import (
+            init_cdp_nav_state,
+            record_cdp_document_response,
+            record_cdp_frame_navigated,
+            record_cdp_same_document_nav,
+            select_cdp_final_url,
+        )
+
+        st = init_cdp_nav_state("main-1")
+        record_cdp_document_response(
+            st,
+            status=200,
+            headers={"content-type": "text/html"},
+            url="https://dest.example.net/",
+            loader_id="L1",
+            frame_id="main-1",
+        )
+        record_cdp_same_document_nav(st, url="https://dest.example.net/pushed", frame_id="main-1")
+        record_cdp_document_response(
+            st,
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+            url="https://dest.example.net/blocked",
+            loader_id="L403",
+            frame_id="main-1",
+        )
+        record_cdp_frame_navigated(
+            st,
+            url="https://dest.example.net/pushed-2",
+            loader_id="L1",
+            frame_id="main-1",
+            nav_type="BackForwardCacheRestore",
+        )
+        self.assertEqual(st["status"], 200)
+        self.assertEqual(st["url"], "https://dest.example.net/pushed-2")
+        self.assertNotIn("cf-mitigated", st["headers"])
+        self.assertEqual(
+            select_cdp_final_url("chrome-error://chromewebdata/", "https://dest.example.net/", "https://req.example/"),
+            "chrome-error://chromewebdata/",
+        )
+        self.assertEqual(
+            select_cdp_final_url("https://dest.example.net/", "  chrome-error://chromewebdata/", "https://req.example/"),
+            "https://dest.example.net/",
+        )
+
+        # Mocked Zendriver _scrape_async verifying browser-protocol chrome-error:// forwarding.
+        import asyncio as _asyncio
+
+        zd_path = pathlib.Path(__file__).resolve().parents[1] / "zendriver" / "app.py"
+        prev_zd = sys.modules.get("zendriver")
+        prev_zd_cdp = sys.modules.get("zendriver.cdp")
+
+        class _FakeResponseReceived:
+            pass
+
+        class _FakeFrameNavigated:
+            pass
+
+        class _FakeNavWithinDoc:
+            pass
+
+        fake_zd = types.ModuleType("zendriver")
+        fake_cdp = types.ModuleType("zendriver.cdp")
+        fake_cdp.network = types.SimpleNamespace(
+            ResponseReceived=_FakeResponseReceived,
+            enable=lambda: ("network.enable",),
+        )
+        fake_cdp.page = types.SimpleNamespace(
+            FrameNavigated=_FakeFrameNavigated,
+            NavigatedWithinDocument=_FakeNavWithinDoc,
+            enable=lambda: ("page.enable",),
+            get_frame_tree=lambda: ("page.get_frame_tree",),
+            capture_screenshot=lambda **_kw: ("page.capture_screenshot",),
+        )
+        fake_cdp.fetch = types.SimpleNamespace(
+            RequestPaused=object,
+            AuthRequired=object,
+            enable=lambda **_kw: ("fetch.enable",),
+        )
+        fake_zd.cdp = fake_cdp
+        sys.modules["zendriver"] = fake_zd
+        sys.modules["zendriver.cdp"] = fake_cdp
+        try:
+            zd_spec = importlib.util.spec_from_file_location("zendriver_app_r14", zd_path)
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            assert zd_spec and zd_spec.loader
+            zd_spec.loader.exec_module(zd_mod)
+
+            class _FakeZDPage:
+                def __init__(self, *, target_url: str, emit_frame_nav: bool, status: int) -> None:
+                    self.url = target_url
+                    self.target = types.SimpleNamespace(url=target_url)
+                    self._emit_frame_nav = emit_frame_nav
+                    self._status = status
+                    self._handlers: dict[Any, Any] = {}
+
+                def add_handler(self, ev_cls: Any, fn: Any) -> None:
+                    self._handlers[ev_cls] = fn
+
+                async def send(self, cmd: Any) -> Any:
+                    if cmd == ("page.get_frame_tree",):
+                        return types.SimpleNamespace(
+                            frame=types.SimpleNamespace(id_="main-1", url=self.url)
+                        )
+                    return None
+
+                async def get(self, _url: str) -> None:
+                    if self._status > 0 and _FakeResponseReceived in self._handlers:
+                        await self._handlers[_FakeResponseReceived](
+                            types.SimpleNamespace(
+                                type_="Document",
+                                frame_id="main-1",
+                                loader_id="L1",
+                                response=types.SimpleNamespace(
+                                    status=self._status,
+                                    url=self.url,
+                                    headers={"content-type": "text/html"},
+                                ),
+                            )
+                        )
+                    if self._emit_frame_nav and _FakeFrameNavigated in self._handlers:
+                        await self._handlers[_FakeFrameNavigated](
+                            types.SimpleNamespace(
+                                type_="Navigation",
+                                frame=types.SimpleNamespace(
+                                    id_="main-1",
+                                    parent_id="",
+                                    loader_id="L1",
+                                    url=self.url,
+                                ),
+                            )
+                        )
+
+                async def wait_for(self, _sel: str) -> None:
+                    return None
+
+                async def evaluate(self, expr: str) -> Any:
+                    if expr == "document.readyState":
+                        return "complete"
+                    return json.dumps(
+                        {
+                            "html": "<html><body>This site can't be reached ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                            "inner_text": "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
+                            "inner_text_len": 56,
+                            "title": "dest.example.net",
+                            "url": "chrome-error://chromewebdata/",
+                        }
+                    )
+
+            for emit_fn in (False, True):
+                fake_page = _FakeZDPage(
+                    target_url="chrome-error://chromewebdata/",
+                    emit_frame_nav=emit_fn,
+                    status=0,
+                )
+
+                class _FakeBrowser:
+                    async def get(self, _u: str) -> Any:
+                        return fake_page
+
+                    async def stop(self) -> None:
+                        return None
+
+                async def _fake_start(**_kw: Any) -> Any:
+                    return _FakeBrowser()
+
+                fake_zd.start = _fake_start
+                zd_req = ScrapeRequest(url="https://dest.example.net/listing", timeout_ms=5000, capture_screenshot=False)
+                zd_res = _asyncio.run(zd_mod._scrape_async(zd_req))
+                self.assertEqual(zd_res.final_url, "chrome-error://chromewebdata/", msg=f"emit={emit_fn}")
+                zd_payload = _build_scrape_response(
+                    zd_req,
+                    zd_res,
+                    timing_ms=50,
+                    peak_memory_mb=10.0,
+                    memory_scope="container_cgroup",
+                    supports_screenshots=True,
+                )
+                self.assertEqual(zd_payload["error_kind"], "proxy_error", msg=f"emit={emit_fn}")
+                self.assertIn("ERR_TUNNEL_CONNECTION_FAILED", zd_payload["error_message"], msg=f"emit={emit_fn}")
+
+            # Ordinary HTTP 200 page whose evaluated URL tries to spoof chrome-error:// must NOT rewrite.
+            ok_page = _FakeZDPage(
+                target_url="https://docs.example.com/err",
+                emit_frame_nav=True,
+                status=200,
+            )
+
+            class _FakeBrowserOK:
+                async def get(self, _u: str) -> Any:
+                    return ok_page
+
+                async def stop(self) -> None:
+                    return None
+
+            async def _fake_start_ok(**_kw: Any) -> Any:
+                return _FakeBrowserOK()
+
+            fake_zd.start = _fake_start_ok
+            ok_req = ScrapeRequest(url="https://docs.example.com/err", timeout_ms=5000, capture_screenshot=False)
+            ok_res = _asyncio.run(zd_mod._scrape_async(ok_req))
+            self.assertEqual(ok_res.final_url, "https://docs.example.com/err")
+            self.assertEqual(ok_res.http_status, 200)
+            ok_payload = _build_scrape_response(
+                ok_req,
+                ok_res,
+                timing_ms=50,
+                peak_memory_mb=10.0,
+                memory_scope="container_cgroup",
+                supports_screenshots=True,
+            )
+            self.assertEqual(ok_payload["error_kind"], "")
+            self.assertEqual(ok_payload["http_status"], 200)
+
+            # A stalling cdp.page.enable() call must be bounded by the remaining scrape deadline
+            # so Zendriver never holds the adapter's only scrape slot indefinitely.
+            class _StallingPageEnable(_FakeZDPage):
+                async def send(self, cmd: Any) -> Any:
+                    if cmd == ("page.enable",):
+                        await _asyncio.sleep(10.0)
+                    return await super().send(cmd)
+
+            stalling_page = _StallingPageEnable(
+                target_url="https://docs.example.com/err",
+                emit_frame_nav=False,
+                status=200,
+            )
+
+            class _FakeBrowserStall:
+                async def get(self, _u: str) -> Any:
+                    return stalling_page
+
+                async def stop(self) -> None:
+                    return None
+
+            async def _fake_start_stall(**_kw: Any) -> Any:
+                return _FakeBrowserStall()
+
+            fake_zd.start = _fake_start_stall
+            t0_zd = time.monotonic()
+            stalling_res = _asyncio.run(
+                zd_mod._scrape_async(
+                    ScrapeRequest(url="https://docs.example.com/err", timeout_ms=5000, capture_screenshot=False)
+                )
+            )
+            self.assertLess(time.monotonic() - t0_zd, 3.0)
+            self.assertEqual(stalling_res.http_status, 200)
+
+            # _read_zendriver_snapshot must prioritize the DOM snapshot without spending capture
+            # budget on a pre-eval Page.getFrameTree round-trip, returning both HTML and redirected
+            # final URL within budget.
+            class _SlowTreeAndEvalPage:
+                url = "https://redirected.example.com/final"
+                target = types.SimpleNamespace(url="https://redirected.example.com/final")
+
+                def __init__(self) -> None:
+                    self.tree_calls = 0
+
+                async def send(self, _cmd: Any) -> Any:
+                    self.tree_calls += 1
+                    await _asyncio.sleep(0.35)
+                    return types.SimpleNamespace(frame=types.SimpleNamespace(id_="main-1", url=self.url))
+
+                async def evaluate(self, _expr: str) -> Any:
+                    await _asyncio.sleep(0.35)
+                    return json.dumps({"html": "<html><body>ok</body></html>", "title": "OK", "url": self.url})
+
+                async def get_content(self) -> str:
+                    return "<html><body>ok</body></html>"
+
+            slow_page = _SlowTreeAndEvalPage()
+            t0_snap = time.monotonic()
+            slow_snap = _asyncio.run(
+                zd_mod._read_zendriver_snapshot(
+                    slow_page,
+                    init_cdp_nav_state(),
+                    time.monotonic() + 0.5,
+                )
+            )
+            self.assertLess(time.monotonic() - t0_snap, 0.48)
+            self.assertEqual(slow_page.tree_calls, 0)
+            self.assertEqual(slow_snap["html"], "<html><body>ok</body></html>")
+            self.assertEqual(
+                select_cdp_final_url(slow_snap["cap_url"], slow_snap["url"], "https://origin.example.com/start"),
+                "https://redirected.example.com/final",
+            )
+
+            class _RedirectFallbackPage:
+                url = "https://redirected.example.com/final"
+                target = types.SimpleNamespace(url="https://redirected.example.com/final")
+
+                async def evaluate(self, _expr: str) -> Any:
+                    raise RuntimeError("eval failed")
+
+                async def get_content(self) -> str:
+                    return "<html><body>redirected</body></html>"
+
+            redir_state = init_cdp_nav_state()
+            redir_state["status"] = 200
+            redir_state["url"] = "https://origin.example.com/start"
+            redir_snap = _asyncio.run(
+                zd_mod._read_zendriver_snapshot(
+                    _RedirectFallbackPage(),
+                    redir_state,
+                    time.monotonic() + 2.0,
+                )
+            )
+            self.assertEqual(
+                select_cdp_final_url(redir_snap["cap_url"], redir_snap["url"], "https://origin.example.com/start"),
+                "https://redirected.example.com/final",
+            )
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+            if prev_zd_cdp is None:
+                sys.modules.pop("zendriver.cdp", None)
+            else:
+                sys.modules["zendriver.cdp"] = prev_zd_cdp
+
+        # Botasaurus _read_botasaurus_snapshot must NOT block on an unbounded Page.getFrameTree
+        # CDP call before taking the DOM snapshot, while still picking up in-memory _tab.target.url.
+        bota_path = pathlib.Path(__file__).resolve().parents[1] / "botasaurus" / "app.py"
+        prev_bota = sys.modules.get("botasaurus_driver")
+        fake_bota = types.ModuleType("botasaurus_driver")
+        fake_bota.Driver = object
+        fake_bota.cdp = types.SimpleNamespace(
+            page=types.SimpleNamespace(get_frame_tree=lambda: ("get_frame_tree",))
+        )
+        sys.modules["botasaurus_driver"] = fake_bota
+        try:
+            bota_spec = importlib.util.spec_from_file_location("botasaurus_app_r15", bota_path)
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            assert bota_spec and bota_spec.loader
+            bota_spec.loader.exec_module(bota_mod)
+
+            class _SlowFrameTreeDriver:
+                def __init__(self, target_url: str = "") -> None:
+                    self._tab = types.SimpleNamespace(target=types.SimpleNamespace(url=target_url))
+                    self.cdp_calls = 0
+
+                def run_cdp_command(self, _cmd: Any) -> Any:
+                    self.cdp_calls += 1
+                    time.sleep(0.55)
+                    return types.SimpleNamespace(frame=types.SimpleNamespace(url="https://dest.example/"))
+
+                def run_js(self, _script: str, timeout: float | None = None) -> str:
+                    return json.dumps(
+                        {
+                            "html": "<html><body>Hello world</body></html>",
+                            "inner_text": "Hello world",
+                            "inner_text_len": 11,
+                            "title": "Hello",
+                            "url": "https://dest.example/",
+                        }
+                    )
+
+            # Exercise BOTH an ordinary target URL (which triggered the removed fallback)
+            # and a chrome-error:// target URL.
+            for target_u, expected_cap in (
+                ("https://dest.example/", ""),
+                ("chrome-error://chromewebdata/", "chrome-error://chromewebdata/"),
+            ):
+                slow_drv = _SlowFrameTreeDriver(target_url=target_u)
+                t0 = time.monotonic()
+                bota_snap = bota_mod._read_botasaurus_snapshot(
+                    slow_drv,
+                    init_cdp_nav_state(),
+                    time.monotonic() + 0.4,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.25, msg=target_u)
+                self.assertEqual(slow_drv.cdp_calls, 0, msg=target_u)
+                self.assertEqual(bota_snap["cap_url"], expected_cap, msg=target_u)
+                self.assertEqual(bota_snap["title"], "Hello", msg=target_u)
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
+        req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
+        neterror_html = (
+            '<html><head><title>dest.example.net</title></head>'
+            '<body id="t" class="neterror">'
+            '<div id="main-frame-error" class="interstitial-wrapper">'
+            '<p>There is something wrong with the proxy server, or the address is incorrect.</p>'
+            '<div class="error-code">ERR_PROXY_CONNECTION_FAILED</div>'
+            "</div></body></html>"
+        )
+        payload = _build_scrape_response(
+            req,
+            ScrapeResult(http_status=200, final_url="chrome-error://chromewebdata/", html=neterror_html),
+            timing_ms=100,
+            peak_memory_mb=12.0,
+            memory_scope="container_cgroup",
+            supports_screenshots=False,
+        )
+        self.assertEqual(payload["error_kind"], "proxy_error")
+        self.assertIn("ERR_PROXY_CONNECTION_FAILED", payload["error_message"])
+        self.assertEqual(payload["http_status"], 0)
+        self.assertEqual(payload["visible_text_sample"], "")
+
+        # Non-proxy chrome-error:// pages (including reflected URLs containing decoded quotes
+        # like /"ERR_TUNNEL_CONNECTION_FAILED") must NOT be rewritten as proxy_error.
+        for non_proxy_html in (
+            (
+                "<html><head><title>docs.example.com</title></head>"
+                "<body>This site can't be reached. The webpage at "
+                "https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. "
+                "ERR_ADDRESS_UNREACHABLE</body></html>"
+            ),
+            (
+                "<html><head><title>docs.example.com</title></head>"
+                "<body>This site can't be reached. The webpage at "
+                'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. '
+                '<div class="error-code">ERR_ADDRESS_UNREACHABLE</div></body></html>'
+            ),
+            (
+                "<html><head><title>docs.example.com</title></head>"
+                "<body>This site can't be reached. The webpage at "
+                'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. '
+                "ERR_ADDRESS_UNREACHABLE</body></html>"
+            ),
+        ):
+            non_proxy_payload = _build_scrape_response(
+                ScrapeRequest(url="https://docs.example.com/%22ERR_TUNNEL_CONNECTION_FAILED%22", timeout_ms=5000),
+                ScrapeResult(http_status=0, final_url="chrome-error://chromewebdata/", html=non_proxy_html),
+                timing_ms=100,
+                peak_memory_mb=12.0,
+                memory_scope="container_cgroup",
+                supports_screenshots=False,
+            )
+            self.assertEqual(non_proxy_payload["error_kind"], "")
+
+        # Ordinary HTTPS HTTP-200 pages — even if they embed literal Chromium neterror markup,
+        # <textarea/>, <xmp>, or <template><noscript> examples — must NEVER be rewritten.
+        for decoy_html in (
+            neterror_html,
+            '<html><head><title>Docs</title></head><body><textarea/>' + neterror_html + "</body></html>",
+            '<html><head><title>Docs</title></head><body><template><noscript></template></noscript></template>' + neterror_html + "</body></html>",
+        ):
+            decoy_payload = _build_scrape_response(
+                req,
+                ScrapeResult(http_status=200, final_url="https://docs.example.com/chrome-errors", html=decoy_html),
+                timing_ms=100,
+                peak_memory_mb=12.0,
+                memory_scope="container_cgroup",
+                supports_screenshots=False,
+            )
+            self.assertEqual(decoy_payload["error_kind"], "")
+            self.assertEqual(decoy_payload["http_status"], 200)
+            self.assertIn("ERR_PROXY_CONNECTION_FAILED", decoy_payload["visible_text_sample"])
+
+    def test_read_rendered_snapshot_preserves_full_inner_text_len(self) -> None:
+        import asyncio
+        from _shared.py_runtime import read_rendered_snapshot_async, read_rendered_snapshot_sync
+
+        long_text = "x" * 7500
+
+        class SyncPage:
+            url = "https://example.com/long"
+
+            def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><title>Long</title><body>" + long_text + "</body></html>",
+                    "innerText": long_text[:4000],
+                    "innerTextLen": len(long_text),
+                    "hasInnerText": True,
+                    "title": "Long",
+                    "url": self.url,
+                }
+
+        class AsyncPage:
+            url = "https://example.com/long"
+
+            async def evaluate(self, _js: str) -> dict[str, object]:
+                return {
+                    "html": "<html><title>Long</title><body>" + long_text + "</body></html>",
+                    "innerText": long_text[:4000],
+                    "innerTextLen": len(long_text),
+                    "hasInnerText": True,
+                    "title": "Long",
+                    "url": self.url,
+                }
+
+        sync_snap = read_rendered_snapshot_sync(SyncPage(), max_text_chars=4000)
+        self.assertEqual(sync_snap["inner_text_len"], 7500)
+        self.assertEqual(len(sync_snap["inner_text"]), 4000)
+
+        async_snap = asyncio.run(read_rendered_snapshot_async(AsyncPage(), max_text_chars=4000))
+        self.assertEqual(async_snap["inner_text_len"], 7500)
+        self.assertEqual(len(async_snap["inner_text"]), 4000)
+
 
 if __name__ == "__main__":
     unittest.main()

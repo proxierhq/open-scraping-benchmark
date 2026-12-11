@@ -20,12 +20,17 @@ from _shared.py_runtime import (
     ScrapeResult,
     extract_html_metadata_with_count,
     filter_headers_subset,
+    init_cdp_nav_state,
     is_navigation_in_flight_error,
     looks_like_challenge,
     parse_rendered_snapshot_payload,
+    record_cdp_document_response,
+    record_cdp_frame_navigated,
+    record_cdp_same_document_nav,
     resolve_package_version,
     run_scrape_in_subprocess,
     run_worker_cli,
+    select_cdp_final_url,
     serve_adapter,
 )
 
@@ -78,7 +83,18 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
         nav_seq_before = int(captured.get("nav_seq") or 0)
         status_before = int(captured.get("status") or 0)
         headers_before = dict(captured.get("headers") or {})
-        cap_url_before = str(captured.get("url") or "")
+        cap_url_before = str(captured.get("url") or "").strip()
+        if not captured.get("frame_navigated_seen") and not cap_url_before.lower().startswith("chrome-error://"):
+            sb_page = getattr(getattr(sb, "cdp", None), "page", None)
+            target_url = str(
+                getattr(getattr(sb_page, "target", None), "url", "")
+                or getattr(sb_page, "url", "")
+                or ""
+            ).strip()
+            if target_url.lower().startswith("chrome-error://"):
+                cap_url_before = target_url
+                status_before = 0
+                headers_before = {}
 
         parsed: dict[str, Any] | None = None
         try:
@@ -125,7 +141,9 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
                 try:
                     raw_u = _cdp_run_bounded(sb, sb.cdp.page.evaluate("window.location.href"), deadline, cap_sec=1.5)
                     if isinstance(raw_u, str):
-                        url_val = raw_u
+                        url_val = raw_u.strip()
+                        if url_val.lower().startswith("chrome-error://"):
+                            url_val = ""
                 except Exception:
                     url_val = ""
             parsed = {
@@ -259,13 +277,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     with SB(**sb_kwargs) as sb:
         sb.activate_cdp_mode("about:blank")
 
-        captured: dict[str, Any] = {
-            "status": 0,
-            "headers": {},
-            "url": "",
-            "main_frame_id": "",
-            "nav_seq": 0,
-        }
+        captured = init_cdp_nav_state()
 
         if cdp_proxy_auth is not None:
             def _on_paused(event: mycdp.fetch.RequestPaused) -> None:
@@ -313,29 +325,62 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         except Exception:
             pass
 
+        try:
+            if hasattr(mycdp, "page") and hasattr(mycdp.page, "enable"):
+                _cdp_run_bounded(sb, sb.cdp.page.send(mycdp.page.enable()), deadline, cap_sec=2.0)
+        except Exception:
+            pass
+
         def _on_response(event: mycdp.network.ResponseReceived) -> None:
             try:
                 res_type = str(getattr(event, "type_", "") or "").lower()
                 if not res_type.endswith("document"):
                     return
-                frame_id = str(getattr(event, "frame_id", "") or "")
-                if captured["main_frame_id"]:
-                    if frame_id and frame_id != captured["main_frame_id"]:
-                        return
-                elif frame_id:
-                    captured["main_frame_id"] = frame_id
                 resp = getattr(event, "response", None)
-                status = int(getattr(resp, "status", 0) or 0)
-                if status > 0:
-                    captured["status"] = status
-                    raw_h = getattr(resp, "headers", None)
-                    captured["headers"] = dict(raw_h) if isinstance(raw_h, dict) else {}
-                    captured["url"] = str(getattr(resp, "url", "") or "")
-                    captured["nav_seq"] = int(captured["nav_seq"]) + 1
+                record_cdp_document_response(
+                    captured,
+                    status=int(getattr(resp, "status", 0) or 0),
+                    headers=getattr(resp, "headers", None),
+                    url=str(getattr(resp, "url", "") or ""),
+                    loader_id=str(getattr(event, "loader_id", "") or ""),
+                    frame_id=str(getattr(event, "frame_id", "") or ""),
+                )
+            except Exception:
+                pass
+
+        def _on_frame_navigated(event: Any) -> None:
+            try:
+                frame = getattr(event, "frame", None)
+                if frame is None:
+                    return
+                raw_type = getattr(event, "type_", None) or getattr(event, "type", None)
+                nav_type = str(getattr(raw_type, "value", raw_type) or "")
+                record_cdp_frame_navigated(
+                    captured,
+                    url=str(getattr(frame, "url", "") or ""),
+                    loader_id=str(getattr(frame, "loader_id", "") or ""),
+                    frame_id=str(getattr(frame, "id_", None) or getattr(frame, "id", None) or ""),
+                    parent_id=str(getattr(frame, "parent_id", "") or ""),
+                    nav_type=nav_type,
+                )
+            except Exception:
+                pass
+
+        def _on_same_doc_nav(event: Any) -> None:
+            try:
+                record_cdp_same_document_nav(
+                    captured,
+                    url=str(getattr(event, "url", "") or ""),
+                    frame_id=str(getattr(event, "frame_id", "") or ""),
+                )
             except Exception:
                 pass
 
         sb.cdp.add_handler(mycdp.network.ResponseReceived, _on_response)
+        if hasattr(mycdp, "page") and hasattr(mycdp.page, "FrameNavigated"):
+            sb.cdp.add_handler(mycdp.page.FrameNavigated, _on_frame_navigated)
+        if hasattr(mycdp, "page") and hasattr(mycdp.page, "NavigatedWithinDocument"):
+            sb.cdp.add_handler(mycdp.page.NavigatedWithinDocument, _on_same_doc_nav)
 
         nav_timed_out = False
         nav_reserve_sec = min(4.0, max(1.5, timeout_sec * 0.15))
@@ -390,9 +435,11 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         if not content_type and html_text:
             content_type = "text/html; charset=utf-8"
 
-        final_url = str(snap["url"] or "")
-        if not final_url or final_url == "about:blank":
-            final_url = str(snap["cap_url"] or req.url)
+        final_url = select_cdp_final_url(
+            str(snap.get("cap_url") or ""),
+            str(snap.get("url") or ""),
+            req.url,
+        )
 
         has_inner_text = bool(snap["has_inner_text"])
         if has_inner_text:

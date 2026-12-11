@@ -135,7 +135,7 @@ func ClassifyTier1(input Input) Tier1Result {
 		return makeResult(Tier1Error, VerdictError, "http_204_no_content")
 	}
 
-	// Soft-wall keywords on HTTP 2xx without hard CAPTCHA/WAF markers -> ambiguous.
+	// Soft-wall keywords on HTTP 2xx -> ambiguous.
 	if hasSoftWallSignals(lowerTitle, lowerText) {
 		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
 	}
@@ -171,6 +171,9 @@ func ClassifyTier1(input Input) Tier1Result {
 	// HTML & plain-text content thresholds.
 	hasTitle := lowerTitle != ""
 	isHTML := isHTMLContentType(lowerContentType)
+	if status == 200 && isHTML && isShortUnavailableOrErrorPage(lowerTitle, lowerText, input.BodyBytes, uncappedRunes) {
+		return makeResult(Tier1Ambiguous, VerdictBlocked, "http_200_soft_block_ambiguous")
+	}
 
 	if uncappedRunes < minHTMLPassRunes {
 		fallback := VerdictPass
@@ -229,6 +232,10 @@ func ClassifyTier1(input Input) Tier1Result {
 			}
 			return makeResult(Tier1Ambiguous, fallback, "live_unknown_borderline_ambiguous")
 		}
+	}
+
+	if status == 200 && isHTML && hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL, uncappedRunes) {
+		return makeResult(Tier1Ambiguous, VerdictPass, "http_200_challenge_phrase_ambiguous")
 	}
 
 	return makeResult(Tier1Pass, VerdictPass, "ok_content_threshold")
@@ -554,6 +561,80 @@ func hasSoftWallSignals(lowerTitle, lowerText string) bool {
 		"sign in to continue",
 		"log in to continue",
 	)
+}
+
+func hasCaptchaEndpointPath(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	p := strings.TrimRight(strings.ToLower(u.Path), "/")
+	switch p {
+	case "/captcha",
+		"/captcha.html",
+		"/px/captcha",
+		"/px/captcha/index.html",
+		"/px/captcha-v2",
+		"/px/captcha-v2/index.html",
+		"/sttc/px/captcha",
+		"/sttc/px/captcha/index.html",
+		"/sttc/px/captcha-v2",
+		"/sttc/px/captcha-v2/index.html":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL string, uncappedRunes int) bool {
+	if uncappedRunes >= maxGenericCaptchaPassRunes {
+		return false
+	}
+	if strings.Contains(lowerText, "are you a person or a robot") &&
+		(hasCaptchaEndpointPath(lowerFinalURL) ||
+			containsAny(lowerText,
+				"some scripts and bots are remarkably lifelike",
+				"try checking you have javascript and cookies turned on",
+			)) {
+		return true
+	}
+	if containsAny(lowerText,
+		"por seguridad, completa este paso",
+		"estamos haciendo una revisión de seguridad",
+		"estamos haciendo una revision de seguridad",
+	) && (strings.Contains(lowerTitle, "seguridad") ||
+		containsAny(lowerText, "recaptcha", "captcha", "no soy un robot", "trace id", "trace-id")) {
+		return true
+	}
+	if strings.Contains(lowerText, "para continuar, ingresa a tu cuenta") &&
+		containsAny(lowerText, "trace-id:", "trace id:") {
+		return true
+	}
+	if containsAny(lowerText,
+		"confirm you're a real fan",
+		"confirm you\u2019re a real fan",
+	) && containsAny(lowerText, "click-happy bot", "100% authenticity") {
+		return true
+	}
+	return false
+}
+
+func isShortUnavailableOrErrorPage(lowerTitle, lowerText string, bodyBytes int64, uncappedRunes int) bool {
+	isErrorOrEmptyTitle := lowerTitle == "" ||
+		lowerTitle == "error" ||
+		lowerTitle == "page unavailable" ||
+		lowerTitle == "unavailable" ||
+		strings.HasPrefix(lowerTitle, "we're sorry") ||
+		strings.HasPrefix(lowerTitle, "we\u2019re sorry") ||
+		strings.HasPrefix(lowerTitle, "this page is currently unavailable")
+	if bodyBytes > 0 && bodyBytes < 20_000 &&
+		uncappedRunes < 350 &&
+		isErrorOrEmptyTitle &&
+		strings.Contains(lowerText, "this page is currently unavailable") &&
+		containsAny(lowerText, "please try again", "we're sorry", "we\u2019re sorry") {
+		return true
+	}
+	return false
 }
 
 func classifyErrorKind(kind string) string {

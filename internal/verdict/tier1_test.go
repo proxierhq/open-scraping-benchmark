@@ -1298,3 +1298,383 @@ func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.
 		t.Fatalf("UncappedRunes = %d, want > %d", got.UncappedRunes, DefaultVisibleTextMaxRunes)
 	}
 }
+
+func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
+	t.Run("human verification person or robot interstitial escalates to Tier 2 without hard-blocking help pages", func(t *testing.T) {
+		exactPath := ClassifyTier1(Input{
+			TargetURL:   "https://travel.example.net/flights",
+			FinalURL:    "https://travel.example.net/sttc/px/captcha-v2/",
+			HTTPStatus:  200,
+			Title:       "Travel Search",
+			ContentType: "text/html",
+			BodyBytes:   7800,
+			VisibleTextSample: "Are you a person or a robot? Complete this verification step to continue viewing flight results " +
+				"and pricing details for your selected route. Your browser will resume automatically once verification completes.",
+		})
+		if exactPath.Outcome != Tier1Ambiguous || exactPath.FallbackVerdict != VerdictPass || exactPath.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("exact /px/captcha-v2/ got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", exactPath.Outcome, exactPath.FallbackVerdict, exactPath.Reason)
+		}
+
+		// Nested help pages under /px/captcha-v2/, /help/captcha, or prefixed /help/px/... must not match.
+		for _, helpURL := range []string{
+			"https://travel.example.net/px/captcha-v2/help",
+			"https://travel.example.net/help/captcha",
+			"https://travel.example.net/px/captcha-v2/help/captcha.html",
+			"https://travel.example.net/help/px/captcha-v2",
+			"https://travel.example.net/docs/px/captcha/index.html",
+		} {
+			helpPage := ClassifyTier1(Input{
+				TargetURL:   helpURL,
+				FinalURL:    helpURL,
+				HTTPStatus:  200,
+				Title:       "Verification Help",
+				ContentType: "text/html",
+				BodyBytes:   5400,
+				VisibleTextSample: "Are you a person or a robot? This help page explains why travelers occasionally see automated traffic prompts " +
+					"and how to refresh a browser tab cleanly if a page stalls during checkout or flight search.",
+			})
+			if helpPage.Outcome != Tier1Pass {
+				t.Fatalf("%s got (%q, %q), want pass", helpURL, helpPage.Outcome, helpPage.Reason)
+			}
+		}
+
+		copyOnly := ClassifyTier1(Input{
+			TargetURL:   "https://travel.example.net/flights",
+			FinalURL:    "https://travel.example.net/flights",
+			HTTPStatus:  200,
+			Title:       "Travel Search",
+			ContentType: "text/html",
+			BodyBytes:   7800,
+			VisibleTextSample: "Are you a person or a robot? Please don't take this personally - some scripts and bots are remarkably lifelike these days! " +
+				"Still having problems accessing the page? Try checking you have JavaScript and cookies turned on and that your browser isn't blocking them from loading.",
+		})
+		if copyOnly.Outcome != Tier1Ambiguous || copyOnly.FallbackVerdict != VerdictPass || copyOnly.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("copy-only got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", copyOnly.Outcome, copyOnly.FallbackVerdict, copyOnly.Reason)
+		}
+	})
+
+	t.Run("long article quoting person or robot phrase in title or body still passes", func(t *testing.T) {
+		body := strings.Repeat("Editorial analysis of automated web traffic and accessibility standards. ", 12) +
+			"Are you a person or a robot? This prompt is commonly displayed by interstitial gates."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://blog.example.org/bot-prompts",
+			FinalURL:          "https://blog.example.org/bot-prompts",
+			HTTPStatus:        200,
+			Title:             "Are You a Person or a Robot? How Online Identity Works",
+			ContentType:       "text/html",
+			BodyBytes:         24000,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("short editorial article with person or robot title still passes", func(t *testing.T) {
+		baseBody := "Accessible sign-up flows should avoid brittle visual puzzles that lock out screen-reader users. " +
+			"Are you a person or a robot? This short guide summarizes practical form labels, keyboard focus order, " +
+			"and clear error messaging so everyday visitors can finish forms without unnecessary friction or confusion."
+		cases := []struct {
+			name string
+			url  string
+			body string
+		}{
+			{
+				name: "ordinary path",
+				url:  "https://blog.example.org/accessible-forms",
+				body: baseBody,
+			},
+			{
+				name: "captcha-prefixed editorial slug",
+				url:  "https://blog.example.org/captcha-accessibility",
+				body: baseBody,
+			},
+			{
+				name: "px captcha-prefixed editorial slug",
+				url:  "https://blog.example.org/px/captcha-accessibility",
+				body: baseBody,
+			},
+			{
+				name: "captcha.html-prefixed editorial slug",
+				url:  "https://blog.example.org/captcha.html-accessibility",
+				body: baseBody,
+			},
+			{
+				name: "query string mentioning /captcha/",
+				url:  "https://blog.example.org/accessible-forms?next=/captcha/",
+				body: baseBody,
+			},
+			{
+				name: "prose mentioning human verification",
+				url:  "https://blog.example.org/accessible-forms",
+				body: baseBody + " These practices make human verification more accessible.",
+			},
+			{
+				name: "help page discussing JavaScript and cookies",
+				url:  "https://help.example.org/browser-settings",
+				body: baseBody + " Modern browsers let you enable JavaScript and cookies in site settings.",
+			},
+			{
+				name: "help page mentioning PerimeterX",
+				url:  "https://help.example.org/bot-vendors",
+				body: "Form design guidelines explain how modern sites protect sign-in endpoints without breaking screen readers. " +
+					"Are you a person or a robot? This short note discusses PerimeterX deployments, keyboard focus order, " +
+					"and clear form labels so everyday visitors can finish flows without unnecessary friction.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				title := "Are You a Person or a Robot? A Guide to Accessible Forms"
+				if tc.name == "help page mentioning PerimeterX" {
+					title = "Are You a Person or a Robot? Bot Vendor Notes"
+				}
+				got := ClassifyTier1(Input{
+					TargetURL:         tc.url,
+					FinalURL:          tc.url,
+					HTTPStatus:        200,
+					Title:             title,
+					ContentType:       "text/html",
+					BodyBytes:         4800,
+					VisibleTextSample: tc.body,
+				})
+				if got.Outcome != Tier1Pass {
+					t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+				}
+			})
+		}
+		t.Run("help page with exact question headline explaining how to enable JavaScript and cookies", func(t *testing.T) {
+			got := ClassifyTier1(Input{
+				TargetURL:         "https://help.example.org/faq/robot-prompt",
+				FinalURL:          "https://help.example.org/faq/robot-prompt",
+				HTTPStatus:        200,
+				Title:             "Are You a Person or a Robot?",
+				ContentType:       "text/html",
+				BodyBytes:         4800,
+				VisibleTextSample: baseBody + " Here is how to enable JavaScript and cookies in your browser.",
+			})
+			if got.Outcome != Tier1Pass {
+				t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+			}
+		})
+		t.Run("structured JSON translation payload mentioning robot prompt and PerimeterX still passes", func(t *testing.T) {
+			payload := `{"prompt":"Are you a person or a robot?","vendor":"PerimeterX","note":"Some scripts and bots are remarkably lifelike."}`
+			got := ClassifyTier1(Input{
+				TargetURL:         "https://api.example.org/i18n/challenges.json",
+				FinalURL:          "https://api.example.org/i18n/challenges.json",
+				HTTPStatus:        200,
+				ContentType:       "application/json; charset=utf-8",
+				BodyBytes:         int64(len(payload)),
+				VisibleTextSample: payload,
+			})
+			if got.Outcome != Tier1Pass || got.Reason != "ok_structured_content" {
+				t.Fatalf("got (%q, %q), want (pass, ok_structured_content)", got.Outcome, got.Reason)
+			}
+		})
+	})
+
+	t.Run("short support article quoting unavailable-page copy still passes", func(t *testing.T) {
+		body := "When a regional catalog cache refreshes, visitors may briefly see the message " +
+			"\"This page is currently unavailable. Please try again later.\" Refreshing after a few seconds " +
+			"or clearing stale query parameters restores the product listing page."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://help.example.org/unavailable-message",
+			FinalURL:          "https://help.example.org/unavailable-message",
+			HTTPStatus:        200,
+			Title:             "Troubleshooting Unavailable Pages",
+			ContentType:       "text/html",
+			BodyBytes:         4200,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("markdown support doc quoting unavailable-page copy still passes", func(t *testing.T) {
+		body := "# Storefront Availability\n\nWhen cache nodes warm up, callers may see the error " +
+			"\"This page is currently unavailable. Please try again later.\" Retry after ten seconds " +
+			"or verify the target storefront path is valid before escalating."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://docs.example.org/unavailable.md",
+			FinalURL:          "https://docs.example.org/unavailable.md",
+			HTTPStatus:        200,
+			ContentType:       "text/markdown; charset=utf-8",
+			BodyBytes:         1024,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("markdown doc got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("structured JSON API containing unavailable translation strings still passes", func(t *testing.T) {
+		payload := `{"errors":{"unavailable":"This page is currently unavailable. Please try again later."}}`
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://api.example.org/i18n/en.json",
+			FinalURL:          "https://api.example.org/i18n/en.json",
+			HTTPStatus:        200,
+			ContentType:       "application/json; charset=utf-8",
+			BodyBytes:         int64(len(payload)),
+			VisibleTextSample: payload,
+		})
+		if got.Outcome != Tier1Pass || got.Reason != "ok_structured_content" {
+			t.Fatalf("got (%q, %q), want (pass, ok_structured_content)", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("spanish product listing with footer account link still passes", func(t *testing.T) {
+		body := strings.Repeat("Zapatillas deportivas talla 42 envio gratis devolucion sin costo reseñas verificadas. ", 15) +
+			"Para continuar, ingresa a tu cuenta para ver tus pedidos."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://shop.example.mx/producto/123",
+			FinalURL:          "https://shop.example.mx/producto/123",
+			HTTPStatus:        200,
+			Title:             "Zapatillas Deportivas — Tienda",
+			ContentType:       "text/html",
+			BodyBytes:         48000,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("spanish listing with footer account link got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("spanish security captcha and trace-id login gate escalate to Tier 2 without hard-blocking FAQs", func(t *testing.T) {
+		captcha := ClassifyTier1(Input{
+			TargetURL:   "https://shop.example.mx/items",
+			FinalURL:    "https://shop.example.mx/items",
+			HTTPStatus:  200,
+			Title:       "Seguridad — Tienda",
+			ContentType: "text/html",
+			BodyBytes:   12000,
+			VisibleTextSample: "Por seguridad, completa este paso para continuar navegando en la tienda. " +
+				"No soy un robot reCAPTCHA. Si el problema persiste, comparte este codigo de referencia con soporte. " +
+				"Trace ID: 31b5fec9-af8c-4289-ba69-1c15b8ba7350",
+		})
+		if captcha.Outcome != Tier1Ambiguous || captcha.FallbackVerdict != VerdictPass || captcha.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("spanish captcha got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", captcha.Outcome, captcha.FallbackVerdict, captcha.Reason)
+		}
+
+		review := ClassifyTier1(Input{
+			TargetURL:   "https://shop.example.mx/items",
+			FinalURL:    "https://shop.example.mx/items",
+			HTTPStatus:  200,
+			Title:       "Seguridad — Tienda",
+			ContentType: "text/html",
+			BodyBytes:   5250,
+			VisibleTextSample: "Estamos haciendo una revisión de seguridad. Solo toma unos segundos verificar tu conexion " +
+				"antes de mostrarte el catalogo completo de productos disponibles. Protegido por reCAPTCHA y politicas de privacidad.",
+		})
+		if review.Outcome != Tier1Ambiguous || review.FallbackVerdict != VerdictPass || review.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("spanish review got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", review.Outcome, review.FallbackVerdict, review.Reason)
+		}
+
+		loginWall := ClassifyTier1(Input{
+			TargetURL:   "https://shop.example.mx/items",
+			FinalURL:    "https://shop.example.mx/items",
+			HTTPStatus:  200,
+			Title:       "Tienda",
+			ContentType: "text/html",
+			BodyBytes:   12000,
+			VisibleTextSample: "¡Hola! Para continuar, ingresa a tu cuenta. Soy nuevo o ya tengo cuenta registrada en la tienda. " +
+				"Necesitamos confirmar tu sesion antes de mostrar los resultados solicitados. trace-id: 2274ddd7-390e-434a-96ea-23b4b52e6939",
+		})
+		if loginWall.Outcome != Tier1Ambiguous || loginWall.FallbackVerdict != VerdictPass || loginWall.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("spanish login gate got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", loginWall.Outcome, loginWall.FallbackVerdict, loginWall.Reason)
+		}
+	})
+
+	t.Run("real fan bot spinner escalates to Tier 2 without hard-blocking FAQs", func(t *testing.T) {
+		got := ClassifyTier1(Input{
+			TargetURL:   "https://tickets.example.com/concerts",
+			FinalURL:    "https://tickets.example.com/concerts",
+			HTTPStatus:  200,
+			Title:       "Tickets",
+			ContentType: "text/html",
+			BodyBytes:   12000,
+			VisibleTextSample: "We're big on 100% authenticity. Confirm you're a real fan, not a click-happy bot trying to beat the crowd. " +
+				"Please wait a moment while our checkout queue verifies your browser session before loading event listings.",
+		})
+		if got.Outcome != Tier1Ambiguous || got.FallbackVerdict != VerdictPass || got.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", got.Outcome, got.FallbackVerdict, got.Reason)
+		}
+	})
+
+	t.Run("ordinary ticket giveaway with real fan and word both still passes", func(t *testing.T) {
+		body := "Enter our summer concert ticket sweepstakes by answering two quick album questions. " +
+			"Confirm you're a real fan and submit both answers before Friday evening for a chance to win " +
+			"front-row passes, backstage merchandise bundles, and early venue entry."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://tickets.example.com/giveaway",
+			FinalURL:          "https://tickets.example.com/giveaway",
+			HTTPStatus:        200,
+			Title:             "Summer Concert Trivia Giveaway",
+			ContentType:       "text/html",
+			BodyBytes:         5200,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("ticketing help page explaining real fan and not a bot prompt still passes", func(t *testing.T) {
+		body := "During high-demand ticket drops, checkout may display a prompt asking you to confirm you're a real fan " +
+			"and prove you are not a bot. Avoid refreshing multiple tabs at once and disable aggressive extensions " +
+			"so your checkout session completes smoothly."
+		got := ClassifyTier1(Input{
+			TargetURL:         "https://help.tickets.example.com/queue-prompts",
+			FinalURL:          "https://help.tickets.example.com/queue-prompts",
+			HTTPStatus:        200,
+			Title:             "Understanding Queue Prompts",
+			ContentType:       "text/html",
+			BodyBytes:         4600,
+			VisibleTextSample: body,
+		})
+		if got.Outcome != Tier1Pass {
+			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		}
+	})
+
+	t.Run("short unavailable page escalates as ambiguous without affecting rich product or widget-error pages", func(t *testing.T) {
+		unavail := ClassifyTier1(Input{
+			TargetURL:         "https://retail.example.com/c/electronics",
+			FinalURL:          "https://retail.example.com/c/electronics",
+			HTTPStatus:        200,
+			Title:             "",
+			ContentType:       "text/html",
+			BodyBytes:         7429,
+			VisibleTextSample: "skip to main content skip to footer Ship to 33860 We're sorry! This page is currently unavailable. Please try again later.",
+		})
+		if unavail.Outcome != Tier1Ambiguous || unavail.FallbackVerdict != VerdictBlocked || unavail.Reason != "http_200_soft_block_ambiguous" {
+			t.Fatalf("short unavailable got (%q, %q, %q), want (ambiguous, blocked, http_200_soft_block_ambiguous)", unavail.Outcome, unavail.FallbackVerdict, unavail.Reason)
+		}
+
+		widgetErrorMarket := ClassifyTier1(Input{
+			TargetURL:         "https://finance.example.com/markets/",
+			FinalURL:          "https://finance.example.com/markets/",
+			HTTPStatus:        200,
+			Title:             "Markets Overview",
+			ContentType:       "text/html",
+			BodyBytes:         53_000,
+			VisibleTextSample: "Markets Overview S&P 500 5820.14 Dow 30 43120.50 Nasdaq 18920.11 Currency Converter: Oops! Something went wrong. Please try again. " + strings.Repeat("Global equity quotes and bond yields updated live. ", 10),
+		})
+		if widgetErrorMarket.Outcome != Tier1Pass {
+			t.Fatalf("market overview with widget error got (%q, %q), want pass", widgetErrorMarket.Outcome, widgetErrorMarket.Reason)
+		}
+
+		outOfStockProduct := ClassifyTier1(Input{
+			TargetURL:         "https://store.example.com/dp/B00001",
+			FinalURL:          "https://store.example.com/dp/B00001",
+			HTTPStatus:        200,
+			Title:             "Example Laptop 16-inch - Electronics",
+			ContentType:       "text/html",
+			BodyBytes:         1_150_000,
+			VisibleTextChars:  2800,
+			VisibleTextSample: "Visit the Brand Store Example Laptop 16-inch 4.7 out of 5 stars (384). Currently unavailable. We don't know when or if this item will be back in stock. " + strings.Repeat("Detailed technical specifications and customer reviews. ", 10),
+		})
+		if outOfStockProduct.Outcome != Tier1Pass {
+			t.Fatalf("out-of-stock product got (%q, %q), want pass", outOfStockProduct.Outcome, outOfStockProduct.Reason)
+		}
+	})
+}

@@ -428,19 +428,76 @@ def encode_screenshot_webp_b64(
         return ""
 
 
-def classify_error_kind(exc: BaseException) -> str:
-    """Classify an exception into a normalized adapter error_kind string."""
-    if isinstance(exc, TimeoutError):
-        return "timeout"
+_URL_RE = re.compile(r'"(?:https?://(?:\\[^\s]|[^\s\\"<>]|"(?![:,}\]\s]))+)"|https?://[^\s<>]+', re.IGNORECASE)
+_CHROME_PROXY_ERROR_CODES = frozenset({
+    "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_PROXY_CONNECTION_FAILED",
+    "ERR_SOCKS_CONNECTION_FAILED",
+})
+_CHROME_ERROR_CODE_DIV_RE = re.compile(
+    r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\berror-code\b[^"']*["'][^>]*>\s*(ERR_[A-Z0-9_]+)\s*</div>""",
+    re.IGNORECASE,
+)
+_CHROME_ANY_ERROR_CODE_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./"'-])(ERR_[A-Z0-9_]+)(?![A-Za-z0-9_./"'-])""",
+    re.IGNORECASE,
+)
+_EXPLICIT_PROXY_ERROR_TOKENS = (
+    "err_tunnel_connection_failed",
+    "err_proxy_connection_failed",
+    "err_socks_connection_failed",
+    "connect tunnel failed",
+    "tunnel connection failed",
+    "proxyconnect",
+    "geoiperror",
+    "geotimezoneerror",
+    "egress ip through the proxy",
+    "proxy's region",
+    "proxy\u2019s region",
+)
+
+
+def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) -> str:
+    """Return lowercased primary diagnostic text without Playwright call logs (and optionally URLs)."""
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
-    combined = f"{name} {msg}"
-    if "timeout" in combined or "timed out" in combined:
+    if "\ncall log:" in msg:
+        msg = msg.split("\ncall log:", 1)[0]
+    if strip_urls:
+        msg = _URL_RE.sub("", msg)
+    return f"{name} {msg}"
+
+
+def _detect_chrome_proxy_error_code(final_url: str, visible_text: str, html_text: str = "") -> str:
+    """Detect Chromium's built-in chrome-error:// proxy/tunnel failure page."""
+    if not (final_url or "").strip().lower().startswith("chrome-error://"):
+        return ""
+    if html_text:
+        div_matches = _CHROME_ERROR_CODE_DIV_RE.findall(html_text)
+        if div_matches:
+            code = div_matches[-1].upper()
+            return code if code in _CHROME_PROXY_ERROR_CODES else ""
+    stripped = _URL_RE.sub("", visible_text or "")
+    matches = _CHROME_ANY_ERROR_CODE_RE.findall(stripped)
+    if not matches:
+        return ""
+    last_code = matches[-1].upper()
+    return last_code if last_code in _CHROME_PROXY_ERROR_CODES else ""
+
+
+def classify_error_kind(exc: BaseException) -> str:
+    """Classify an exception into a normalized adapter error_kind string."""
+    primary_no_urls = _extract_diagnostic_text(exc, strip_urls=True)
+    if any(token in primary_no_urls for token in _EXPLICIT_PROXY_ERROR_TOKENS):
+        return "proxy_error"
+    if isinstance(exc, TimeoutError):
         return "timeout"
-    if "proxy" in combined or "407" in combined or "tunnel connection failed" in combined:
+    if "timeout" in primary_no_urls or "timed out" in primary_no_urls:
+        return "timeout"
+    if "proxy" in primary_no_urls or "407" in primary_no_urls or "tunnel" in primary_no_urls:
         return "proxy_error"
     if any(
-        token in combined
+        token in primary_no_urls
         for token in (
             "connection",
             "dns",
@@ -456,7 +513,7 @@ def classify_error_kind(exc: BaseException) -> str:
     ):
         return "network_error"
     if any(
-        token in combined
+        token in primary_no_urls
         for token in (
             "browser",
             "target closed",
@@ -469,6 +526,16 @@ def classify_error_kind(exc: BaseException) -> str:
         )
     ):
         return "browser_error"
+    # Fallback: if an uncategorized error references a proxy URL hostname (e.g. proxy.invalid),
+    # treat it as proxy_error without matching URL paths.
+    combined = _extract_diagnostic_text(exc, strip_urls=False)
+    for raw_url in _URL_RE.findall(combined):
+        try:
+            host = (urlparse(raw_url.strip('"')).hostname or "").lower()
+        except Exception:
+            host = ""
+        if "proxy" in host:
+            return "proxy_error"
     return "scrape_error"
 
 
@@ -631,10 +698,31 @@ def _build_scrape_response(
         headers_subset["content-type"] = content_type[:MAX_HEADER_VALUE_CHARS]
 
     final_url = scrub_proxy_credentials((res.final_url or req.url).strip(), req.proxy_url)
+    error_kind = res.error_kind
     error_message = scrub_proxy_credentials(res.error_message, req.proxy_url)
+    http_status = int(res.http_status)
+
+    if not error_kind and http_status != 407:
+        chrome_proxy_code = _detect_chrome_proxy_error_code(final_url, visible_text, res.html or "")
+        if chrome_proxy_code:
+            http_status = 0
+            title = ""
+            content_type = ""
+            body_bytes = 0
+            visible_text = ""
+            visible_text_chars = 0
+            headers_subset = {}
+            error_kind = "proxy_error"
+            error_message = f"chrome error page: net::{chrome_proxy_code}"
+            res = ScrapeResult(
+                http_status=0,
+                final_url=final_url,
+                error_kind=error_kind,
+                error_message=error_message,
+            )
 
     payload: dict[str, Any] = {
-        "http_status": int(res.http_status),
+        "http_status": http_status,
         "final_url": final_url,
         "title": title,
         "content_type": content_type,
@@ -646,7 +734,7 @@ def _build_scrape_response(
         "timing_ms": max(1, int(timing_ms)),
         "peak_memory_mb": peak_memory_mb,
         "memory_scope": memory_scope,
-        "error_kind": res.error_kind,
+        "error_kind": error_kind,
         "error_message": error_message,
     }
 
@@ -1023,6 +1111,9 @@ def parse_rendered_snapshot_payload(
     title = _WHITESPACE_RE.sub(" ", raw_title).strip()[:MAX_TITLE_CHARS] if isinstance(raw_title, str) else ""
     raw_url = data.get("url")
     url = raw_url.strip() if isinstance(raw_url, str) else ""
+    # Never trust a page-evaluated chrome-error:// URL; only browser-protocol metadata may assert it.
+    if url.lower().startswith("chrome-error://"):
+        url = ""
     return {
         "html": html_text,
         "inner_text": inner_text,
@@ -1031,6 +1122,148 @@ def parse_rendered_snapshot_payload(
         "title": title,
         "url": url,
     }
+
+
+def init_cdp_nav_state(main_frame_id: str = "") -> dict[str, Any]:
+    """Create a main-frame CDP navigation state dictionary shared by CDP adapters."""
+    return {
+        "status": 0,
+        "headers": {},
+        "url": "",
+        "main_frame_id": str(main_frame_id or ""),
+        "nav_seq": 0,
+        "response_loader_id": "",
+        "doc_responses_by_loader": {},
+        "doc_responses_by_url": {},
+        "frame_navigated_seen": False,
+    }
+
+
+def record_cdp_document_response(
+    state: dict[str, Any],
+    *,
+    status: int,
+    headers: Mapping[str, Any] | None,
+    url: str,
+    loader_id: str = "",
+    frame_id: str = "",
+) -> bool:
+    """Record a main-frame Document Network.responseReceived event."""
+    fid = str(frame_id or "")
+    main_fid = str(state.get("main_frame_id") or "")
+    if main_fid:
+        if fid and fid != main_fid:
+            return False
+    elif fid:
+        state["main_frame_id"] = fid
+    if status <= 0:
+        return False
+    hdrs = dict(headers) if isinstance(headers, Mapping) else {}
+    lid = str(loader_id or "").strip()
+    resp_url = str(url or "").strip()
+    state["status"] = int(status)
+    state["headers"] = hdrs
+    state["response_loader_id"] = lid
+    if resp_url:
+        state["url"] = resp_url
+        state.setdefault("doc_responses_by_url", {})[resp_url] = (int(status), dict(hdrs))
+    if lid:
+        state.setdefault("doc_responses_by_loader", {})[lid] = (int(status), dict(hdrs))
+    state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+    return True
+
+
+def record_cdp_frame_navigated(
+    state: dict[str, Any],
+    *,
+    url: str,
+    loader_id: str = "",
+    frame_id: str = "",
+    parent_id: str = "",
+    nav_type: str = "",
+) -> bool:
+    """Record a main-frame Page.frameNavigated event (including chrome-error:// and BFCache)."""
+    if str(parent_id or ""):
+        return False
+    fid = str(frame_id or "")
+    main_fid = str(state.get("main_frame_id") or "")
+    if fid and not main_fid:
+        state["main_frame_id"] = fid
+        main_fid = fid
+    if main_fid and fid and fid != main_fid:
+        return False
+
+    state["frame_navigated_seen"] = True
+    nav_url = str(url or "").strip()
+    lid = str(loader_id or "").strip()
+    cur_url = str(state.get("url") or "")
+    was_chrome_error = cur_url.lower().startswith("chrome-error://")
+    if nav_url.lower().startswith("chrome-error://"):
+        state["url"] = nav_url
+        state["status"] = 0
+        state["headers"] = {}
+        state["response_loader_id"] = lid
+        state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+        return True
+    if nav_url and (nav_url != "about:blank" or was_chrome_error):
+        changed = nav_url != cur_url
+        state["url"] = nav_url
+        is_bfcache = str(nav_type or "") == "BackForwardCacheRestore"
+        cur_loader = str(state.get("response_loader_id") or "")
+        loader_changed = bool(lid and lid != cur_loader)
+        if is_bfcache or was_chrome_error or loader_changed:
+            by_loader = state.setdefault("doc_responses_by_loader", {})
+            by_url = state.setdefault("doc_responses_by_url", {})
+            cached = by_loader.get(lid) if lid else None
+            if cached is None and not lid:
+                cached = by_url.get(nav_url)
+            if cached is not None:
+                state["status"] = int(cached[0])
+                state["headers"] = dict(cached[1])
+                state["response_loader_id"] = lid
+            elif is_bfcache or loader_changed:
+                state["status"] = 0
+                state["headers"] = {}
+                state["response_loader_id"] = lid
+        if changed or was_chrome_error or is_bfcache or loader_changed:
+            state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+        return True
+    return False
+
+
+def record_cdp_same_document_nav(
+    state: dict[str, Any],
+    *,
+    url: str,
+    frame_id: str = "",
+) -> bool:
+    """Record a main-frame Page.navigatedWithinDocument event."""
+    fid = str(frame_id or "")
+    main_fid = str(state.get("main_frame_id") or "")
+    if main_fid and fid and fid != main_fid:
+        return False
+    nav_url = str(url or "").strip()
+    if not nav_url or nav_url == "about:blank" or nav_url.lower().startswith("chrome-error://"):
+        return False
+    if nav_url != str(state.get("url") or ""):
+        state["url"] = nav_url
+        status = int(state.get("status") or 0)
+        if status > 0:
+            state.setdefault("doc_responses_by_url", {})[nav_url] = (status, dict(state.get("headers") or {}))
+        state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+        return True
+    return False
+
+
+def select_cdp_final_url(cdp_url: str, cur_url: str, req_url: str) -> str:
+    """Select authoritative final_url giving trusted browser-protocol chrome-error:// precedence."""
+    trusted = str(cdp_url or "").strip()
+    evaluated = str(cur_url or "").strip()
+    if trusted.lower().startswith("chrome-error://"):
+        return trusted
+    if evaluated and evaluated != "about:blank" and not evaluated.lower().startswith("chrome-error://"):
+        return evaluated
+    return trusted or req_url
 
 
 def is_navigation_in_flight_error(exc: BaseException) -> bool:
@@ -1681,10 +1914,18 @@ def read_rendered_snapshot_sync(
                                 html_val = fallback_html
                     if not html_val and fallback_html:
                         html_val = fallback_html
-                    url_val = parsed["url"] or _read_page_url_safe(page)
+                    trusted_url = _read_page_url_safe(page)
+                    parsed_url = parsed["url"]
+                    if trusted_url.lower().startswith("chrome-error://"):
+                        url_val = trusted_url
+                    elif parsed_url and not parsed_url.lower().startswith("chrome-error://"):
+                        url_val = parsed_url
+                    else:
+                        url_val = trusted_url
                     return {
                         "html": html_val,
                         "inner_text": parsed["inner_text"],
+                        "inner_text_len": parsed["inner_text_len"],
                         "has_inner_text": parsed["has_inner_text"],
                         "title": parsed["title"],
                         "url": url_val,
@@ -1749,6 +1990,7 @@ def read_rendered_snapshot_sync(
     return {
         "html": html_text,
         "inner_text": "",
+        "inner_text_len": 0,
         "has_inner_text": False,
         "title": _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS],
         "url": _read_page_url_safe(page),
@@ -1797,10 +2039,18 @@ async def read_rendered_snapshot_async(
                                 html_val = fallback_html
                     if not html_val and fallback_html:
                         html_val = fallback_html
-                    url_val = parsed["url"] or _read_page_url_safe(page)
+                    trusted_url = _read_page_url_safe(page)
+                    parsed_url = parsed["url"]
+                    if trusted_url.lower().startswith("chrome-error://"):
+                        url_val = trusted_url
+                    elif parsed_url and not parsed_url.lower().startswith("chrome-error://"):
+                        url_val = parsed_url
+                    else:
+                        url_val = trusted_url
                     return {
                         "html": html_val,
                         "inner_text": parsed["inner_text"],
+                        "inner_text_len": parsed["inner_text_len"],
                         "has_inner_text": parsed["has_inner_text"],
                         "title": parsed["title"],
                         "url": url_val,
@@ -1853,6 +2103,7 @@ async def read_rendered_snapshot_async(
     return {
         "html": html_text,
         "inner_text": "",
+        "inner_text_len": 0,
         "has_inner_text": False,
         "title": _WHITESPACE_RE.sub(" ", title).strip()[:MAX_TITLE_CHARS],
         "url": _read_page_url_safe(page),

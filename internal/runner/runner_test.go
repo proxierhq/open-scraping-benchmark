@@ -2791,6 +2791,33 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		want bool
 	}{
 		{name: "transient tunnel connect failure", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "tunnel connect failed: 502 Bad Gateway"}, want: true},
+		{name: "transient geoip proxy discovery timeout", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "TimeoutError: GeoipError: geoip: could not resolve the proxy's region"}, want: true},
+		{name: "transient geotimezone egress discovery timeout", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "TimeoutError: GeoTimezoneError: could not discover the egress IP through the proxy"}, want: true},
+		{name: "CONNECT tunnel policy denial 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "ConnectionError: Failed to perform, curl: (7) CONNECT tunnel failed, response 403"}, want: false},
+		{name: "CONNECT tunnel policy denial response colon 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response: 403"}, want: false},
+		{name: "CONNECT tunnel policy denial response:403 no space", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response:403"}, want: false},
+		{name: "CONNECT tunnel policy denial trailing period 403.", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response 403."}, want: false},
+		{name: "CONNECT tunnel policy denial response 403 colon Forbidden", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response 403: Forbidden"}, want: false},
+		{name: "CONNECT tunnel policy denial compact response 403:Forbidden", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response 403:Forbidden"}, want: false},
+		{name: "CONNECT tunnel policy denial response:403: Access Denied", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response:403: Access Denied"}, want: false},
+		{name: "CONNECT tunnel policy denial response:403: Policy Denied", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "response:403: Policy Denied"}, want: false},
+		{name: "CONNECT tunnel policy denial response:403: Connection refused by policy", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response:403: Connection refused by policy"}, want: false},
+		{name: "CONNECT tunnel policy denial HTTP/2.0 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed: received HTTP/2.0 403"}, want: false},
+		{name: "http.client tunnel connection failed 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Tunnel connection failed: 403"}, want: false},
+		{name: "transient 502 with 403 inside port number", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp 10.0.0.1:14032: 502 Bad Gateway"}, want: true},
+		{name: "transient DNS error with 403proxy inside hostname", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp: dial tcp: lookup p403proxy.example on 127.0.0.11:53: server misbehaving"}, want: true},
+		{name: "transient connection refused with 403 IPv6 segment", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp: dial tcp [2001:db8:403::1]:8080: connect: connection refused"}, want: true},
+		{name: "transient connection refused with host named status on port 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp: dial tcp status:403: connect: connection refused"}, want: true},
+		{name: "transient timeout with proxy hostname ending in status:403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxy connection timeout at proxy-status:403"}, want: true},
+		{name: "call-log URL containing tunnel error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal\nCall log:\n  - navigating to \"https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED\""}, want: false},
+		{name: "apostrophe URL containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal at https://docs.example.com/guide's/ERR_TUNNEL_CONNECTION_FAILED"}, want: false},
+		{name: "quoted path URL containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: `Error: custom policy refusal at https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED"`}, want: false},
+		{name: "quoted label colon URL containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: `Error: custom policy refusal at https://docs.example.com/"label":ERR_TUNNEL_CONNECTION_FAILED`}, want: false},
+		{name: "escaped quote colon inside quoted URL does not trigger retry", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: `Error: custom policy refusal for "https://docs.example.com/?ref=\"label\":ERR_TUNNEL_CONNECTION_FAILED"`}, want: false},
+		{name: "quoted URL followed by compact colon diagnostic still retries", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: `ProxyError: "https://example.com/":net::ERR_TUNNEL_CONNECTION_FAILED`}, want: true},
+		{name: "URL-only proxy error message does not default to retry", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "https://docs.example.com/reference"}, want: false},
+		{name: "unicode URL path containing proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Error: custom policy refusal at https://docs.example.com/à/ERR_TUNNEL_CONNECTION_FAILED"}, want: false},
+		{name: "em space separating URL from real proxy error code", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "https://docs.example.com/\u2003ERR_TUNNEL_CONNECTION_FAILED"}, want: true},
 		{name: "HTTP 407 auth failure", resp: adapter.ScrapeResponse{HTTPStatus: 407, ErrorKind: "proxy_error", ErrorMessage: "407 Proxy Authentication Required"}, want: false},
 		{name: "proxy_auth error kind", resp: adapter.ScrapeResponse{ErrorKind: "proxy_auth", ErrorMessage: "proxy credentials rejected"}, want: false},
 		{name: "invalid proxy_url config", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "unsupported proxy_url scheme: ftp"}, want: false},
@@ -2803,4 +2830,112 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 			t.Errorf("isRetryableProxyError(%s) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
+	t.Run("normalizes chrome-error:// ERR_TUNNEL and ERR_PROXY error pages", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			text   string
+			code   string
+		}{
+			{
+				name:   "ERR_TUNNEL_CONNECTION_FAILED",
+				status: 0,
+				text:   "This site can\u2019t be reached The webpage at https://dest.example.net/listing might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
+				code:   "ERR_TUNNEL_CONNECTION_FAILED",
+			},
+			{
+				name:   "ERR_PROXY_CONNECTION_FAILED with stale HTTP 200",
+				status: 200,
+				text:   "No internet There is something wrong with the proxy server, or the address is incorrect. ERR_PROXY_CONNECTION_FAILED",
+				code:   "ERR_PROXY_CONNECTION_FAILED",
+			},
+			{
+				name:   "ERR_TUNNEL_CONNECTION_FAILED after 1200-char reflected URL path",
+				status: 0,
+				text:   "This site can't be reached. The webpage at https://dest.example.net/" + strings.Repeat("a", 1200) + " might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
+				code:   "ERR_TUNNEL_CONNECTION_FAILED",
+			},
+		} {
+			chromeErr := adapter.ScrapeResponse{
+				HTTPStatus:            tc.status,
+				FinalURL:              "chrome-error://chromewebdata/",
+				Title:                 "dest.example.net",
+				ContentType:           "text/html",
+				BodyBytes:             252190,
+				VisibleTextSample:     tc.text,
+				VisibleTextChars:      len(tc.text),
+				VisibleTextIsRendered: true,
+			}
+			normalizeChromeProxyErrorResponse(&chromeErr)
+			if chromeErr.ErrorKind != "proxy_error" || !strings.Contains(chromeErr.ErrorMessage, tc.code) {
+				t.Fatalf("%s: got (%q, %q), want proxy_error with %s", tc.name, chromeErr.ErrorKind, chromeErr.ErrorMessage, tc.code)
+			}
+			if chromeErr.HTTPStatus != 0 || chromeErr.BodyBytes != 0 || chromeErr.VisibleTextSample != "" {
+				t.Fatalf("%s: stale payload not cleared: status=%d bytes=%d text=%q", tc.name, chromeErr.HTTPStatus, chromeErr.BodyBytes, chromeErr.VisibleTextSample)
+			}
+			if !isRetryableProxyError(&chromeErr) {
+				t.Fatalf("%s: normalized chrome proxy error must be retryable", tc.name)
+			}
+		}
+	})
+
+	t.Run("non-proxy chrome-error:// page reflecting proxy code inside failed destination URL is NOT rewritten", func(t *testing.T) {
+		for _, sample := range []string{
+			"This site can't be reached. The webpage at https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. ERR_ADDRESS_UNREACHABLE",
+			`This site can't be reached. The webpage at https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. ERR_ADDRESS_UNREACHABLE`,
+		} {
+			resp := adapter.ScrapeResponse{
+				HTTPStatus:            0,
+				FinalURL:              "chrome-error://chromewebdata/",
+				Title:                 "docs.example.com",
+				ContentType:           "text/html",
+				BodyBytes:             1800,
+				VisibleTextSample:     sample,
+				VisibleTextChars:      len(sample),
+				VisibleTextIsRendered: true,
+			}
+			normalizeChromeProxyErrorResponse(&resp)
+			if resp.ErrorKind != "" {
+				t.Fatalf("non-proxy chrome-error:// with reflected URL was rewritten as %q (%q)", resp.ErrorKind, resp.ErrorMessage)
+			}
+		}
+	})
+
+	t.Run("short HTTPS troubleshooting article quoting chrome error copy is NOT erased even when HTTP status is 0", func(t *testing.T) {
+		for _, status := range []int{0, 200} {
+			shortArticle := adapter.ScrapeResponse{
+				HTTPStatus:            status,
+				FinalURL:              "https://docs.example.org/troubleshooting/chrome-errors",
+				Title:                 "Fixing Chrome Proxy Errors",
+				ContentType:           "text/html",
+				BodyBytes:             4200,
+				VisibleTextSample:     "This site can't be reached The webpage at https://example.com might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED means your proxy closed CONNECT.",
+				VisibleTextChars:      150,
+				VisibleTextIsRendered: true,
+			}
+			normalizeChromeProxyErrorResponse(&shortArticle)
+			if shortArticle.ErrorKind != "" || shortArticle.HTTPStatus != status || shortArticle.BodyBytes != 4200 {
+				t.Fatalf("status=%d short article was erroneously erased: error_kind=%q status=%d bytes=%d", status, shortArticle.ErrorKind, shortArticle.HTTPStatus, shortArticle.BodyBytes)
+			}
+		}
+	})
+
+	t.Run("HTTP 407 and server 403 error pages are never rewritten as chrome proxy errors", func(t *testing.T) {
+		for _, code := range []int{403, 407} {
+			resp := adapter.ScrapeResponse{
+				HTTPStatus:        code,
+				FinalURL:          "https://dest.example.net/",
+				Title:             "dest.example.net",
+				VisibleTextSample: "This site can't be reached The webpage at https://dest.example.net/ might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
+				VisibleTextChars:  130,
+			}
+			normalizeChromeProxyErrorResponse(&resp)
+			if resp.ErrorKind != "" || resp.HTTPStatus != code {
+				t.Fatalf("HTTP %d should not be normalized, got error_kind=%q status=%d", code, resp.ErrorKind, resp.HTTPStatus)
+			}
+		}
+	})
 }

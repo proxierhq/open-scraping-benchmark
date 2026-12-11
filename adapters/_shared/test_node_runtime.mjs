@@ -6,6 +6,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import {
+  classifyErrorKind,
   createAdapterServer,
   encodeScreenshotWebpB64,
   extractHtmlMetadata,
@@ -1539,6 +1540,178 @@ test("visible_text_chars counts Unicode code points (not UTF-16 code units) and 
     }).then((r) => r.json());
     assert.equal(r2.visible_text_chars, 1000);
     assert.equal(r2.visible_text_is_rendered, false);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test("classifyErrorKind classifies explicit proxy tunnel failures without matching call-log URLs", () => {
+  assert.equal(
+    classifyErrorKind(new Error("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://example.com")),
+    "proxy_error"
+  );
+  assert.equal(
+    classifyErrorKind(new Error("CONNECT tunnel failed, response 502 (timeout waiting for tunnel)")),
+    "proxy_error"
+  );
+  assert.equal(
+    classifyErrorKind(new Error("Navigation timed out after 60000ms")),
+    "timeout"
+  );
+  assert.equal(
+    classifyErrorKind(
+      new Error(
+        'Page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED", waiting until "load"'
+      )
+    ),
+    "timeout"
+  );
+  for (const pathUrl of [
+    "https://docs.example.com/errors/ERR_TUNNEL_CONNECTION_FAILED",
+    "https://docs.example.com/errors/ERR_PROXY_CONNECTION_FAILED",
+    "https://docs.example.com/(draft)/ERR_PROXY_CONNECTION_FAILED",
+    "https://docs.example.com/(draft)/ERR_TUNNEL_CONNECTION_FAILED",
+    "https://docs.example.com/guide's/ERR_PROXY_CONNECTION_FAILED",
+    'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED"',
+    'https://docs.example.com/"label":ERR_TUNNEL_CONNECTION_FAILED',
+  ]) {
+    assert.equal(
+      classifyErrorKind(
+        new Error(`Page.goto: net::ERR_NAME_NOT_RESOLVED at ${pathUrl}`)
+      ),
+      "network_error"
+    );
+  }
+  assert.equal(
+    classifyErrorKind(
+      new Error('ProxyError: "https://example.com/":net::ERR_TUNNEL_CONNECTION_FAILED')
+    ),
+    "proxy_error"
+  );
+  assert.equal(
+    classifyErrorKind(
+      new Error('DNS resolution failed for "https://docs.example.com/?ref=\\"label\\":ERR_TUNNEL_CONNECTION_FAILED"')
+    ),
+    "network_error"
+  );
+});
+
+test("readRenderedSnapshot uses trusted page.url for chrome-error:// and ignores spoofed page-JS URLs", async () => {
+  const { readRenderedSnapshot } = await import("./node_runtime.mjs");
+  const trustedErrSnap = await readRenderedSnapshot({
+    url: () => "chrome-error://chromewebdata/",
+    evaluate: async () => ({
+      html: "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+      innerText: "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
+      innerTextLen: 54,
+      title: "dest.example.net",
+      url: "https://dest.example.net/",
+    }),
+  });
+  assert.equal(trustedErrSnap.url, "chrome-error://chromewebdata/");
+
+  const spoofedSnap = await readRenderedSnapshot({
+    url: () => "https://docs.example.com/chrome-errors",
+    evaluate: async () => ({
+      html: "<html><body>ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+      innerText: "Docs ERR_TUNNEL_CONNECTION_FAILED",
+      innerTextLen: 33,
+      title: "Docs",
+      url: "chrome-error://chromewebdata/",
+    }),
+  });
+  assert.equal(spoofedSnap.url, "https://docs.example.com/chrome-errors");
+});
+
+test("buildScrapeResponse normalizes chrome-error:// proxy pages without erasing ordinary HTTP pages", async () => {
+  const neterrorHtml =
+    '<html><head><title>dest.example.net</title></head><body id="t" class="neterror"><div id="main-frame-error"><p>There is something wrong with the proxy server.</p><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>';
+  const srv = createAdapterServer({
+    adapterSlug: "test-chrome-neterror",
+    supportsScreenshots: false,
+    scrapeFn: async (req) => {
+      if (req.url.includes("chrome-error-page")) {
+        return {
+          http_status: 200,
+          final_url: "chrome-error://chromewebdata/",
+          html: neterrorHtml,
+        };
+      }
+      if (req.url.includes("non-proxy-chrome-error-quoted")) {
+        return {
+          http_status: 0,
+          final_url: "chrome-error://chromewebdata/",
+          html:
+            '<html><head><title>docs.example.com</title></head>' +
+            '<body>This site can\'t be reached. The webpage at ' +
+            'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. ' +
+            '<div class="error-code">ERR_ADDRESS_UNREACHABLE</div></body></html>',
+        };
+      }
+      if (req.url.includes("non-proxy-chrome-error")) {
+        return {
+          http_status: 0,
+          final_url: "chrome-error://chromewebdata/",
+          html:
+            '<html><head><title>docs.example.com</title></head>' +
+            '<body>This site can\'t be reached. The webpage at ' +
+            'https://docs.example.com/"ERR_TUNNEL_CONNECTION_FAILED" might be temporarily down. ' +
+            "ERR_ADDRESS_UNREACHABLE</body></html>",
+        };
+      }
+      if (req.url.includes("textarea-self-close")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: `<html><head><title>Docs</title></head><body><textarea/>${neterrorHtml}</body></html>`,
+        };
+      }
+      if (req.url.includes("template-noscript")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: `<html><head><title>Docs</title></head><body><template><noscript></template></noscript></template>${neterrorHtml}</body></html>`,
+        };
+      }
+      return {
+        http_status: 200,
+        final_url: req.url,
+        html: neterrorHtml,
+      };
+    },
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = srv.address();
+    const rErr = await fetch(`http://127.0.0.1:${port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/chrome-error-page", timeout_ms: 5000 }),
+    }).then((r) => r.json());
+    assert.equal(rErr.error_kind, "proxy_error");
+    assert.match(rErr.error_message, /ERR_PROXY_CONNECTION_FAILED/);
+    assert.equal(rErr.http_status, 0);
+    assert.equal(rErr.visible_text_sample, "");
+
+    for (const nonProxyPath of ["non-proxy-chrome-error", "non-proxy-chrome-error-quoted"]) {
+      const rNonProxy = await fetch(`http://127.0.0.1:${port}/scrape`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: `https://example.com/${nonProxyPath}`, timeout_ms: 5000 }),
+      }).then((r) => r.json());
+      assert.equal(rNonProxy.error_kind, "", nonProxyPath);
+    }
+
+    for (const pathSuffix of ["docs", "textarea-self-close", "template-noscript"]) {
+      const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: `https://example.com/${pathSuffix}`, timeout_ms: 5000 }),
+      }).then((r) => r.json());
+      assert.equal(rDoc.error_kind, "");
+      assert.equal(rDoc.http_status, 200);
+      assert.match(rDoc.visible_text_sample, /ERR_PROXY_CONNECTION_FAILED/);
+    }
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
