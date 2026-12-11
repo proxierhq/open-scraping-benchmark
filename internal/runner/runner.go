@@ -941,9 +941,13 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	default:
 		return false
 	}
-	msg := extractDiagnosticMessage(resp.ErrorMessage)
-	if msg == "" {
+	rawMsg := strings.TrimSpace(resp.ErrorMessage)
+	if rawMsg == "" {
 		return true
+	}
+	msg := extractDiagnosticMessage(rawMsg)
+	if msg == "" {
+		return false
 	}
 	if isExplicitHTTP403ProxyDenial(msg) {
 		return false
@@ -1136,18 +1140,19 @@ func extractDiagnosticMessage(raw string) string {
 	b.Grow(len(lower))
 	for i := 0; i < len(lower); {
 		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
+			quoted := i > 0 && lower[i-1] == '"'
 			j := i
 			for j < len(lower) {
 				r, size := utf8.DecodeRuneInString(lower[j:])
 				if unicode.IsSpace(r) || r == '<' || r == '>' {
 					break
 				}
-				if r == '"' {
+				if quoted && r == '"' {
 					if j+size >= len(lower) {
 						break
 					}
 					next, _ := utf8.DecodeRuneInString(lower[j+size:])
-					if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' {
+					if unicode.IsSpace(next) || next == ',' || next == '}' || next == ']' {
 						break
 					}
 				}

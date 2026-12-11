@@ -428,7 +428,7 @@ def encode_screenshot_webp_b64(
         return ""
 
 
-_URL_RE = re.compile(r'https?://(?:[^\s"<>]|"(?![:,}\]\s]))+', re.IGNORECASE)
+_URL_RE = re.compile(r'"(?:https?://(?:[^\s"<>]|"(?![,}\]\s]))+)"|https?://[^\s<>]+', re.IGNORECASE)
 _CHROME_PROXY_ERROR_CODES = frozenset({
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -531,7 +531,7 @@ def classify_error_kind(exc: BaseException) -> str:
     combined = _extract_diagnostic_text(exc, strip_urls=False)
     for raw_url in _URL_RE.findall(combined):
         try:
-            host = (urlparse(raw_url).hostname or "").lower()
+            host = (urlparse(raw_url.strip('"')).hostname or "").lower()
         except Exception:
             host = ""
         if "proxy" in host:
