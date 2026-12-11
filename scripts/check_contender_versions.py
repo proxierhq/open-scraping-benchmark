@@ -297,7 +297,6 @@ _FULLTEXT_RESTRICTION_TOKENS = (
     "source-available",
     "source available",
     "additional restriction",
-    "additional terms",
     "commercial use",
     "no commercial",
     "except for commercial",
@@ -310,6 +309,26 @@ _FULLTEXT_RESTRICTION_TOKENS = (
     "commons clause",
     "functional source",
     "subject to the following additional",
+    "for profit is forbidden",
+    "for-profit is forbidden",
+)
+
+_CANONICAL_MIT_BODY = (
+    "permission is hereby granted, free of charge, to any person obtaining a copy "
+    "of this software and associated documentation files (the \"software\"), to deal "
+    "in the software without restriction, including without limitation the rights "
+    "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell "
+    "copies of the software, and to permit persons to whom the software is "
+    "furnished to do so, subject to the following conditions: "
+    "the above copyright notice and this permission notice shall be included in all "
+    "copies or substantial portions of the software. "
+    "the software is provided \"as is\", without warranty of any kind, express or "
+    "implied, including but not limited to the warranties of merchantability, "
+    "fitness for a particular purpose and noninfringement. in no event shall the "
+    "authors or copyright holders be liable for any claim, damages or other "
+    "liability, whether in an action of contract, tort or otherwise, arising from, "
+    "out of or in connection with the software or the use or other dealings in the "
+    "software."
 )
 
 
@@ -322,8 +341,21 @@ def _extract_license_from_full_text(text: str) -> str | None:
     lower_full = " ".join(stripped.lower().split())
 
     # Reject any license text that carries noncommercial, proprietary, or
-    # custom additional restriction terms anywhere in the body.
+    # custom restriction terms anywhere in the body.
     if any(tok in lower_full for tok in _FULLTEXT_RESTRICTION_TOKENS):
+        return None
+
+    # Canonical AGPL-3.0 / GPL-3.0 (check before generic multi-family check because
+    # AGPL-3.0 Section 13 explicitly references the GNU General Public License).
+    if "gnu affero general public license" in lower_head and "version 3" in lower_head:
+        if "gnu affero general public license" in lower_full and "everyone is permitted to copy and distribute verbatim copies" in lower_full:
+            return "AGPL-3.0"
+        if "version 3, 19 november 2007" in lower_head:
+            return "AGPL-3.0"
+        return None
+    if "gnu general public license" in lower_head and "version 3" in lower_head:
+        if "version 3, 29 june 2007" in lower_head or "everyone is permitted to copy and distribute verbatim copies" in lower_full:
+            return "GPL-3.0"
         return None
 
     # Reject multi-license / modified composite full texts so no secondary terms
@@ -338,10 +370,6 @@ def _extract_license_from_full_text(text: str) -> str | None:
         family_hits.append("BSD-3-Clause")
     elif "bsd 2-clause" in lower_full:
         family_hits.append("BSD-2-Clause")
-    if "gnu affero general public license" in lower_full and "version 3" in lower_full:
-        family_hits.append("AGPL-3.0")
-    elif "gnu general public license" in lower_full and "version 3" in lower_full:
-        family_hits.append("GPL-3.0")
     if "apache license" in lower_full and "version 2.0" in lower_full:
         family_hits.append("Apache-2.0")
     if "mozilla public license" in lower_full and "version 2.0" in lower_full:
@@ -351,14 +379,14 @@ def _extract_license_from_full_text(text: str) -> str | None:
 
     family = family_hits[0]
     if family == "MIT":
-        # Require canonical MIT permission + warranty body and bounded length so
-        # custom riders appended to MIT text are held for human review.
-        if (
-            "permission is hereby granted, free of charge" in lower_full
-            and "the software is provided" in lower_full
-            and "as is" in lower_full
-            and len(lower_full) <= 1800
-        ):
+        # Require an exact match to the canonical MIT license body (ignoring optional
+        # title/copyright header lines and minor punctuation/whitespace) so ANY
+        # custom rider or added sentence is held for human review.
+        perm_idx = lower_full.find("permission is hereby granted, free of charge")
+        if perm_idx == -1:
+            return None
+        body_norm = lower_full[perm_idx:].replace("“", '"').replace("”", '"').replace("’", "'")
+        if body_norm == _CANONICAL_MIT_BODY:
             return "MIT"
         return None
     if family == "BSD-3-Clause":
@@ -382,10 +410,6 @@ def _extract_license_from_full_text(text: str) -> str | None:
         return "Apache-2.0"
     if family == "MPL-2.0" and "mozilla public license" in lower_head and "version 2.0" in lower_head:
         return "MPL-2.0"
-    if family == "AGPL-3.0" and "gnu affero general public license" in lower_head:
-        return "AGPL-3.0"
-    if family == "GPL-3.0" and "gnu general public license" in lower_head:
-        return "GPL-3.0"
     return None
 
 
@@ -512,6 +536,17 @@ def _compare_marker_values(lhs: str, op: str, rhs: str, *, is_version: bool) -> 
     if op_norm == "not in":
         return lhs not in rhs
     if is_version:
+        if op_norm in ("==", "!=") and (rhs.strip().endswith(".*") or lhs.strip().endswith(".*")):
+            if rhs.strip().endswith(".*"):
+                prefix = _version_cmp_tuple(rhs.strip()[:-2])
+                target = _version_cmp_tuple(lhs)
+            else:
+                prefix = _version_cmp_tuple(lhs.strip()[:-2])
+                target = _version_cmp_tuple(rhs)
+            if prefix is not None and target is not None:
+                target_pad = target + (0,) * max(0, len(prefix) - len(target))
+                matched = target_pad[: len(prefix)] == prefix
+                return matched if op_norm == "==" else not matched
         lv = _version_cmp_tuple(lhs)
         rv = _version_cmp_tuple(rhs)
         if lv is not None and rv is not None:
@@ -740,7 +775,8 @@ def _resolve_github_license_html_url(
     for ref in refs:
         if ref and ref not in tried:
             tried.append(ref)
-    tried.append(None)  # default branch fallback if tag name differs
+    if not tried:
+        tried.append(None)
     for ref in tried:
         api_url = (
             f"https://api.github.com/repos/{repo}/license?ref={urllib.parse.quote(ref, safe='')}"
@@ -1352,7 +1388,8 @@ def _verify_candidate_license(
                     ),
                 )
             cur_info = cur_payload.get("info") if isinstance(cur_payload, dict) else None
-            if not isinstance(cur_info, dict):
+            cur_requires = cur_info.get("requires_dist") if isinstance(cur_info, dict) else None
+            if not isinstance(cur_info, dict) or (cur_requires is not None and not isinstance(cur_requires, list)):
                 return (
                     "unreadable",
                     LicenseHold(
@@ -1367,7 +1404,7 @@ def _verify_candidate_license(
                     ),
                 )
             for dep_name, dep_ver in extract_pypi_exact_deps(
-                cur_info.get("requires_dist"),
+                cur_requires,
                 active_extras=active_extras,
             ):
                 cur_exact_map[normalize_pypi_name(dep_name)] = dep_ver

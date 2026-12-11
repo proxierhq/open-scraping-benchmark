@@ -699,16 +699,70 @@ class TestVersionChecker(unittest.TestCase):
             self.assertEqual(res.license_holds[0].old_license, "unreadable")
 
     def test_modified_mit_full_text_license_with_noncommercial_rider_holds(self) -> None:
-        from scripts.check_contender_versions import extract_pypi_license
+        from scripts.check_contender_versions import _CANONICAL_MIT_BODY, extract_pypi_license
 
-        modified_mit = (
-            "MIT License\n\n"
-            "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-            "of this software, subject to the following additional restriction:\n"
-            "Noncommercial use only. Commercial use requires a paid license.\n"
-            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND.\n"
-        )
+        canonical_mit = f"MIT License\n\nCopyright (c) 2026 Example\n\n{_CANONICAL_MIT_BODY}"
+        self.assertEqual(extract_pypi_license({"license": canonical_mit}), "MIT")
+
+        modified_mit = canonical_mit + "\nUse for profit is forbidden.\n"
         self.assertIsNone(extract_pypi_license({"license": modified_mit}))
+
+        gpl3_canonical = (
+            "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n\n"
+            "Everyone is permitted to copy and distribute verbatim copies of this license document.\n"
+            "7. Additional Terms.\n"
+        )
+        self.assertEqual(extract_pypi_license({"license": gpl3_canonical}), "GPL-3.0")
+
+        agpl3_canonical = (
+            "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n\n"
+            "Everyone is permitted to copy and distribute verbatim copies of this license document.\n"
+            "7. Additional Terms.\n13. Remote Network Interaction; Use with the GNU General Public License.\n"
+        )
+        self.assertEqual(extract_pypi_license({"license": agpl3_canonical}), "AGPL-3.0")
+
+    def test_stdlib_marker_wildcard_and_malformed_current_requires_dist(self) -> None:
+        from scripts.check_contender_versions import _ADAPTER_MARKER_ENV, _eval_stdlib_marker
+
+        self.assertTrue(_eval_stdlib_marker('python_full_version == "3.12.*"', _ADAPTER_MARKER_ENV))
+        self.assertFalse(_eval_stdlib_marker('python_full_version == "3.11.*"', _ADAPTER_MARKER_ENV))
+
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
+            shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
+
+            def fake_fetch(url: str, _headers: dict[str, str] | None = None):
+                if url == "https://pypi.org/pypi/clearcote/json":
+                    return {"releases": {"0.74.0": [{"upload_time_iso_8601": "2026-12-08T00:00:00Z", "yanked": False}]}}
+                if url == "https://pypi.org/pypi/clearcote/0.74.0/json":
+                    return {
+                        "info": {
+                            "license_expression": "BSD-3-Clause",
+                            "requires_dist": ["helper==2.0"],
+                        }
+                    }
+                if url == "https://pypi.org/pypi/clearcote/0.73.0/json":
+                    return {
+                        "info": {
+                            "license_expression": "BSD-3-Clause",
+                            "requires_dist": "helper==1.0",  # malformed non-list
+                        }
+                    }
+                if url == "https://pypi.org/pypi/helper/2.0/json":
+                    return {"info": {"license_expression": "BSD-3-Clause"}}
+                if "pypi.org/" in url:
+                    return {"releases": {}}
+                if "registry.npmjs.org/" in url:
+                    return {"versions": {}, "time": {}}
+                if "crates.io/" in url:
+                    return {"versions": []}
+                return []
+
+            res = check_all_contenders(tmp_root, now=now, cooldown_hours=24, apply=False, fetch_json=fake_fetch)
+            self.assertEqual([b.slug for b in res.bumps], [])
+            self.assertEqual([h.slug for h in res.license_holds], ["clearcote"])
 
     def test_license_url_resolves_github_revision_or_falls_back_to_pypi_without_404_guess(self) -> None:
         from scripts.check_contender_versions import resolve_pypi_license_url
@@ -726,14 +780,17 @@ class TestVersionChecker(unittest.TestCase):
         )
         self.assertEqual(resolved, "https://github.com/scrapy/scrapy/blob/2.20.0/LICENSE")
 
-        def fake_fetch_missing(_url: str, _headers: dict[str, str] | None = None):
+        # When candidate refs 404, must NOT fall back to default branch license URL.
+        def fake_fetch_default_only(url: str, _headers: dict[str, str] | None = None):
+            if url == "https://api.github.com/repos/scrapy/scrapy/license":
+                return {"html_url": "https://github.com/scrapy/scrapy/blob/master/LICENSE"}
             raise ValueError("404")
 
         fallback = resolve_pypi_license_url(
             "Scrapy",
             "2.20.0",
             {"project_urls": {"Source": "https://github.com/scrapy/scrapy"}},
-            fetch_json=fake_fetch_missing,
+            fetch_json=fake_fetch_default_only,
         )
         self.assertEqual(fallback, "https://pypi.org/project/Scrapy/2.20.0/")
 
