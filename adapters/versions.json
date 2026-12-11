@@ -3,6 +3,7 @@
     "slug": "curl-cffi",
     "source": "pypi",
     "package": "curl-cffi",
+    "license": "MIT",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/curl-cffi/requirements.txt", "package": "curl-cffi" }
@@ -12,6 +13,7 @@
     "slug": "scrapy",
     "source": "pypi",
     "package": "Scrapy",
+    "license": "BSD-3-Clause",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/scrapy/requirements.txt", "package": "Scrapy" }
@@ -21,6 +23,7 @@
     "slug": "wreq",
     "source": "crates_io",
     "package": "wreq",
+    "license": "Apache-2.0",
     "frozen": false,
     "updates": [
       { "type": "cargo_toml_pin", "file": "adapters/wreq/Cargo.toml", "package": "wreq" }
@@ -30,6 +33,7 @@
     "slug": "playwright",
     "source": "npm",
     "package": "playwright",
+    "license": "Apache-2.0",
     "frozen": false,
     "updates": [
       { "type": "package_json_dep", "file": "adapters/playwright/package.json", "package": "playwright" },
@@ -40,6 +44,7 @@
     "slug": "patchright",
     "source": "pypi",
     "package": "patchright",
+    "license": "Apache-2.0",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/patchright/requirements.txt", "package": "patchright" }
@@ -49,6 +54,7 @@
     "slug": "camoufox",
     "source": "pypi",
     "package": "camoufox",
+    "license": "MIT",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/camoufox/requirements.txt", "package": "camoufox" }
@@ -58,6 +64,7 @@
     "slug": "scrapling",
     "source": "pypi",
     "package": "scrapling",
+    "license": "BSD-3-Clause",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/scrapling/requirements.txt", "package": "scrapling" }
@@ -67,6 +74,7 @@
     "slug": "crawlee-js",
     "source": "npm",
     "package": "crawlee",
+    "license": "Apache-2.0",
     "frozen": false,
     "updates": [
       { "type": "package_json_dep", "file": "adapters/crawlee-js/package.json", "package": "crawlee" }
@@ -76,6 +84,7 @@
     "slug": "botasaurus",
     "source": "pypi",
     "package": "botasaurus-driver",
+    "license": "MIT",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/botasaurus/requirements.txt", "package": "botasaurus-driver" }
@@ -85,6 +94,7 @@
     "slug": "crawl4ai",
     "source": "pypi",
     "package": "crawl4ai",
+    "license": "Apache-2.0",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/crawl4ai/requirements.txt", "package": "crawl4ai" }
@@ -94,6 +104,7 @@
     "slug": "shardbrowser",
     "source": "pypi",
     "package": "shardx",
+    "license": "MIT",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/shardbrowser/requirements.txt", "package": "shardx" }
@@ -103,6 +114,7 @@
     "slug": "clearcote",
     "source": "pypi",
     "package": "clearcote",
+    "license": "BSD-3-Clause",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/clearcote/requirements.txt", "package": "clearcote" }
@@ -112,6 +124,7 @@
     "slug": "invisible-playwright",
     "source": "pypi",
     "package": "invisible-playwright",
+    "license": "MIT AND Apache-2.0",
     "frozen": true,
     "frozen_version": "0.62.0",
     "frozen_reason": "Last MIT release; 0.63.1+ is PolyForm Noncommercial.",
@@ -124,6 +137,7 @@
     "source": "github_release",
     "repo": "lightpanda-io/browser",
     "tag_prefix": "",
+    "license": "AGPL-3.0",
     "frozen": false,
     "updates": [
       { "type": "dockerfile_arg", "file": "adapters/lightpanda/Dockerfile", "arg": "LIGHTPANDA_VERSION" }
@@ -134,6 +148,7 @@
     "source": "github_release",
     "repo": "h4ckf0r0day/obscura",
     "tag_prefix": "v",
+    "license": "Apache-2.0",
     "frozen": false,
     "updates": [
       { "type": "dockerfile_arg", "file": "adapters/obscura/Dockerfile", "arg": "OBSCURA_VERSION" }
@@ -145,6 +160,7 @@
     "channel": "Stable",
     "platform": "Linux",
     "download_platform": "linux64",
+    "license": "BSD-3-Clause",
     "frozen": false,
     "updates": [
       { "type": "dockerfile_arg", "file": "adapters/chrome-cdp/Dockerfile", "arg": "CHROMIUM_VERSION" }
@@ -155,6 +171,7 @@
     "source": "github_release",
     "repo": "firecrawl/firecrawl",
     "tag_prefix": "v",
+    "license": "AGPL-3.0",
     "frozen": false,
     "updates": [
       { "type": "compose_firecrawl_tag", "file": "compose.adapters.yaml" }
@@ -164,6 +181,7 @@
     "slug": "cloakbrowser",
     "source": "pypi",
     "package": "cloakbrowser",
+    "license": "MIT",
     "frozen": true,
     "frozen_version": "0.6.5",
     "frozen_reason": "Strictly pinned to 0.6.5 (last keyless release under CloakBrowser Binary License v1.3).",
@@ -175,6 +193,7 @@
     "slug": "seleniumbase",
     "source": "pypi",
     "package": "seleniumbase",
+    "license": "MIT",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/seleniumbase/requirements.txt", "package": "seleniumbase" }
@@ -184,6 +203,7 @@
     "slug": "zendriver",
     "source": "pypi",
     "package": "zendriver",
+    "license": "AGPL-3.0",
     "frozen": false,
     "updates": [
       { "type": "requirements_pin", "file": "adapters/zendriver/requirements.txt", "package": "zendriver" }

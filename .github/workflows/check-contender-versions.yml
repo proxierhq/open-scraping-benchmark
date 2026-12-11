@@ -13,6 +13,7 @@ concurrency:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   check-versions:
@@ -28,14 +29,16 @@ jobs:
       - name: Run version checker unit tests
         run: python3 -m unittest scripts/test_check_contender_versions.py
 
-      - name: Check upstream registries (>=24h release cooldown)
+      - name: Check upstream registries (>=24h release cooldown + license guard)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          rm -f /tmp/version-bump-summary.md /tmp/license-holds.md
           python3 scripts/check_contender_versions.py \
             --cooldown-hours 24 \
             --apply \
-            --summary-file /tmp/version-bump-summary.md
+            --summary-file /tmp/version-bump-summary.md \
+            --holds-file /tmp/license-holds.md
 
       - name: Check if Rust wreq manifest changed
         id: wreq_changed
@@ -95,4 +98,25 @@ jobs:
               --head "${BRANCH}" \
               --title "chore(adapters): update contender versions" \
               --body-file /tmp/version-bump-summary.md
+          fi
+
+      - name: Open or update license-hold issue if any contender was held
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -s /tmp/license-holds.md ]; then
+            echo "No license holds detected."
+            exit 0
+          fi
+
+          ISSUE_TITLE="chore(adapters): contender license change detected — decision needed"
+          EXISTING_ISSUE="$(gh issue list --state open --search "\"${ISSUE_TITLE}\" in:title" --json number,title --jq ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1)"
+          if [ -n "${EXISTING_ISSUE}" ]; then
+            gh issue edit "${EXISTING_ISSUE}" --body-file /tmp/license-holds.md
+            echo "Updated existing license-hold issue #${EXISTING_ISSUE}"
+          else
+            gh issue create \
+              --title "${ISSUE_TITLE}" \
+              --body-file /tmp/license-holds.md
           fi
