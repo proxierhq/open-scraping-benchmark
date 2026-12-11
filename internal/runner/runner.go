@@ -1111,31 +1111,19 @@ func extractDiagnosticMessage(raw string) string {
 }
 
 // detectChromeProxyErrorCode identifies Chromium's built-in proxy/tunnel error page
-// when an adapter returns it as a page body rather than raising a transport error.
-// To prevent erasing ordinary HTTP-200 troubleshooting articles, this helper only
-// matches browser-internal `chrome-error://` URLs OR HTTP status 0 (no server
-// response received) paired with Chromium neterror copy and an explicit proxy code.
+// when an adapter forwards a browser-internal `chrome-error://` URL rather than
+// raising a transport error. Requiring `chrome-error://` ensures ordinary HTTP/HTTPS
+// troubleshooting pages are never rewritten even when HTTP status is unavailable (0).
 func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
 	if resp == nil || strings.TrimSpace(resp.ErrorKind) != "" || resp.HTTPStatus == 407 {
 		return ""
 	}
 	lowerFinalURL := strings.ToLower(strings.TrimSpace(resp.FinalURL))
-	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, 1000)
-	effectiveRunes := utf8.RuneCountInString(sample)
-	if resp.VisibleTextChars > effectiveRunes {
-		effectiveRunes = resp.VisibleTextChars
-	}
-	lowerText := strings.ToLower(sample)
-	isChromeErrorURL := strings.HasPrefix(lowerFinalURL, "chrome-error://")
-	isChromeErrorNoHTTP := resp.HTTPStatus == 0 &&
-		effectiveRunes > 0 && effectiveRunes < 500 &&
-		(strings.Contains(lowerText, "this site can't be reached") ||
-			strings.Contains(lowerText, "this site can\u2019t be reached") ||
-			strings.Contains(lowerText, "there is something wrong with the proxy server") ||
-			strings.Contains(lowerText, "no internet"))
-	if !isChromeErrorURL && !isChromeErrorNoHTTP {
+	if !strings.HasPrefix(lowerFinalURL, "chrome-error://") {
 		return ""
 	}
+	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, 1000)
+	lowerText := strings.ToLower(sample)
 	for _, code := range []string{
 		"err_tunnel_connection_failed",
 		"err_proxy_connection_failed",

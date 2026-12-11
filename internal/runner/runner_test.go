@@ -2820,26 +2820,29 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 }
 
 func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
-	t.Run("normalizes HTTP 0 chrome ERR_TUNNEL and ERR_PROXY error pages", func(t *testing.T) {
+	t.Run("normalizes chrome-error:// ERR_TUNNEL and ERR_PROXY error pages", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			text string
-			code string
+			name   string
+			status int
+			text   string
+			code   string
 		}{
 			{
-				name: "ERR_TUNNEL_CONNECTION_FAILED",
-				text: "This site can\u2019t be reached The webpage at https://dest.example.net/listing might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
-				code: "ERR_TUNNEL_CONNECTION_FAILED",
+				name:   "ERR_TUNNEL_CONNECTION_FAILED",
+				status: 0,
+				text:   "This site can\u2019t be reached The webpage at https://dest.example.net/listing might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED",
+				code:   "ERR_TUNNEL_CONNECTION_FAILED",
 			},
 			{
-				name: "ERR_PROXY_CONNECTION_FAILED",
-				text: "No internet There is something wrong with the proxy server, or the address is incorrect. ERR_PROXY_CONNECTION_FAILED",
-				code: "ERR_PROXY_CONNECTION_FAILED",
+				name:   "ERR_PROXY_CONNECTION_FAILED with stale HTTP 200",
+				status: 200,
+				text:   "No internet There is something wrong with the proxy server, or the address is incorrect. ERR_PROXY_CONNECTION_FAILED",
+				code:   "ERR_PROXY_CONNECTION_FAILED",
 			},
 		} {
 			chromeErr := adapter.ScrapeResponse{
-				HTTPStatus:            0,
-				FinalURL:              "https://dest.example.net/listing",
+				HTTPStatus:            tc.status,
+				FinalURL:              "chrome-error://chromewebdata/",
 				Title:                 "dest.example.net",
 				ContentType:           "text/html",
 				BodyBytes:             252190,
@@ -2860,33 +2863,22 @@ func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
 		}
 	})
 
-	t.Run("normalizes chrome-error:// URL even if stale HTTP 200 status is attached", func(t *testing.T) {
-		chromeErr := adapter.ScrapeResponse{
-			HTTPStatus:        200,
-			FinalURL:          "chrome-error://chromewebdata/",
-			VisibleTextSample: "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
-			VisibleTextChars:  55,
-		}
-		normalizeChromeProxyErrorResponse(&chromeErr)
-		if chromeErr.ErrorKind != "proxy_error" || !strings.Contains(chromeErr.ErrorMessage, "ERR_TUNNEL_CONNECTION_FAILED") {
-			t.Fatalf("chrome-error:// got (%q, %q), want proxy_error", chromeErr.ErrorKind, chromeErr.ErrorMessage)
-		}
-	})
-
-	t.Run("short HTTP 200 troubleshooting article quoting chrome error copy is NOT erased", func(t *testing.T) {
-		shortArticle := adapter.ScrapeResponse{
-			HTTPStatus:            200,
-			FinalURL:              "https://docs.example.org/troubleshooting/chrome-errors",
-			Title:                 "Fixing Chrome Proxy Errors",
-			ContentType:           "text/html",
-			BodyBytes:             4200,
-			VisibleTextSample:     "This site can't be reached The webpage at https://example.com might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED means your proxy closed CONNECT.",
-			VisibleTextChars:      150,
-			VisibleTextIsRendered: true,
-		}
-		normalizeChromeProxyErrorResponse(&shortArticle)
-		if shortArticle.ErrorKind != "" || shortArticle.HTTPStatus != 200 || shortArticle.BodyBytes != 4200 {
-			t.Fatalf("short HTTP 200 article was erroneously erased: error_kind=%q status=%d bytes=%d", shortArticle.ErrorKind, shortArticle.HTTPStatus, shortArticle.BodyBytes)
+	t.Run("short HTTPS troubleshooting article quoting chrome error copy is NOT erased even when HTTP status is 0", func(t *testing.T) {
+		for _, status := range []int{0, 200} {
+			shortArticle := adapter.ScrapeResponse{
+				HTTPStatus:            status,
+				FinalURL:              "https://docs.example.org/troubleshooting/chrome-errors",
+				Title:                 "Fixing Chrome Proxy Errors",
+				ContentType:           "text/html",
+				BodyBytes:             4200,
+				VisibleTextSample:     "This site can't be reached The webpage at https://example.com might be temporarily down. ERR_TUNNEL_CONNECTION_FAILED means your proxy closed CONNECT.",
+				VisibleTextChars:      150,
+				VisibleTextIsRendered: true,
+			}
+			normalizeChromeProxyErrorResponse(&shortArticle)
+			if shortArticle.ErrorKind != "" || shortArticle.HTTPStatus != status || shortArticle.BodyBytes != 4200 {
+				t.Fatalf("status=%d short article was erroneously erased: error_kind=%q status=%d bytes=%d", status, shortArticle.ErrorKind, shortArticle.HTTPStatus, shortArticle.BodyBytes)
+			}
 		}
 	})
 

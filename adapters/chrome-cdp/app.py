@@ -176,7 +176,6 @@ class _CDPSession:
                         is_bfcache = nav_type == "BackForwardCacheRestore"
                         loader_changed = bool(
                             nav_loader_id
-                            and self._main_response_loader_id
                             and nav_loader_id != self._main_response_loader_id
                         )
                         if is_bfcache or was_chrome_error or loader_changed:
@@ -195,7 +194,7 @@ class _CDPSession:
                                 self.main_status = 0
                                 self.main_headers = {}
                                 self._main_response_loader_id = nav_loader_id
-                        if changed or was_chrome_error or is_bfcache:
+                        if changed or was_chrome_error or is_bfcache or loader_changed:
                             self.nav_seq += 1
         elif method == "Page.navigatedWithinDocument":
             frame_id = str(params.get("frameId") or "")

@@ -1352,6 +1352,21 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				body: baseBody,
 			},
 			{
+				name: "px captcha-prefixed editorial slug",
+				url:  "https://blog.example.org/px/captcha-accessibility",
+				body: baseBody,
+			},
+			{
+				name: "captcha.html-prefixed editorial slug",
+				url:  "https://blog.example.org/captcha.html-accessibility",
+				body: baseBody,
+			},
+			{
+				name: "query string mentioning /captcha/",
+				url:  "https://blog.example.org/accessible-forms?next=/captcha/",
+				body: baseBody,
+			},
+			{
 				name: "prose mentioning human verification",
 				url:  "https://blog.example.org/accessible-forms",
 				body: baseBody + " These practices make human verification more accessible.",

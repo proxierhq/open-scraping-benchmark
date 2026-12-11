@@ -3319,6 +3319,76 @@ if __name__ == "__main__":
         self.assertEqual(obs.main_status, 200)
         self.assertNotIn("cf-mitigated", obs.main_headers)
 
+        # Same-URL new loader commit must clear prior 403 metadata AND advance nav_seq so
+        # snapshot readers retry rather than pairing new DOM with stale 403 metadata.
+        for label, s in (("chrome-cdp", cdp_mod._CDPSession(_DummyWS())), ("obscura", _ObscuraCDPSession(_DummyWS()))):
+            s._handle_event(
+                {
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "type": "Document",
+                        "frameId": "main-1",
+                        "loaderId": "loader-a",
+                        "requestId": "loader-a",
+                        "response": {
+                            "status": 403,
+                            "url": "https://dest.example.net/same",
+                            "headers": {"cf-mitigated": "challenge"},
+                        },
+                    },
+                }
+            )
+            seq_before = s.nav_seq
+            s._handle_event(
+                {
+                    "method": "Page.frameNavigated",
+                    "params": {
+                        "frame": {
+                            "id": "main-1",
+                            "loaderId": "loader-b",
+                            "url": "https://dest.example.net/same",
+                        }
+                    },
+                }
+            )
+            self.assertEqual(s.main_status, 0, msg=label)
+            self.assertEqual(s.main_headers, {}, msg=label)
+            self.assertGreater(s.nav_seq, seq_before, msg=label)
+
+            # Loader-less 403 response followed by a known uncached loader commit must also
+            # clear stale 403 metadata and advance nav_seq.
+            s2 = cdp_mod._CDPSession(_DummyWS()) if label == "chrome-cdp" else _ObscuraCDPSession(_DummyWS())
+            s2._handle_event(
+                {
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "type": "Document",
+                        "frameId": "main-1",
+                        "response": {
+                            "status": 403,
+                            "url": "https://dest.example.net/prior",
+                            "headers": {"cf-mitigated": "challenge"},
+                        },
+                    },
+                }
+            )
+            seq_before_2 = s2.nav_seq
+            s2._handle_event(
+                {
+                    "method": "Page.frameNavigated",
+                    "params": {
+                        "frame": {
+                            "id": "main-1",
+                            "loaderId": "loader-next",
+                            "url": "https://dest.example.net/next",
+                        }
+                    },
+                }
+            )
+            self.assertEqual(s2.main_status, 0, msg=label)
+            self.assertEqual(s2.main_headers, {}, msg=label)
+            self.assertGreater(s2.nav_seq, seq_before_2, msg=label)
+
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (
             '<html><head><title>dest.example.net</title></head>'
