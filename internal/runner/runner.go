@@ -928,8 +928,8 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 	if resp == nil {
 		return false
 	}
-	// Never retry permanent proxy authentication (HTTP 407) or configuration failures.
-	if resp.HTTPStatus == 407 {
+	// Never retry permanent proxy authentication (HTTP 407) or policy denial (HTTP 403).
+	if resp.HTTPStatus == 407 || resp.HTTPStatus == 403 {
 		return false
 	}
 	kind := strings.ToLower(strings.TrimSpace(resp.ErrorKind))
@@ -1081,7 +1081,12 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 		afterIPv6Colon := isIPv6Continuation(end)
 		afterDotDigit := end+1 < len(s) && s[end] == '.' && isDigit(s[end+1])
 		if !beforeWordOrDot && !afterWord && !afterIPv6Colon && !afterDotDigit {
-			prefix := strings.TrimRight(s[:start], " \t")
+			parenWrapped := start > 0 && s[start-1] == '(' && end < len(s) && s[end] == ')'
+			prefixEnd := start
+			if parenWrapped {
+				prefixEnd = start - 1
+			}
+			prefix := strings.TrimRight(s[:prefixEnd], " \t")
 			suffix := strings.TrimLeft(s[end:], " \t:")
 			adjacentColonBefore := start > 0 && s[start-1] == ':'
 			for _, p := range []string{
@@ -1114,6 +1119,16 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 					}
 				}
 			}
+			if parenWrapped {
+				for _, p := range []string{"failed", "denied", "rejected", "blocked"} {
+					if strings.HasSuffix(prefix, p) {
+						prevIdx := len(prefix) - len(p) - 1
+						if prevIdx < 0 || !isIdentOrHostChar(prefix[prevIdx]) {
+							return true
+						}
+					}
+				}
+			}
 			// Require non-colon before 403 and separator after 403 for suffix-only matches
 			// like "403 forbidden" so hostnames (p403proxy.example) and host:403 never match.
 			hasSepAfter := end < len(s) && (s[end] == ' ' || s[end] == '\t' || s[end] == ':')
@@ -1143,27 +1158,44 @@ func extractDiagnosticMessage(raw string) string {
 	for i := 0; i < len(lower); {
 		if strings.HasPrefix(lower[i:], "http://") || strings.HasPrefix(lower[i:], "https://") {
 			quoted := i > 0 && lower[i-1] == '"'
+			if quoted {
+				j := i
+				closedAt := -1
+				for j < len(lower) {
+					r, size := utf8.DecodeRuneInString(lower[j:])
+					if r == '\n' || r == '\r' || r == '<' || r == '>' {
+						break
+					}
+					if r == '\\' && j+size < len(lower) {
+						nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
+						if nextR != '\n' && nextR != '\r' {
+							j += size + nextSize
+							continue
+						}
+					}
+					if r == '"' {
+						if j+size >= len(lower) {
+							closedAt = j
+							break
+						}
+						next, _ := utf8.DecodeRuneInString(lower[j+size:])
+						if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' || next == ')' {
+							closedAt = j
+							break
+						}
+					}
+					j += size
+				}
+				if closedAt != -1 {
+					i = closedAt
+					continue
+				}
+			}
 			j := i
 			for j < len(lower) {
 				r, size := utf8.DecodeRuneInString(lower[j:])
 				if unicode.IsSpace(r) || r == '<' || r == '>' {
 					break
-				}
-				if quoted && r == '\\' && j+size < len(lower) {
-					nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
-					if !unicode.IsSpace(nextR) {
-						j += size + nextSize
-						continue
-					}
-				}
-				if quoted && r == '"' {
-					if j+size >= len(lower) {
-						break
-					}
-					next, _ := utf8.DecodeRuneInString(lower[j+size:])
-					if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' {
-						break
-					}
 				}
 				j += size
 			}

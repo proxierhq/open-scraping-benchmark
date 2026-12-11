@@ -428,7 +428,46 @@ def encode_screenshot_webp_b64(
         return ""
 
 
-_URL_RE = re.compile(r'"(?:https?://(?:\\[^\s]|[^\s\\"<>]|"(?![:,}\]\s]))+)"|https?://[^\s<>]+', re.IGNORECASE)
+_URL_RE = re.compile(r'"(?:https?://(?:\\[^\r\n]|[^\\"<>\r\n]|"(?![:,}\]\)\s]|$))+)"|https?://[^\s<>]+', re.IGNORECASE)
+
+
+def _strip_urls(text: str) -> str:
+    """Strip http(s) URLs (including quoted URLs with literal spaces) without swallowing unclosed quotes."""
+    if not text:
+        return ""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    lower = text.lower()
+    while i < n:
+        if lower.startswith("http://", i) or lower.startswith("https://", i):
+            quoted = i > 0 and text[i - 1] == '"'
+            if quoted:
+                j = i
+                closed_at = -1
+                while j < n:
+                    ch = text[j]
+                    if ch in ("\n", "\r", "<", ">"):
+                        break
+                    if ch == "\\" and j + 1 < n and text[j + 1] not in ("\n", "\r"):
+                        j += 2
+                        continue
+                    if ch == '"':
+                        if j + 1 >= n or text[j + 1].isspace() or text[j + 1] in (",", ":", "}", "]", ")"):
+                            closed_at = j
+                            break
+                    j += 1
+                if closed_at != -1:
+                    i = closed_at
+                    continue
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in ("<", ">"):
+                j += 1
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 _CHROME_PROXY_ERROR_CODES = frozenset({
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -466,7 +505,7 @@ def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) ->
     if "\ncall log:" in msg:
         msg = msg.split("\ncall log:", 1)[0]
     if strip_urls:
-        msg = _URL_RE.sub("", msg)
+        msg = _strip_urls(msg)
     return f"{name} {msg}"
 
 
@@ -479,7 +518,7 @@ def _detect_chrome_proxy_error_code(final_url: str, visible_text: str, html_text
         if div_matches:
             code = div_matches[-1].upper()
             return code if code in _CHROME_PROXY_ERROR_CODES else ""
-    stripped = _URL_RE.sub("", visible_text or "")
+    stripped = _strip_urls(visible_text or "")
     matches = _CHROME_ANY_ERROR_CODE_RE.findall(stripped)
     if not matches:
         return ""
@@ -626,7 +665,7 @@ class MemorySampler:
         thread = threading.Thread(target=self._run_loop, name="cgroup-mem-sampler", daemon=True)
         try:
             thread.start()
-        except RuntimeError:
+        except (RuntimeError, OSError):
             self._thread = None
         else:
             self._thread = thread
@@ -1491,6 +1530,34 @@ def _wait_child_without_reaping(pid: int, timeout_sec: float) -> bool:
         time.sleep(min(0.05, rem))
 
 
+_UNREAPED_PROCS_LOCK = threading.Lock()
+_UNREAPED_PROCS: list[subprocess.Popen[Any]] = []
+
+
+def _track_unreaped_proc(proc: subprocess.Popen[Any]) -> None:
+    """Retain ownership of a child whose bounded wait timed out so later passes reap it."""
+    if proc.returncode is not None:
+        return
+    with _UNREAPED_PROCS_LOCK:
+        if all(existing is not proc for existing in _UNREAPED_PROCS):
+            _UNREAPED_PROCS.append(proc)
+
+
+def _reap_pending_procs() -> None:
+    """Non-blockingly reap any previously timed-out child leaders that have since exited."""
+    with _UNREAPED_PROCS_LOCK:
+        if not _UNREAPED_PROCS:
+            return
+        remaining: list[subprocess.Popen[Any]] = []
+        for proc in _UNREAPED_PROCS:
+            try:
+                if proc.poll() is None:
+                    remaining.append(proc)
+            except Exception:
+                pass
+        _UNREAPED_PROCS[:] = remaining
+
+
 def _terminate_process_group(
     proc: subprocess.Popen[Any],
     *,
@@ -1534,16 +1601,17 @@ def _terminate_process_group(
         timer.daemon = True
         try:
             timer.start()
-        except RuntimeError:
+        except (RuntimeError, OSError):
             # Container PID/thread limit is exhausted: skip graceful SIGTERM wait
             # and escalate straight to SIGKILL so browser PIDs are reclaimed immediately.
             pid_exhausted = True
         else:
             hard_timer = timer
 
+    emergency_floor = 0.5 if pid_exhausted else (0.15 if already_exited else 0.0)
     kill_deadline = (
-        max(hard_stop, time.monotonic() + 0.5)
-        if pid_exhausted and hard_stop is not None
+        max(hard_stop, time.monotonic() + emergency_floor)
+        if emergency_floor > 0.0 and hard_stop is not None
         else hard_stop
     )
 
@@ -1611,9 +1679,16 @@ def _terminate_process_group(
             proc.wait(timeout=reap_timeout)
         except Exception:
             pass
+        if proc.returncode is None:
+            try:
+                if proc.poll() is None:
+                    _track_unreaped_proc(proc)
+            except Exception:
+                _track_unreaped_proc(proc)
+        _reap_pending_procs()
     straggler_deadline = (
-        max(hard_stop, time.monotonic() + 0.5)
-        if pid_exhausted and hard_stop is not None
+        max(hard_stop, time.monotonic() + emergency_floor)
+        if emergency_floor > 0.0 and hard_stop is not None
         else hard_stop
     )
     max_straggler_passes = 5 if pid_exhausted else 2
@@ -1654,6 +1729,7 @@ def run_scrape_in_subprocess(
     detached setsid() browser children) is killed unconditionally within
     timeout_ms + grace_sec, preventing a stalled target from deadlocking the mutex.
     """
+    _reap_pending_procs()
     total_budget = max(0.05, req.timeout_ms / 1000.0) + max(0.2, float(grace_sec))
     hard_stop = time.monotonic() + total_budget
     term_reserve_sec = min(0.8, max(0.05, float(grace_sec) * 0.25))
