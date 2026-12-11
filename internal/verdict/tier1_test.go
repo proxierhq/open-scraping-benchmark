@@ -1300,22 +1300,36 @@ func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.
 }
 
 func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
-	t.Run("human verification person or robot interstitial blocked or escalated", func(t *testing.T) {
+	t.Run("human verification person or robot interstitial escalates to Tier 2 without hard-blocking help pages", func(t *testing.T) {
 		exactPath := ClassifyTier1(Input{
-			TargetURL:         "https://travel.example.net/flights",
-			FinalURL:          "https://travel.example.net/sttc/px/captcha-v2/",
-			HTTPStatus:        200,
-			Title:             "Travel Search",
-			ContentType:       "text/html",
-			BodyBytes:         7800,
-			VisibleTextSample: "Are you a person or a robot? Complete this verification step to continue.",
+			TargetURL:   "https://travel.example.net/flights",
+			FinalURL:    "https://travel.example.net/sttc/px/captcha-v2/",
+			HTTPStatus:  200,
+			Title:       "Travel Search",
+			ContentType: "text/html",
+			BodyBytes:   7800,
+			VisibleTextSample: "Are you a person or a robot? Complete this verification step to continue viewing flight results " +
+				"and pricing details for your selected route. Your browser will resume automatically once verification completes.",
 		})
-		if exactPath.Outcome != Tier1Blocked || exactPath.Reason != "bot_wall_human_verification" {
-			t.Fatalf("exact /px/captcha-v2/ got (%q, %q), want (blocked, bot_wall_human_verification)", exactPath.Outcome, exactPath.Reason)
+		if exactPath.Outcome != Tier1Ambiguous || exactPath.FallbackVerdict != VerdictPass || exactPath.Reason != "http_200_challenge_phrase_ambiguous" {
+			t.Fatalf("exact /px/captcha-v2/ got (%q, %q, %q), want (ambiguous, pass, http_200_challenge_phrase_ambiguous)", exactPath.Outcome, exactPath.FallbackVerdict, exactPath.Reason)
 		}
 
-		// Without a CAPTCHA endpoint path, challenge copy above minHTMLPassRunes escalates
-		// to Tier 2 (fallback pass) rather than hard-blocking so support pages can pass.
+		// A help page nested under /px/captcha-v2/help must not even escalate via the endpoint check.
+		helpUnderPX := ClassifyTier1(Input{
+			TargetURL:   "https://travel.example.net/px/captcha-v2/help",
+			FinalURL:    "https://travel.example.net/px/captcha-v2/help",
+			HTTPStatus:  200,
+			Title:       "Verification Help",
+			ContentType: "text/html",
+			BodyBytes:   5400,
+			VisibleTextSample: "Are you a person or a robot? This help page explains why travelers occasionally see automated traffic prompts " +
+				"and how to refresh a browser tab cleanly if a page stalls during checkout or flight search.",
+		})
+		if helpUnderPX.Outcome != Tier1Pass {
+			t.Fatalf("/px/captcha-v2/help got (%q, %q), want pass", helpUnderPX.Outcome, helpUnderPX.Reason)
+		}
+
 		copyOnly := ClassifyTier1(Input{
 			TargetURL:   "https://travel.example.net/flights",
 			FinalURL:    "https://travel.example.net/flights",

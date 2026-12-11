@@ -234,7 +234,7 @@ func ClassifyTier1(input Input) Tier1Result {
 		}
 	}
 
-	if hasChallengePhraseSignals(lowerTitle, lowerText, uncappedRunes) {
+	if hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL, uncappedRunes) {
 		return makeResult(Tier1Ambiguous, VerdictPass, "http_200_challenge_phrase_ambiguous")
 	}
 
@@ -421,13 +421,6 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 	)) {
 		return "bot_wall_human_verification", true
 	}
-	isStructured := isStructuredContentType(lowerContentType)
-	if isChallengeSized &&
-		!isStructured &&
-		strings.Contains(lowerText, "are you a person or a robot") &&
-		hasCaptchaEndpointPath(lowerFinalURL) {
-		return "bot_wall_human_verification", true
-	}
 	if strings.Contains(lowerTitle, "enable javascript and cookies to continue") ||
 		(isChallengeSized && strings.Contains(lowerText, "enable javascript and cookies to continue")) {
 		return "bot_wall_js_cookie_challenge", true
@@ -580,22 +573,22 @@ func hasCaptchaEndpointPath(rawURL string) bool {
 		strings.HasSuffix(p, "/captcha") ||
 		p == "/captcha.html" ||
 		strings.HasSuffix(p, "/captcha.html") ||
-		strings.Contains(p, "/px/captcha/") ||
 		strings.HasSuffix(p, "/px/captcha") ||
-		strings.Contains(p, "/px/captcha-v2/") ||
-		strings.HasSuffix(p, "/px/captcha-v2")
+		strings.HasSuffix(p, "/px/captcha/index.html") ||
+		strings.HasSuffix(p, "/px/captcha-v2") ||
+		strings.HasSuffix(p, "/px/captcha-v2/index.html")
 }
 
-func hasChallengePhraseSignals(lowerTitle, lowerText string, uncappedRunes int) bool {
+func hasChallengePhraseSignals(lowerTitle, lowerText, lowerFinalURL string, uncappedRunes int) bool {
 	if uncappedRunes >= maxGenericCaptchaPassRunes {
 		return false
 	}
 	if strings.Contains(lowerText, "are you a person or a robot") &&
-		containsAny(lowerText,
-			"some scripts and bots are remarkably lifelike",
-			"try checking you have javascript and cookies turned on",
-			"complete the security check",
-		) {
+		(hasCaptchaEndpointPath(lowerFinalURL) ||
+			containsAny(lowerText,
+				"some scripts and bots are remarkably lifelike",
+				"try checking you have javascript and cookies turned on",
+			)) {
 		return true
 	}
 	if containsAny(lowerText,
