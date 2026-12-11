@@ -3081,6 +3081,7 @@ if __name__ == "__main__":
         for decoy_html in (
             '<html><body data-class="neterror"><div data-id="main-frame-error"><div data-class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
             '<html><body class="docs-neterror"><div id="main-frame-error"><div class="docs-error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+            '<html><body class="docs\u00a0neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
         ):
             decoy_payload = _build_scrape_response(
                 req,

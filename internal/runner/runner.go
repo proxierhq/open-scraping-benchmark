@@ -1006,11 +1006,15 @@ func isRetryableProxyError(resp *adapter.ScrapeResponse) bool {
 }
 
 // isExplicitHTTP403ProxyDenial reports whether msg describes an HTTP 403 CONNECT/proxy
-// policy denial (such as "response 403", "response: 403", "failed: 403", "HTTP/1.1 403",
-// or "403 Forbidden") without false-matching ports (:14032) or IPv6 hex segments ([2001:db8:403::1]).
+// policy denial (such as "response 403", "response:403", "response 403.", "failed: 403",
+// "HTTP/1.1 403", or "403 Forbidden") without false-matching ports (:14032), IPv4 octets,
+// or IPv6 hex segments ([2001:db8:403::1]).
 func isExplicitHTTP403ProxyDenial(s string) bool {
-	isHexOrDotOrColon := func(ch byte) bool {
-		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || ch == '.' || ch == ':'
+	isHex := func(ch byte) bool {
+		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+	}
+	isDigit := func(ch byte) bool {
+		return ch >= '0' && ch <= '9'
 	}
 	for offset := 0; offset < len(s); {
 		idx := strings.Index(s[offset:], "403")
@@ -1019,9 +1023,10 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 		}
 		start := offset + idx
 		end := start + 3
-		beforeBad := start > 0 && isHexOrDotOrColon(s[start-1])
-		afterBad := end < len(s) && isHexOrDotOrColon(s[end])
-		if !beforeBad && !afterBad {
+		beforeHexOrDot := start > 0 && (isHex(s[start-1]) || s[start-1] == '.')
+		afterHexOrColon := end < len(s) && (isHex(s[end]) || s[end] == ':')
+		afterDotDigit := end+1 < len(s) && s[end] == '.' && isDigit(s[end+1])
+		if !beforeHexOrDot && !afterHexOrColon && !afterDotDigit {
 			prefix := strings.TrimRight(s[:start], " \t")
 			suffix := strings.TrimLeft(s[end:], " \t")
 			for _, p := range []string{
@@ -1042,17 +1047,24 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 				"error",
 			} {
 				if strings.HasSuffix(prefix, p) {
-					return true
+					prevIdx := len(prefix) - len(p) - 1
+					if prevIdx < 0 || !isHex(prefix[prevIdx]) {
+						return true
+					}
 				}
 			}
-			for _, sf := range []string{
-				"forbidden",
-				"proxy",
-				"denied",
-				"not allowed",
-			} {
-				if strings.HasPrefix(suffix, sf) {
-					return true
+			// Require non-colon before 403 for suffix-only matches like "403 forbidden"
+			// so host:403 cannot match even if followed by unexpected text.
+			if start == 0 || s[start-1] != ':' {
+				for _, sf := range []string{
+					"forbidden",
+					"proxy",
+					"denied",
+					"not allowed",
+				} {
+					if strings.HasPrefix(suffix, sf) {
+						return true
+					}
 				}
 			}
 		}

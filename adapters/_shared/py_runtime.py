@@ -429,6 +429,7 @@ def encode_screenshot_webp_b64(
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+_HTML_ASCII_WS_RE = re.compile(r"[ \t\n\f\r]+")
 _CHROME_PROXY_ERROR_CODES = (
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -470,13 +471,13 @@ class _ChromeNeterrorParser(HTMLParser):
             return
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         if t == "body":
-            classes = attr_map.get("class", "").lower().split()
+            classes = [tok for tok in _HTML_ASCII_WS_RE.split(attr_map.get("class", "").lower()) if tok]
             if "neterror" in classes:
                 self.has_neterror_body = True
         elif t == "div":
             if attr_map.get("id", "").strip().lower() == "main-frame-error":
                 self.has_main_frame_error = True
-            classes = attr_map.get("class", "").lower().split()
+            classes = [tok for tok in _HTML_ASCII_WS_RE.split(attr_map.get("class", "").lower()) if tok]
             if self._in_error_code_div > 0:
                 self._in_error_code_div += 1
             elif "error-code" in classes:

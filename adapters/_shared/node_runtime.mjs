@@ -444,12 +444,7 @@ export async function encodeScreenshotWebpB64(
 }
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
-const HTML_COMMENT_OR_IGNORED_RE =
-  /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<template\b[^>]*>[\s\S]*?<\/template>/gi;
-const HTML_TAG_ATTR_RE = /(?:^|\s)([a-z][a-z0-9_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
-const CHROME_BODY_TAG_RE = /<body(?=\s|>)([^>]*)>/gi;
-const CHROME_DIV_OPEN_RE = /<div(?=\s|>)([^>]*)>/gi;
-const CHROME_ERROR_CODE_DIV_RE = /<div(?=\s|>)([^>]*)>\s*(ERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED)\s*<\/div>/gi;
+const HTML_ASCII_WS_RE = /[ \t\n\f\r]+/;
 const CHROME_PROXY_ERROR_CODES = [
   "ERR_TUNNEL_CONNECTION_FAILED",
   "ERR_PROXY_CONNECTION_FAILED",
@@ -464,25 +459,179 @@ const EXPLICIT_PROXY_ERROR_TOKENS = [
   "proxyconnect",
 ];
 
-function parseHtmlTagAttrs(attrText) {
-  const attrs = Object.create(null);
-  if (!attrText) return attrs;
-  HTML_TAG_ATTR_RE.lastIndex = 0;
-  let m;
-  while ((m = HTML_TAG_ATTR_RE.exec(attrText)) !== null) {
-    const name = m[1].toLowerCase();
-    const val = m[2] ?? m[3] ?? m[4] ?? "";
-    if (!(name in attrs)) {
-      attrs[name] = val;
-    }
-  }
-  return attrs;
+function isAsciiWs(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
 }
 
-function hasExactClassToken(attrText, token) {
-  const attrs = parseHtmlTagAttrs(attrText);
-  if (!attrs.class) return false;
-  return attrs.class.toLowerCase().split(/\s+/).includes(token);
+function hasExactHtmlClassToken(classAttr, token) {
+  if (!classAttr) return false;
+  return classAttr.toLowerCase().split(HTML_ASCII_WS_RE).includes(token);
+}
+
+// Minimal quote-aware HTML tokenizer for detecting Chromium's built-in proxy neterror DOM
+// without being fooled by `>` inside quoted attributes, comments, scripts, styles, or non-ASCII whitespace.
+function scanChromeNeterrorHtml(html) {
+  const src = String(html || "");
+  const n = src.length;
+  let i = 0;
+  let hasNeterrorBody = false;
+  let hasMainFrameError = false;
+  let errorCode = "";
+  let skipRawTag = ""; // "script" | "style"
+  let templateDepth = 0;
+  let errorCodeDivDepth = 0;
+  let errorCodeText = "";
+
+  while (i < n) {
+    const lt = src.indexOf("<", i);
+    if (lt === -1) {
+      if (!skipRawTag && templateDepth === 0 && errorCodeDivDepth === 1) {
+        errorCodeText += src.slice(i);
+      }
+      break;
+    }
+    if (lt > i && !skipRawTag && templateDepth === 0 && errorCodeDivDepth === 1) {
+      errorCodeText += src.slice(i, lt);
+    }
+
+    // HTML comment <!-- ... -->
+    if (!skipRawTag && src.startsWith("<!--", lt)) {
+      const endComment = src.indexOf("-->", lt + 4);
+      i = endComment === -1 ? n : endComment + 3;
+      continue;
+    }
+
+    // Raw text elements (<script>, <style>): scan directly for matching closing tag.
+    if (skipRawTag) {
+      const closeRe = new RegExp(`</${skipRawTag}(?=[ \\t\\n\\f\\r/>])`, "gi");
+      closeRe.lastIndex = lt;
+      const m = closeRe.exec(src);
+      if (!m) {
+        break;
+      }
+      const closeGt = src.indexOf(">", m.index + skipRawTag.length + 2);
+      i = closeGt === -1 ? n : closeGt + 1;
+      skipRawTag = "";
+      continue;
+    }
+
+    // Declarations / processing instructions (<!DOCTYPE ...>, <?...?>)
+    const nextCh = src[lt + 1] || "";
+    if (nextCh === "!" || nextCh === "?") {
+      const gt = src.indexOf(">", lt + 2);
+      i = gt === -1 ? n : gt + 1;
+      continue;
+    }
+
+    // Start or end tag
+    let p = lt + 1;
+    let isClosing = false;
+    if (src[p] === "/") {
+      isClosing = true;
+      p++;
+    }
+    const nameStart = p;
+    while (p < n && /[A-Za-z0-9:-]/.test(src[p])) {
+      p++;
+    }
+    const tagName = src.slice(nameStart, p).toLowerCase();
+    if (!tagName) {
+      i = lt + 1;
+      continue;
+    }
+
+    const attrs = Object.create(null);
+    let selfClosing = false;
+    while (p < n) {
+      while (p < n && isAsciiWs(src[p])) p++;
+      if (p >= n) break;
+      if (src[p] === ">") {
+        p++;
+        break;
+      }
+      if (src[p] === "/" && src[p + 1] === ">") {
+        selfClosing = true;
+        p += 2;
+        break;
+      }
+      const attrStart = p;
+      while (p < n && !isAsciiWs(src[p]) && src[p] !== "=" && src[p] !== ">" && src[p] !== "/") {
+        p++;
+      }
+      const attrName = src.slice(attrStart, p).toLowerCase();
+      while (p < n && isAsciiWs(src[p])) p++;
+      let attrVal = "";
+      if (p < n && src[p] === "=") {
+        p++;
+        while (p < n && isAsciiWs(src[p])) p++;
+        if (p < n && (src[p] === '"' || src[p] === "'")) {
+          const quote = src[p++];
+          const valStart = p;
+          const endQuote = src.indexOf(quote, p);
+          if (endQuote === -1) {
+            attrVal = src.slice(valStart);
+            p = n;
+          } else {
+            attrVal = src.slice(valStart, endQuote);
+            p = endQuote + 1;
+          }
+        } else {
+          const valStart = p;
+          while (p < n && !isAsciiWs(src[p]) && src[p] !== ">") p++;
+          attrVal = src.slice(valStart, p);
+        }
+      }
+      if (attrName && !(attrName in attrs)) {
+        attrs[attrName] = attrVal;
+      }
+    }
+    i = p;
+
+    if (tagName === "template") {
+      if (isClosing) {
+        if (templateDepth > 0) templateDepth--;
+      } else if (!selfClosing) {
+        templateDepth++;
+      }
+      continue;
+    }
+    if (templateDepth > 0) {
+      continue;
+    }
+
+    if (!isClosing && !selfClosing && (tagName === "script" || tagName === "style")) {
+      skipRawTag = tagName;
+      continue;
+    }
+
+    if (!isClosing) {
+      if (tagName === "body" && hasExactHtmlClassToken(attrs.class, "neterror")) {
+        hasNeterrorBody = true;
+      } else if (tagName === "div") {
+        if (String(attrs.id || "").trim().toLowerCase() === "main-frame-error") {
+          hasMainFrameError = true;
+        }
+        if (!selfClosing) {
+          if (errorCodeDivDepth > 0) {
+            errorCodeDivDepth++;
+          } else if (hasExactHtmlClassToken(attrs.class, "error-code")) {
+            errorCodeDivDepth = 1;
+            errorCodeText = "";
+          }
+        }
+      }
+    } else if (tagName === "div" && errorCodeDivDepth > 0) {
+      errorCodeDivDepth--;
+      if (errorCodeDivDepth === 0 && !errorCode) {
+        const candidate = errorCodeText.trim().toUpperCase();
+        if (CHROME_PROXY_ERROR_CODES.includes(candidate)) {
+          errorCode = candidate;
+        }
+      }
+    }
+  }
+
+  return hasNeterrorBody && hasMainFrameError ? errorCode : "";
 }
 
 function extractDiagnosticText(err, { stripUrls = false } = {}) {
@@ -511,41 +660,7 @@ function detectChromeProxyErrorCode(html, finalUrl, visibleText) {
   if (!html) {
     return "";
   }
-  const cleanedHtml = String(html).replace(HTML_COMMENT_OR_IGNORED_RE, "");
-
-  let hasNeterrorBody = false;
-  CHROME_BODY_TAG_RE.lastIndex = 0;
-  let m;
-  while ((m = CHROME_BODY_TAG_RE.exec(cleanedHtml)) !== null) {
-    if (hasExactClassToken(m[1], "neterror")) {
-      hasNeterrorBody = true;
-      break;
-    }
-  }
-  if (!hasNeterrorBody) {
-    return "";
-  }
-
-  let hasMainFrameError = false;
-  CHROME_DIV_OPEN_RE.lastIndex = 0;
-  while ((m = CHROME_DIV_OPEN_RE.exec(cleanedHtml)) !== null) {
-    const attrs = parseHtmlTagAttrs(m[1]);
-    if (String(attrs.id || "").trim().toLowerCase() === "main-frame-error") {
-      hasMainFrameError = true;
-      break;
-    }
-  }
-  if (!hasMainFrameError) {
-    return "";
-  }
-
-  CHROME_ERROR_CODE_DIV_RE.lastIndex = 0;
-  while ((m = CHROME_ERROR_CODE_DIV_RE.exec(cleanedHtml)) !== null) {
-    if (hasExactClassToken(m[1], "error-code")) {
-      return m[2].toUpperCase();
-    }
-  }
-  return "";
+  return scanChromeNeterrorHtml(html);
 }
 
 export function classifyErrorKind(err) {

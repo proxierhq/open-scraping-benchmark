@@ -2795,6 +2795,8 @@ func TestRunnerRetriesTransientProxyErrorsOnly(t *testing.T) {
 		{name: "transient geotimezone egress discovery timeout", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "TimeoutError: GeoTimezoneError: could not discover the egress IP through the proxy"}, want: true},
 		{name: "CONNECT tunnel policy denial 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "ConnectionError: Failed to perform, curl: (7) CONNECT tunnel failed, response 403"}, want: false},
 		{name: "CONNECT tunnel policy denial response colon 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response: 403"}, want: false},
+		{name: "CONNECT tunnel policy denial response:403 no space", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response:403"}, want: false},
+		{name: "CONNECT tunnel policy denial trailing period 403.", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "CONNECT tunnel failed, response 403."}, want: false},
 		{name: "http.client tunnel connection failed 403", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "Tunnel connection failed: 403"}, want: false},
 		{name: "transient 502 with 403 inside port number", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp 10.0.0.1:14032: 502 Bad Gateway"}, want: true},
 		{name: "transient connection refused with 403 IPv6 segment", resp: adapter.ScrapeResponse{ErrorKind: "proxy_error", ErrorMessage: "proxyconnect tcp: dial tcp [2001:db8:403::1]:8080: connect: connection refused"}, want: true},

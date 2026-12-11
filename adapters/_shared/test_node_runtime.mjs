@@ -1581,11 +1581,32 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
     adapterSlug: "test-chrome-neterror",
     supportsScreenshots: false,
     scrapeFn: async (req) => {
+      if (req.url.includes("neterror-gt-attr")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body title="value > label" class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
       if (req.url.includes("neterror")) {
         return {
           http_status: 200,
           final_url: req.url,
           html: '<html><head><title>dest.example.net</title></head><body id="t" class="neterror"><div id="main-frame-error"><p>There is something wrong with the proxy server.</p><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
+      if (req.url.includes("quoted-gt-decoy")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body title="example class=\'neterror\' > diagram"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+        };
+      }
+      if (req.url.includes("nbsp-class")) {
+        return {
+          http_status: 200,
+          final_url: req.url,
+          html: '<html><body class="docs\u00a0neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
         };
       }
       if (req.url.includes("data-attr")) {
@@ -1612,17 +1633,19 @@ test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing
   await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
   try {
     const { port } = srv.address();
-    const rErr = await fetch(`http://127.0.0.1:${port}/scrape`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url: "https://example.com/neterror", timeout_ms: 5000 }),
-    }).then((r) => r.json());
-    assert.equal(rErr.error_kind, "proxy_error");
-    assert.match(rErr.error_message, /ERR_PROXY_CONNECTION_FAILED/);
-    assert.equal(rErr.http_status, 0);
-    assert.equal(rErr.visible_text_sample, "");
+    for (const errPath of ["neterror", "neterror-gt-attr"]) {
+      const rErr = await fetch(`http://127.0.0.1:${port}/scrape`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: `https://example.com/${errPath}`, timeout_ms: 5000 }),
+      }).then((r) => r.json());
+      assert.equal(rErr.error_kind, "proxy_error");
+      assert.match(rErr.error_message, /ERR_PROXY_CONNECTION_FAILED/);
+      assert.equal(rErr.http_status, 0);
+      assert.equal(rErr.visible_text_sample, "");
+    }
 
-    for (const pathSuffix of ["docs", "data-attr", "hyphen-class"]) {
+    for (const pathSuffix of ["docs", "data-attr", "hyphen-class", "quoted-gt-decoy", "nbsp-class"]) {
       const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
         method: "POST",
         headers: { "content-type": "application/json" },
