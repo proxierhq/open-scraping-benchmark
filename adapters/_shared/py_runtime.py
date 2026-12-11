@@ -429,10 +429,9 @@ def encode_screenshot_webp_b64(
 
 
 _URL_RE = re.compile(r'https?://[^\s"<>]+', re.IGNORECASE)
-_CHROME_PROXY_ERROR_CODES = (
-    "ERR_TUNNEL_CONNECTION_FAILED",
-    "ERR_PROXY_CONNECTION_FAILED",
-    "ERR_SOCKS_CONNECTION_FAILED",
+_CHROME_PROXY_ERROR_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED)(?![A-Za-z0-9_./-])",
+    re.IGNORECASE,
 )
 _EXPLICIT_PROXY_ERROR_TOKENS = (
     "err_tunnel_connection_failed",
@@ -464,11 +463,9 @@ def _detect_chrome_proxy_error_code(final_url: str, visible_text: str) -> str:
     """Detect Chromium's built-in chrome-error:// proxy/tunnel failure page."""
     if not (final_url or "").strip().lower().startswith("chrome-error://"):
         return ""
-    upper_text = (visible_text or "").upper()
-    for code in _CHROME_PROXY_ERROR_CODES:
-        if code in upper_text:
-            return code
-    return ""
+    stripped = _URL_RE.sub("", visible_text or "")
+    m = _CHROME_PROXY_ERROR_CODE_RE.search(stripped)
+    return m.group(1).upper() if m else ""
 
 
 def classify_error_kind(exc: BaseException) -> str:

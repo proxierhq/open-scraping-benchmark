@@ -2871,6 +2871,23 @@ func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
 		}
 	})
 
+	t.Run("non-proxy chrome-error:// page reflecting proxy code inside failed destination URL is NOT rewritten", func(t *testing.T) {
+		resp := adapter.ScrapeResponse{
+			HTTPStatus:            0,
+			FinalURL:              "chrome-error://chromewebdata/",
+			Title:                 "docs.example.com",
+			ContentType:           "text/html",
+			BodyBytes:             1800,
+			VisibleTextSample:     "This site can't be reached. The webpage at https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED might be temporarily down. ERR_ADDRESS_UNREACHABLE",
+			VisibleTextChars:      148,
+			VisibleTextIsRendered: true,
+		}
+		normalizeChromeProxyErrorResponse(&resp)
+		if resp.ErrorKind != "" {
+			t.Fatalf("non-proxy chrome-error:// with reflected URL was rewritten as %q (%q)", resp.ErrorKind, resp.ErrorMessage)
+		}
+	})
+
 	t.Run("short HTTPS troubleshooting article quoting chrome error copy is NOT erased even when HTTP status is 0", func(t *testing.T) {
 		for _, status := range []int{0, 200} {
 			shortArticle := adapter.ScrapeResponse{

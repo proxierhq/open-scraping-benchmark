@@ -1167,14 +1167,31 @@ func detectChromeProxyErrorCode(resp *adapter.ScrapeResponse) string {
 		return ""
 	}
 	sample := verdict.SanitizeVisibleText(resp.VisibleTextSample, 1000)
-	lowerText := strings.ToLower(sample)
+	// Strip reflected http(s):// destination URLs and require standalone token boundaries so
+	// a non-proxy chrome-error:// page (e.g. ERR_ADDRESS_UNREACHABLE) reflecting a URL like
+	// https://docs.example.com/ERR_TUNNEL_CONNECTION_FAILED is never misclassified as proxy_error.
+	lowerText := extractDiagnosticMessage(sample)
+	isTokenAdj := func(ch byte) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '/' || ch == '-'
+	}
 	for _, code := range []string{
 		"err_tunnel_connection_failed",
 		"err_proxy_connection_failed",
 		"err_socks_connection_failed",
 	} {
-		if strings.Contains(lowerText, code) {
-			return strings.ToUpper(code)
+		for offset := 0; offset < len(lowerText); {
+			idx := strings.Index(lowerText[offset:], code)
+			if idx == -1 {
+				break
+			}
+			start := offset + idx
+			end := start + len(code)
+			beforeOK := start == 0 || !isTokenAdj(lowerText[start-1])
+			afterOK := end == len(lowerText) || !isTokenAdj(lowerText[end])
+			if beforeOK && afterOK {
+				return strings.ToUpper(code)
+			}
+			offset = start + 1
 		}
 	}
 	return ""

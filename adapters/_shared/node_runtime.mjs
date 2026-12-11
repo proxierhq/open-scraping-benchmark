@@ -444,11 +444,8 @@ export async function encodeScreenshotWebpB64(
 }
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"<>]+/gi;
-const CHROME_PROXY_ERROR_CODES = [
-  "ERR_TUNNEL_CONNECTION_FAILED",
-  "ERR_PROXY_CONNECTION_FAILED",
-  "ERR_SOCKS_CONNECTION_FAILED",
-];
+const CHROME_PROXY_ERROR_CODE_RE =
+  /(?<![A-Za-z0-9_./-])(ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED)(?![A-Za-z0-9_./-])/i;
 const EXPLICIT_PROXY_ERROR_TOKENS = [
   "err_tunnel_connection_failed",
   "err_proxy_connection_failed",
@@ -475,13 +472,9 @@ function detectChromeProxyErrorCode(finalUrl, visibleText) {
   if (!String(finalUrl || "").trim().toLowerCase().startsWith("chrome-error://")) {
     return "";
   }
-  const upperText = String(visibleText || "").toUpperCase();
-  for (const code of CHROME_PROXY_ERROR_CODES) {
-    if (upperText.includes(code)) {
-      return code;
-    }
-  }
-  return "";
+  const stripped = String(visibleText || "").replace(URL_IN_ERROR_RE, "");
+  const m = CHROME_PROXY_ERROR_CODE_RE.exec(stripped);
+  return m ? m[1].toUpperCase() : "";
 }
 
 export function classifyErrorKind(err) {
