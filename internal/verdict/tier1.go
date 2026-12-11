@@ -415,19 +415,18 @@ func matchHardWAFOrCaptcha(input Input, headers map[string]string, lowerTitle, l
 		return "bot_wall_human_verification", true
 	}
 	if isChallengeSized &&
-		(lowerTitle == "are you a person or a robot" ||
-			lowerTitle == "are you a person or a robot?" ||
-			(strings.Contains(lowerText, "are you a person or a robot") &&
-				(hasCaptchaEndpointPath(lowerFinalURL) ||
-					containsAny(lowerText,
-						"scripts and bots",
-						"javascript and cookies",
-						"press & hold",
-						"press and hold",
-						"complete the security check",
-						"px-captcha",
-						"perimeterx",
-					)))) {
+		strings.Contains(lowerText, "are you a person or a robot") &&
+		(hasCaptchaEndpointPath(lowerFinalURL) ||
+			containsAny(lowerText,
+				"some scripts and bots",
+				"checking you have javascript and cookies turned on",
+				"enable javascript and cookies",
+				"press & hold",
+				"press and hold",
+				"complete the security check",
+				"px-captcha",
+				"perimeterx",
+			)) {
 		return "bot_wall_human_verification", true
 	}
 	if isChallengeSized &&
@@ -606,8 +605,9 @@ func hasCaptchaEndpointPath(rawURL string) bool {
 		p == "/captcha.html" ||
 		strings.HasSuffix(p, "/captcha.html") ||
 		strings.Contains(p, "/px/captcha/") ||
+		strings.HasSuffix(p, "/px/captcha") ||
 		strings.Contains(p, "/px/captcha-v2/") ||
-		strings.HasSuffix(p, "/px/captcha")
+		strings.HasSuffix(p, "/px/captcha-v2")
 }
 
 func isShortUnavailableOrErrorPage(lowerTitle, lowerText string, bodyBytes int64, uncappedRunes int) bool {

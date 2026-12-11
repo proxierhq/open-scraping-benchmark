@@ -1301,17 +1301,36 @@ func TestClassifyTier1InspectsWiderWindowWhileCappingPersistedSample(t *testing.
 
 func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 	t.Run("human verification person or robot interstitial blocked", func(t *testing.T) {
-		got := ClassifyTier1(Input{
-			TargetURL:         "https://travel.example.net/flights",
-			FinalURL:          "https://travel.example.net/flights",
-			HTTPStatus:        200,
-			Title:             "Travel Search",
-			ContentType:       "text/html",
-			BodyBytes:         7800,
-			VisibleTextSample: "Are you a person or a robot? Please don't take this personally - some scripts and bots are remarkably lifelike these days!",
-		})
-		if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_human_verification" {
-			t.Fatalf("got (%q, %q), want (blocked, bot_wall_human_verification)", got.Outcome, got.Reason)
+		for _, tc := range []struct {
+			name string
+			url  string
+			body string
+		}{
+			{
+				name: "scripts and bots copy",
+				url:  "https://travel.example.net/flights",
+				body: "Are you a person or a robot? Please don't take this personally - some scripts and bots are remarkably lifelike these days!",
+			},
+			{
+				name: "exact /px/captcha-v2/ endpoint",
+				url:  "https://travel.example.net/sttc/px/captcha-v2/",
+				body: "Are you a person or a robot? Complete this verification step to continue.",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ClassifyTier1(Input{
+					TargetURL:         "https://travel.example.net/flights",
+					FinalURL:          tc.url,
+					HTTPStatus:        200,
+					Title:             "Travel Search",
+					ContentType:       "text/html",
+					BodyBytes:         7800,
+					VisibleTextSample: tc.body,
+				})
+				if got.Outcome != Tier1Blocked || got.Reason != "bot_wall_human_verification" {
+					t.Fatalf("got (%q, %q), want (blocked, bot_wall_human_verification)", got.Outcome, got.Reason)
+				}
+			})
 		}
 	})
 
@@ -1371,6 +1390,11 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				url:  "https://blog.example.org/accessible-forms",
 				body: baseBody + " These practices make human verification more accessible.",
 			},
+			{
+				name: "help page discussing JavaScript and cookies",
+				url:  "https://help.example.org/browser-settings",
+				body: baseBody + " Modern browsers let you manage JavaScript and cookies in site settings.",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1388,6 +1412,20 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 				}
 			})
 		}
+		t.Run("help page with exact question headline", func(t *testing.T) {
+			got := ClassifyTier1(Input{
+				TargetURL:         "https://help.example.org/faq/robot-prompt",
+				FinalURL:          "https://help.example.org/faq/robot-prompt",
+				HTTPStatus:        200,
+				Title:             "Are You a Person or a Robot?",
+				ContentType:       "text/html",
+				BodyBytes:         4800,
+				VisibleTextSample: baseBody,
+			})
+			if got.Outcome != Tier1Pass {
+				t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+			}
+		})
 	})
 
 	t.Run("spanish product listing with footer account link still passes", func(t *testing.T) {

@@ -1110,6 +1110,148 @@ def parse_rendered_snapshot_payload(
     }
 
 
+def init_cdp_nav_state(main_frame_id: str = "") -> dict[str, Any]:
+    """Create a main-frame CDP navigation state dictionary shared by CDP adapters."""
+    return {
+        "status": 0,
+        "headers": {},
+        "url": "",
+        "main_frame_id": str(main_frame_id or ""),
+        "nav_seq": 0,
+        "response_loader_id": "",
+        "doc_responses_by_loader": {},
+        "doc_responses_by_url": {},
+        "frame_navigated_seen": False,
+    }
+
+
+def record_cdp_document_response(
+    state: dict[str, Any],
+    *,
+    status: int,
+    headers: Mapping[str, Any] | None,
+    url: str,
+    loader_id: str = "",
+    frame_id: str = "",
+) -> bool:
+    """Record a main-frame Document Network.responseReceived event."""
+    fid = str(frame_id or "")
+    main_fid = str(state.get("main_frame_id") or "")
+    if main_fid:
+        if fid and fid != main_fid:
+            return False
+    elif fid:
+        state["main_frame_id"] = fid
+    if status <= 0:
+        return False
+    hdrs = dict(headers) if isinstance(headers, Mapping) else {}
+    lid = str(loader_id or "").strip()
+    resp_url = str(url or "").strip()
+    state["status"] = int(status)
+    state["headers"] = hdrs
+    state["response_loader_id"] = lid
+    if resp_url:
+        state["url"] = resp_url
+        state.setdefault("doc_responses_by_url", {})[resp_url] = (int(status), dict(hdrs))
+    if lid:
+        state.setdefault("doc_responses_by_loader", {})[lid] = (int(status), dict(hdrs))
+    state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+    return True
+
+
+def record_cdp_frame_navigated(
+    state: dict[str, Any],
+    *,
+    url: str,
+    loader_id: str = "",
+    frame_id: str = "",
+    parent_id: str = "",
+    nav_type: str = "",
+) -> bool:
+    """Record a main-frame Page.frameNavigated event (including chrome-error:// and BFCache)."""
+    if str(parent_id or ""):
+        return False
+    fid = str(frame_id or "")
+    main_fid = str(state.get("main_frame_id") or "")
+    if fid and not main_fid:
+        state["main_frame_id"] = fid
+        main_fid = fid
+    if main_fid and fid and fid != main_fid:
+        return False
+
+    state["frame_navigated_seen"] = True
+    nav_url = str(url or "").strip()
+    lid = str(loader_id or "").strip()
+    cur_url = str(state.get("url") or "")
+    was_chrome_error = cur_url.lower().startswith("chrome-error://")
+    if nav_url.lower().startswith("chrome-error://"):
+        state["url"] = nav_url
+        state["status"] = 0
+        state["headers"] = {}
+        state["response_loader_id"] = lid
+        state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+        return True
+    if nav_url and (nav_url != "about:blank" or was_chrome_error):
+        changed = nav_url != cur_url
+        state["url"] = nav_url
+        is_bfcache = str(nav_type or "") == "BackForwardCacheRestore"
+        cur_loader = str(state.get("response_loader_id") or "")
+        loader_changed = bool(lid and lid != cur_loader)
+        if is_bfcache or was_chrome_error or loader_changed:
+            by_loader = state.setdefault("doc_responses_by_loader", {})
+            by_url = state.setdefault("doc_responses_by_url", {})
+            cached = by_loader.get(lid) if lid else None
+            if cached is None and not lid:
+                cached = by_url.get(nav_url)
+            if cached is not None:
+                state["status"] = int(cached[0])
+                state["headers"] = dict(cached[1])
+                state["response_loader_id"] = lid
+            elif is_bfcache or loader_changed:
+                state["status"] = 0
+                state["headers"] = {}
+                state["response_loader_id"] = lid
+        if changed or was_chrome_error or is_bfcache or loader_changed:
+            state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+        return True
+    return False
+
+
+def record_cdp_same_document_nav(
+    state: dict[str, Any],
+    *,
+    url: str,
+    frame_id: str = "",
+) -> bool:
+    """Record a main-frame Page.navigatedWithinDocument event."""
+    fid = str(frame_id or "")
+    main_fid = str(state.get("main_frame_id") or "")
+    if main_fid and fid and fid != main_fid:
+        return False
+    nav_url = str(url or "").strip()
+    if not nav_url or nav_url == "about:blank" or nav_url.lower().startswith("chrome-error://"):
+        return False
+    if nav_url != str(state.get("url") or ""):
+        state["url"] = nav_url
+        status = int(state.get("status") or 0)
+        if status > 0:
+            state.setdefault("doc_responses_by_url", {})[nav_url] = (status, dict(state.get("headers") or {}))
+        state["nav_seq"] = int(state.get("nav_seq") or 0) + 1
+        return True
+    return False
+
+
+def select_cdp_final_url(cdp_url: str, cur_url: str, req_url: str) -> str:
+    """Select authoritative final_url giving trusted browser-protocol chrome-error:// precedence."""
+    trusted = str(cdp_url or "").strip()
+    evaluated = str(cur_url or "").strip()
+    if trusted.lower().startswith("chrome-error://"):
+        return trusted
+    if evaluated and evaluated != "about:blank" and not evaluated.lower().startswith("chrome-error://"):
+        return evaluated
+    return trusted or req_url
+
+
 def is_navigation_in_flight_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return (

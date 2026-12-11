@@ -3389,6 +3389,233 @@ if __name__ == "__main__":
             self.assertEqual(s2.main_headers, {}, msg=label)
             self.assertGreater(s2.nav_seq, seq_before_2, msg=label)
 
+        # Shared CDP nav state + mocked Zendriver scrape: genuine Chromium proxy error page
+        # (both via FrameNavigated and via browser-protocol page.url fallback) must preserve
+        # chrome-error:// and normalize to retryable proxy_error, while ordinary HTTPS pages
+        # mentioning ERR_TUNNEL_CONNECTION_FAILED must remain untouched HTTP 200.
+        from _shared.py_runtime import (
+            init_cdp_nav_state,
+            record_cdp_document_response,
+            record_cdp_frame_navigated,
+            record_cdp_same_document_nav,
+            select_cdp_final_url,
+        )
+
+        st = init_cdp_nav_state("main-1")
+        record_cdp_document_response(
+            st,
+            status=200,
+            headers={"content-type": "text/html"},
+            url="https://dest.example.net/",
+            loader_id="L1",
+            frame_id="main-1",
+        )
+        record_cdp_same_document_nav(st, url="https://dest.example.net/pushed", frame_id="main-1")
+        record_cdp_document_response(
+            st,
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+            url="https://dest.example.net/blocked",
+            loader_id="L403",
+            frame_id="main-1",
+        )
+        record_cdp_frame_navigated(
+            st,
+            url="https://dest.example.net/pushed-2",
+            loader_id="L1",
+            frame_id="main-1",
+            nav_type="BackForwardCacheRestore",
+        )
+        self.assertEqual(st["status"], 200)
+        self.assertEqual(st["url"], "https://dest.example.net/pushed-2")
+        self.assertNotIn("cf-mitigated", st["headers"])
+        self.assertEqual(
+            select_cdp_final_url("chrome-error://chromewebdata/", "https://dest.example.net/", "https://req.example/"),
+            "chrome-error://chromewebdata/",
+        )
+        self.assertEqual(
+            select_cdp_final_url("https://dest.example.net/", "  chrome-error://chromewebdata/", "https://req.example/"),
+            "https://dest.example.net/",
+        )
+
+        # Mocked Zendriver _scrape_async verifying browser-protocol chrome-error:// forwarding.
+        import asyncio as _asyncio
+
+        zd_path = pathlib.Path(__file__).resolve().parents[1] / "zendriver" / "app.py"
+        prev_zd = sys.modules.get("zendriver")
+        prev_zd_cdp = sys.modules.get("zendriver.cdp")
+
+        class _FakeResponseReceived:
+            pass
+
+        class _FakeFrameNavigated:
+            pass
+
+        class _FakeNavWithinDoc:
+            pass
+
+        fake_zd = types.ModuleType("zendriver")
+        fake_cdp = types.ModuleType("zendriver.cdp")
+        fake_cdp.network = types.SimpleNamespace(
+            ResponseReceived=_FakeResponseReceived,
+            enable=lambda: ("network.enable",),
+        )
+        fake_cdp.page = types.SimpleNamespace(
+            FrameNavigated=_FakeFrameNavigated,
+            NavigatedWithinDocument=_FakeNavWithinDoc,
+            enable=lambda: ("page.enable",),
+            get_frame_tree=lambda: ("page.get_frame_tree",),
+            capture_screenshot=lambda **_kw: ("page.capture_screenshot",),
+        )
+        fake_cdp.fetch = types.SimpleNamespace(
+            RequestPaused=object,
+            AuthRequired=object,
+            enable=lambda **_kw: ("fetch.enable",),
+        )
+        fake_zd.cdp = fake_cdp
+        sys.modules["zendriver"] = fake_zd
+        sys.modules["zendriver.cdp"] = fake_cdp
+        try:
+            zd_spec = importlib.util.spec_from_file_location("zendriver_app_r14", zd_path)
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            assert zd_spec and zd_spec.loader
+            zd_spec.loader.exec_module(zd_mod)
+
+            class _FakeZDPage:
+                def __init__(self, *, target_url: str, emit_frame_nav: bool, status: int) -> None:
+                    self.url = target_url
+                    self.target = types.SimpleNamespace(url=target_url)
+                    self._emit_frame_nav = emit_frame_nav
+                    self._status = status
+                    self._handlers: dict[Any, Any] = {}
+
+                def add_handler(self, ev_cls: Any, fn: Any) -> None:
+                    self._handlers[ev_cls] = fn
+
+                async def send(self, cmd: Any) -> Any:
+                    if cmd == ("page.get_frame_tree",):
+                        return types.SimpleNamespace(
+                            frame=types.SimpleNamespace(id_="main-1", url=self.url)
+                        )
+                    return None
+
+                async def get(self, _url: str) -> None:
+                    if self._status > 0 and _FakeResponseReceived in self._handlers:
+                        await self._handlers[_FakeResponseReceived](
+                            types.SimpleNamespace(
+                                type_="Document",
+                                frame_id="main-1",
+                                loader_id="L1",
+                                response=types.SimpleNamespace(
+                                    status=self._status,
+                                    url=self.url,
+                                    headers={"content-type": "text/html"},
+                                ),
+                            )
+                        )
+                    if self._emit_frame_nav and _FakeFrameNavigated in self._handlers:
+                        await self._handlers[_FakeFrameNavigated](
+                            types.SimpleNamespace(
+                                type_="Navigation",
+                                frame=types.SimpleNamespace(
+                                    id_="main-1",
+                                    parent_id="",
+                                    loader_id="L1",
+                                    url=self.url,
+                                ),
+                            )
+                        )
+
+                async def wait_for(self, _sel: str) -> None:
+                    return None
+
+                async def evaluate(self, expr: str) -> Any:
+                    if expr == "document.readyState":
+                        return "complete"
+                    return json.dumps(
+                        {
+                            "html": "<html><body>This site can't be reached ERR_TUNNEL_CONNECTION_FAILED</body></html>",
+                            "inner_text": "This site can't be reached ERR_TUNNEL_CONNECTION_FAILED",
+                            "inner_text_len": 56,
+                            "title": "dest.example.net",
+                            "url": "chrome-error://chromewebdata/",
+                        }
+                    )
+
+            for emit_fn in (False, True):
+                fake_page = _FakeZDPage(
+                    target_url="chrome-error://chromewebdata/",
+                    emit_frame_nav=emit_fn,
+                    status=0,
+                )
+
+                class _FakeBrowser:
+                    async def get(self, _u: str) -> Any:
+                        return fake_page
+
+                    async def stop(self) -> None:
+                        return None
+
+                async def _fake_start(**_kw: Any) -> Any:
+                    return _FakeBrowser()
+
+                fake_zd.start = _fake_start
+                zd_req = ScrapeRequest(url="https://dest.example.net/listing", timeout_ms=5000, capture_screenshot=False)
+                zd_res = _asyncio.run(zd_mod._scrape_async(zd_req))
+                self.assertEqual(zd_res.final_url, "chrome-error://chromewebdata/", msg=f"emit={emit_fn}")
+                zd_payload = _build_scrape_response(
+                    zd_req,
+                    zd_res,
+                    timing_ms=50,
+                    peak_memory_mb=10.0,
+                    memory_scope="container_cgroup",
+                    supports_screenshots=True,
+                )
+                self.assertEqual(zd_payload["error_kind"], "proxy_error", msg=f"emit={emit_fn}")
+                self.assertIn("ERR_TUNNEL_CONNECTION_FAILED", zd_payload["error_message"], msg=f"emit={emit_fn}")
+
+            # Ordinary HTTP 200 page whose evaluated URL tries to spoof chrome-error:// must NOT rewrite.
+            ok_page = _FakeZDPage(
+                target_url="https://docs.example.com/err",
+                emit_frame_nav=True,
+                status=200,
+            )
+
+            class _FakeBrowserOK:
+                async def get(self, _u: str) -> Any:
+                    return ok_page
+
+                async def stop(self) -> None:
+                    return None
+
+            async def _fake_start_ok(**_kw: Any) -> Any:
+                return _FakeBrowserOK()
+
+            fake_zd.start = _fake_start_ok
+            ok_req = ScrapeRequest(url="https://docs.example.com/err", timeout_ms=5000, capture_screenshot=False)
+            ok_res = _asyncio.run(zd_mod._scrape_async(ok_req))
+            self.assertEqual(ok_res.final_url, "https://docs.example.com/err")
+            self.assertEqual(ok_res.http_status, 200)
+            ok_payload = _build_scrape_response(
+                ok_req,
+                ok_res,
+                timing_ms=50,
+                peak_memory_mb=10.0,
+                memory_scope="container_cgroup",
+                supports_screenshots=True,
+            )
+            self.assertEqual(ok_payload["error_kind"], "")
+            self.assertEqual(ok_payload["http_status"], 200)
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+            if prev_zd_cdp is None:
+                sys.modules.pop("zendriver.cdp", None)
+            else:
+                sys.modules["zendriver.cdp"] = prev_zd_cdp
+
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (
             '<html><head><title>dest.example.net</title></head>'
