@@ -119,21 +119,6 @@ async def _read_zendriver_snapshot(
                 cap_url_before = target_url
                 status_before = 0
                 headers_before = {}
-            elif status_before <= 0 and hasattr(page, "send") and hasattr(cdp, "page") and hasattr(cdp.page, "get_frame_tree"):
-                rem_tree = deadline - time.monotonic()
-                if rem_tree > 0.3:
-                    try:
-                        tree = await asyncio.wait_for(
-                            page.send(cdp.page.get_frame_tree()),
-                            timeout=min(1.5, rem_tree),
-                        )
-                        frame_url = str(getattr(getattr(tree, "frame", None), "url", "") or "").strip()
-                        if frame_url.lower().startswith("chrome-error://"):
-                            cap_url_before = frame_url
-                            status_before = 0
-                            headers_before = {}
-                    except Exception:
-                        pass
 
         parsed: dict[str, Any] | None = None
         rem_eval = deadline - time.monotonic()

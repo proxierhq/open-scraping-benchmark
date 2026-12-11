@@ -3657,14 +3657,18 @@ if __name__ == "__main__":
             self.assertLess(time.monotonic() - t0_zd, 3.0)
             self.assertEqual(stalling_res.http_status, 200)
 
-            # _read_zendriver_snapshot must recompute remaining budget after get_frame_tree()
-            # so combined CDP calls stay bounded by deadline, and must preserve ordinary page.url
-            # when fallback window.location.href evaluation fails after a redirect.
+            # _read_zendriver_snapshot must prioritize the DOM snapshot without spending capture
+            # budget on a pre-eval Page.getFrameTree round-trip, returning both HTML and redirected
+            # final URL within budget.
             class _SlowTreeAndEvalPage:
                 url = "https://redirected.example.com/final"
                 target = types.SimpleNamespace(url="https://redirected.example.com/final")
 
+                def __init__(self) -> None:
+                    self.tree_calls = 0
+
                 async def send(self, _cmd: Any) -> Any:
+                    self.tree_calls += 1
                     await _asyncio.sleep(0.35)
                     return types.SimpleNamespace(frame=types.SimpleNamespace(id_="main-1", url=self.url))
 
@@ -3675,15 +3679,22 @@ if __name__ == "__main__":
                 async def get_content(self) -> str:
                     return "<html><body>ok</body></html>"
 
+            slow_page = _SlowTreeAndEvalPage()
             t0_snap = time.monotonic()
-            _asyncio.run(
+            slow_snap = _asyncio.run(
                 zd_mod._read_zendriver_snapshot(
-                    _SlowTreeAndEvalPage(),
+                    slow_page,
                     init_cdp_nav_state(),
                     time.monotonic() + 0.5,
                 )
             )
-            self.assertLess(time.monotonic() - t0_snap, 0.62)
+            self.assertLess(time.monotonic() - t0_snap, 0.48)
+            self.assertEqual(slow_page.tree_calls, 0)
+            self.assertEqual(slow_snap["html"], "<html><body>ok</body></html>")
+            self.assertEqual(
+                select_cdp_final_url(slow_snap["cap_url"], slow_snap["url"], "https://origin.example.com/start"),
+                "https://redirected.example.com/final",
+            )
 
             class _RedirectFallbackPage:
                 url = "https://redirected.example.com/final"

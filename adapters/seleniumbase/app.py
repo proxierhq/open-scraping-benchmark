@@ -95,16 +95,6 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
                 cap_url_before = target_url
                 status_before = 0
                 headers_before = {}
-            elif status_before <= 0 and sb_page is not None and (deadline - time.monotonic()) > 0.3:
-                try:
-                    tree = _cdp_run_bounded(sb, sb_page.send(mycdp.page.get_frame_tree()), deadline, cap_sec=1.5)
-                    frame_url = str(getattr(getattr(tree, "frame", None), "url", "") or "").strip()
-                    if frame_url.lower().startswith("chrome-error://"):
-                        cap_url_before = frame_url
-                        status_before = 0
-                        headers_before = {}
-                except Exception:
-                    pass
 
         parsed: dict[str, Any] | None = None
         try:
