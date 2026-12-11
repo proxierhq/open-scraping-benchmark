@@ -596,10 +596,20 @@ func TestBuildJevRequestExtendedStateAndTightenedCriteria(t *testing.T) {
 
 	verdictQ := req.Questions["verdict"]
 	blockedCriteria := strings.ToLower(verdictQ.Criteria[string(VerdictBlocked)])
-	for _, want := range []string{"continue shopping", "verify device", "login/consent", "degraded_blank", "degraded_empty_body"} {
+	for _, want := range []string{"continue shopping", "verify device", "login/consent", "degraded_blank", "degraded_empty_body", "prove your humanity"} {
 		if !strings.Contains(blockedCriteria, want) {
 			t.Errorf("Jev blocked criteria missing %q: %s", want, verdictQ.Criteria[string(VerdictBlocked)])
 		}
+	}
+	passCriteria := strings.ToLower(verdictQ.Criteria[string(VerdictPass)])
+	for _, want := range []string{"private subreddit", "private/restricted/banned"} {
+		if !strings.Contains(passCriteria, want) {
+			t.Errorf("Jev pass criteria missing %q: %s", want, verdictQ.Criteria[string(VerdictPass)])
+		}
+	}
+	noulInstr := strings.ToLower(req.Questions["is_blocked_or_challenge"].Instructions)
+	if !strings.Contains(noulInstr, "private/restricted/banned") {
+		t.Errorf("Jev is_blocked_or_challenge instructions missing private/restricted/banned guidance: %s", req.Questions["is_blocked_or_challenge"].Instructions)
 	}
 
 	// Verify body_bytes == 0 omits visible_text_ratio and empty text sets visible_text_chars == 0.
