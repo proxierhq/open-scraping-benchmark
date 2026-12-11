@@ -444,18 +444,6 @@ export async function encodeScreenshotWebpB64(
 }
 
 const URL_IN_ERROR_RE = /https?:\/\/[^\s"'<>)]+/gi;
-const HTML_ASCII_WS_RE = /[ \t\n\f\r]+/;
-const HTML_RAW_OR_RCDATA_TAGS = new Set([
-  "script",
-  "style",
-  "textarea",
-  "title",
-  "xmp",
-  "iframe",
-  "noembed",
-  "noframes",
-  "noscript",
-]);
 const CHROME_PROXY_ERROR_CODES = [
   "ERR_TUNNEL_CONNECTION_FAILED",
   "ERR_PROXY_CONNECTION_FAILED",
@@ -470,201 +458,6 @@ const EXPLICIT_PROXY_ERROR_TOKENS = [
   "proxyconnect",
 ];
 
-function isAsciiWs(ch) {
-  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
-}
-
-function hasExactHtmlClassToken(classAttr, token) {
-  if (!classAttr) return false;
-  return classAttr.toLowerCase().split(HTML_ASCII_WS_RE).includes(token);
-}
-
-// Minimal quote-aware HTML tokenizer for detecting Chromium's built-in proxy neterror DOM
-// without being fooled by `>` inside quoted attributes, comments, scripts, styles, or non-ASCII whitespace.
-function scanChromeNeterrorHtml(html) {
-  const src = String(html || "");
-  const n = src.length;
-  let i = 0;
-  let hasNeterrorBody = false;
-  let hasMainFrameError = false;
-  let errorCode = "";
-  let skipRawTag = ""; // "script" | "style"
-  let templateDepth = 0;
-  let errorCodeDivDepth = 0;
-  let errorCodeText = "";
-
-  while (i < n) {
-    const lt = src.indexOf("<", i);
-    if (lt === -1) {
-      if (!skipRawTag && templateDepth === 0 && errorCodeDivDepth === 1) {
-        errorCodeText += src.slice(i);
-      }
-      break;
-    }
-    if (lt > i && !skipRawTag && templateDepth === 0 && errorCodeDivDepth === 1) {
-      errorCodeText += src.slice(i, lt);
-    }
-
-    // HTML comment <!-- ... -->
-    if (!skipRawTag && src.startsWith("<!--", lt)) {
-      const endComment = src.indexOf("-->", lt + 4);
-      i = endComment === -1 ? n : endComment + 3;
-      continue;
-    }
-
-    // Raw text elements (<script>, <style>): scan directly for matching closing tag.
-    if (skipRawTag) {
-      const closeRe = new RegExp(`</${skipRawTag}(?=[ \\t\\n\\f\\r/>])`, "gi");
-      closeRe.lastIndex = lt;
-      const m = closeRe.exec(src);
-      if (!m) {
-        break;
-      }
-      const closeGt = src.indexOf(">", m.index + skipRawTag.length + 2);
-      i = closeGt === -1 ? n : closeGt + 1;
-      skipRawTag = "";
-      continue;
-    }
-
-    // Declarations / processing instructions (<!DOCTYPE ...>, <?...?>)
-    const nextCh = src[lt + 1] || "";
-    if (nextCh === "!" || nextCh === "?") {
-      const gt = src.indexOf(">", lt + 2);
-      i = gt === -1 ? n : gt + 1;
-      continue;
-    }
-
-    // Start or end tag (HTML tag name starts with ASCII alpha and ends at ASCII whitespace, '/', or '>')
-    let p = lt + 1;
-    let isClosing = false;
-    if (src[p] === "/") {
-      isClosing = true;
-      p++;
-    }
-    const nameStart = p;
-    if (p < n && /[A-Za-z]/.test(src[p])) {
-      p++;
-      while (p < n && !isAsciiWs(src[p]) && src[p] !== "/" && src[p] !== ">") {
-        p++;
-      }
-    }
-    const tagName = src.slice(nameStart, p).toLowerCase();
-    if (!tagName) {
-      if (isClosing) {
-        // Per HTML end-tag-open state: `</` not followed by an ASCII alpha enters bogus comment state until `>`.
-        const gt = src.indexOf(">", p);
-        i = gt === -1 ? n : gt + 1;
-      } else {
-        i = lt + 1;
-      }
-      continue;
-    }
-
-    const attrs = Object.create(null);
-    let selfClosing = false;
-    while (p < n) {
-      while (p < n && isAsciiWs(src[p])) p++;
-      if (p >= n) break;
-      if (src[p] === ">") {
-        p++;
-        break;
-      }
-      if (src[p] === "/") {
-        if (src[p + 1] === ">") {
-          selfClosing = true;
-          p += 2;
-          break;
-        }
-        p++;
-        continue;
-      }
-      const loopStart = p;
-      const attrStart = p;
-      while (p < n && !isAsciiWs(src[p]) && src[p] !== "=" && src[p] !== ">" && src[p] !== "/") {
-        p++;
-      }
-      const attrName = src.slice(attrStart, p).toLowerCase();
-      while (p < n && isAsciiWs(src[p])) p++;
-      let attrVal = "";
-      if (p < n && src[p] === "=") {
-        p++;
-        while (p < n && isAsciiWs(src[p])) p++;
-        if (p < n && (src[p] === '"' || src[p] === "'")) {
-          const quote = src[p++];
-          const valStart = p;
-          const endQuote = src.indexOf(quote, p);
-          if (endQuote === -1) {
-            attrVal = src.slice(valStart);
-            p = n;
-          } else {
-            attrVal = src.slice(valStart, endQuote);
-            p = endQuote + 1;
-          }
-        } else {
-          const valStart = p;
-          while (p < n && !isAsciiWs(src[p]) && src[p] !== ">") p++;
-          attrVal = src.slice(valStart, p);
-        }
-      }
-      if (attrName && !(attrName in attrs)) {
-        attrs[attrName] = attrVal;
-      }
-      if (p === loopStart) {
-        p++;
-      }
-    }
-    i = p;
-
-    if (tagName === "template") {
-      if (isClosing) {
-        if (templateDepth > 0) templateDepth--;
-      } else if (!selfClosing) {
-        templateDepth++;
-      }
-      continue;
-    }
-    if (templateDepth > 0) {
-      continue;
-    }
-
-    if (!isClosing && !selfClosing && tagName === "plaintext") {
-      break;
-    }
-    if (!isClosing && !selfClosing && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
-      skipRawTag = tagName;
-      continue;
-    }
-
-    if (!isClosing) {
-      if (tagName === "body" && hasExactHtmlClassToken(attrs.class, "neterror")) {
-        hasNeterrorBody = true;
-      } else if (tagName === "div") {
-        if (String(attrs.id || "").trim().toLowerCase() === "main-frame-error") {
-          hasMainFrameError = true;
-        }
-        if (!selfClosing) {
-          if (errorCodeDivDepth > 0) {
-            errorCodeDivDepth++;
-          } else if (hasExactHtmlClassToken(attrs.class, "error-code")) {
-            errorCodeDivDepth = 1;
-            errorCodeText = "";
-          }
-        }
-      }
-    } else if (tagName === "div" && errorCodeDivDepth > 0) {
-      errorCodeDivDepth--;
-      if (errorCodeDivDepth === 0 && !errorCode) {
-        const candidate = errorCodeText.trim().toUpperCase();
-        if (CHROME_PROXY_ERROR_CODES.includes(candidate)) {
-          errorCode = candidate;
-        }
-      }
-    }
-  }
-
-  return hasNeterrorBody && hasMainFrameError ? errorCode : "";
-}
-
 function extractDiagnosticText(err, { stripUrls = false } = {}) {
   const name = String(err?.name || "").toLowerCase();
   let msg = String(err?.message || err || "").toLowerCase();
@@ -678,20 +471,17 @@ function extractDiagnosticText(err, { stripUrls = false } = {}) {
   return `${name} ${msg}`;
 }
 
-function detectChromeProxyErrorCode(html, finalUrl, visibleText) {
-  const lowerUrl = String(finalUrl || "").trim().toLowerCase();
-  if (lowerUrl.startsWith("chrome-error://")) {
-    const upperText = String(visibleText || "").toUpperCase();
-    for (const code of CHROME_PROXY_ERROR_CODES) {
-      if (upperText.includes(code)) {
-        return code;
-      }
-    }
-  }
-  if (!html) {
+function detectChromeProxyErrorCode(finalUrl, visibleText) {
+  if (!String(finalUrl || "").trim().toLowerCase().startsWith("chrome-error://")) {
     return "";
   }
-  return scanChromeNeterrorHtml(html);
+  const upperText = String(visibleText || "").toUpperCase();
+  for (const code of CHROME_PROXY_ERROR_CODES) {
+    if (upperText.includes(code)) {
+      return code;
+    }
+  }
+  return "";
 }
 
 export function classifyErrorKind(err) {
@@ -1024,7 +814,7 @@ async function buildScrapeResponse({
   let skipScreenshot = false;
 
   if (!errorKind && httpStatus !== 407) {
-    const chromeProxyCode = detectChromeProxyErrorCode(html, finalUrl, visibleText);
+    const chromeProxyCode = detectChromeProxyErrorCode(finalUrl, visibleText);
     if (chromeProxyCode) {
       httpStatus = 0;
       title = "";
@@ -1573,15 +1363,17 @@ export async function readRenderedSnapshot(
             }
             sample = normText.slice(0, cutIdx);
           }
+          const docUri = typeof document.documentURI === "string" ? document.documentURI : "";
           const locHref = window.location && typeof window.location.href === "string"
             ? window.location.href
             : "";
+          const pageUrl = docUri.toLowerCase().startsWith("chrome-error://") ? docUri : locHref;
           return {
             html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
             innerText: sample,
             innerTextLen: cpLen,
             title: typeof document.title === "string" ? document.title : "",
-            url: locHref,
+            url: pageUrl,
           };
         }, limit);
 

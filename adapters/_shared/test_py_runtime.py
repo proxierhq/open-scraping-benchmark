@@ -3033,8 +3033,20 @@ if __name__ == "__main__":
             "network_error",
         )
 
-    def test_build_scrape_response_normalizes_chromium_neterror_dom_without_affecting_articles(self) -> None:
-        from _shared.py_runtime import ScrapeRequest, ScrapeResult, _build_scrape_response
+    def test_build_scrape_response_normalizes_chrome_error_url_without_affecting_http_pages(self) -> None:
+        from _shared.py_runtime import (
+            RENDERED_SNAPSHOT_CDP_JS,
+            RENDERED_SNAPSHOT_PLAYWRIGHT_JS,
+            ScrapeRequest,
+            ScrapeResult,
+            _build_scrape_response,
+        )
+
+        # Snapshot JS scripts report chrome-error:// documentURI instead of hiding it behind window.location.href.
+        self.assertIn("document.documentURI", RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
+        self.assertIn("chrome-error://", RENDERED_SNAPSHOT_PLAYWRIGHT_JS)
+        self.assertIn("document.documentURI", RENDERED_SNAPSHOT_CDP_JS)
+        self.assertIn("chrome-error://", RENDERED_SNAPSHOT_CDP_JS)
 
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (
@@ -3047,7 +3059,7 @@ if __name__ == "__main__":
         )
         payload = _build_scrape_response(
             req,
-            ScrapeResult(http_status=200, final_url=req.url, html=neterror_html),
+            ScrapeResult(http_status=200, final_url="chrome-error://chromewebdata/", html=neterror_html),
             timing_ms=100,
             peak_memory_mb=12.0,
             memory_scope="container_cgroup",
@@ -3058,36 +3070,16 @@ if __name__ == "__main__":
         self.assertEqual(payload["http_status"], 0)
         self.assertEqual(payload["visible_text_sample"], "")
 
-        article_html = (
-            "<html><head><title>Proxy Errors</title></head><body>"
-            '<!-- id="main-frame-error" class="neterror" class="error-code" -->'
-            "<p>This site can't be reached. ERR_PROXY_CONNECTION_FAILED occurs when CONNECT fails.</p>"
-            "</body></html>"
-        )
-        article_payload = _build_scrape_response(
-            req,
-            ScrapeResult(http_status=200, final_url="https://docs.example.com/err", html=article_html),
-            timing_ms=100,
-            peak_memory_mb=12.0,
-            memory_scope="container_cgroup",
-            supports_screenshots=False,
-        )
-        self.assertEqual(article_payload["error_kind"], "")
-        self.assertEqual(article_payload["http_status"], 200)
-        self.assertIn("ERR_PROXY_CONNECTION_FAILED", article_payload["visible_text_sample"])
-
-        # data-class/data-id attributes and hyphenated class tokens like docs-neterror/docs-error-code
-        # must NEVER match Chromium's built-in neterror elements.
+        # Ordinary HTTPS HTTP-200 pages — even if they embed literal Chromium neterror markup,
+        # <textarea/>, <xmp>, or <template><noscript> examples — must NEVER be rewritten.
         for decoy_html in (
-            '<html><body data-class="neterror"><div data-id="main-frame-error"><div data-class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-            '<html><body class="docs-neterror"><div id="main-frame-error"><div class="docs-error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-            '<html><body class="docs\u00a0neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-            '<html><head><title>Docs</title></head><body><textarea><body class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></textarea></body></html>',
-            '<html><head><title>Docs</title></head><body><xmp><body class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></xmp></body></html>',
+            neterror_html,
+            '<html><head><title>Docs</title></head><body><textarea/>' + neterror_html + "</body></html>",
+            '<html><head><title>Docs</title></head><body><template><noscript></template></noscript></template>' + neterror_html + "</body></html>",
         ):
             decoy_payload = _build_scrape_response(
                 req,
-                ScrapeResult(http_status=200, final_url="https://docs.example.com/decoy", html=decoy_html),
+                ScrapeResult(http_status=200, final_url="https://docs.example.com/chrome-errors", html=decoy_html),
                 timing_ms=100,
                 peak_memory_mb=12.0,
                 memory_scope="container_cgroup",

@@ -429,7 +429,6 @@ def encode_screenshot_webp_b64(
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
-_HTML_ASCII_WS_RE = re.compile(r"[ \t\n\f\r]+")
 _CHROME_PROXY_ERROR_CODES = (
     "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_PROXY_CONNECTION_FAILED",
@@ -450,84 +449,6 @@ _EXPLICIT_PROXY_ERROR_TOKENS = (
 )
 
 
-_HTML_IGNORED_CONTAINER_TAGS = frozenset(
-    (
-        "script",
-        "style",
-        "template",
-        "textarea",
-        "title",
-        "xmp",
-        "iframe",
-        "noembed",
-        "noframes",
-        "noscript",
-    )
-)
-
-
-class _ChromeNeterrorParser(HTMLParser):
-    """Minimal HTML parser detecting Chromium's built-in proxy neterror DOM elements."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.has_neterror_body = False
-        self.has_main_frame_error = False
-        self.error_code = ""
-        self._skip_stack: list[str] = []
-        self._in_plaintext = False
-        self._in_error_code_div = 0
-        self._error_code_parts: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self._in_plaintext:
-            return
-        t = tag.lower()
-        if self._skip_stack:
-            if t == "template" and self._skip_stack[-1] == "template":
-                self._skip_stack.append("template")
-            return
-        if t == "plaintext":
-            self._in_plaintext = True
-            return
-        if t in _HTML_IGNORED_CONTAINER_TAGS:
-            self._skip_stack.append(t)
-            return
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if t == "body":
-            classes = [tok for tok in _HTML_ASCII_WS_RE.split(attr_map.get("class", "").lower()) if tok]
-            if "neterror" in classes:
-                self.has_neterror_body = True
-        elif t == "div":
-            if attr_map.get("id", "").strip().lower() == "main-frame-error":
-                self.has_main_frame_error = True
-            classes = [tok for tok in _HTML_ASCII_WS_RE.split(attr_map.get("class", "").lower()) if tok]
-            if self._in_error_code_div > 0:
-                self._in_error_code_div += 1
-            elif "error-code" in classes:
-                self._in_error_code_div = 1
-                self._error_code_parts = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if self._in_plaintext:
-            return
-        t = tag.lower()
-        if self._skip_stack:
-            if t == self._skip_stack[-1]:
-                self._skip_stack.pop()
-            return
-        if t == "div" and self._in_error_code_div > 0:
-            self._in_error_code_div -= 1
-            if self._in_error_code_div == 0 and not self.error_code:
-                candidate = "".join(self._error_code_parts).strip().upper()
-                if candidate in _CHROME_PROXY_ERROR_CODES:
-                    self.error_code = candidate
-
-    def handle_data(self, data: str) -> None:
-        if not self._in_plaintext and not self._skip_stack and self._in_error_code_div == 1:
-            self._error_code_parts.append(data)
-
-
 def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) -> str:
     """Return lowercased primary diagnostic text without Playwright call logs (and optionally URLs)."""
     name = type(exc).__name__.lower()
@@ -539,25 +460,14 @@ def _extract_diagnostic_text(exc: BaseException, *, strip_urls: bool = False) ->
     return f"{name} {msg}"
 
 
-def _detect_chrome_proxy_error_code(html: str, final_url: str, visible_text: str) -> str:
-    """Detect Chromium's built-in neterror page for proxy/tunnel failures from parsed DOM elements."""
-    lower_url = (final_url or "").strip().lower()
-    if lower_url.startswith("chrome-error://"):
-        upper_text = (visible_text or "").upper()
-        for code in _CHROME_PROXY_ERROR_CODES:
-            if code in upper_text:
-                return code
-
-    if not html:
+def _detect_chrome_proxy_error_code(final_url: str, visible_text: str) -> str:
+    """Detect Chromium's built-in chrome-error:// proxy/tunnel failure page."""
+    if not (final_url or "").strip().lower().startswith("chrome-error://"):
         return ""
-    parser = _ChromeNeterrorParser()
-    try:
-        parser.feed(html)
-        parser.close()
-    except Exception:
-        return ""
-    if parser.has_neterror_body and parser.has_main_frame_error and parser.error_code:
-        return parser.error_code
+    upper_text = (visible_text or "").upper()
+    for code in _CHROME_PROXY_ERROR_CODES:
+        if code in upper_text:
+            return code
     return ""
 
 
@@ -770,7 +680,7 @@ def _build_scrape_response(
     http_status = int(res.http_status)
 
     if not error_kind and http_status != 407:
-        chrome_proxy_code = _detect_chrome_proxy_error_code(res.html, final_url, visible_text)
+        chrome_proxy_code = _detect_chrome_proxy_error_code(final_url, visible_text)
         if chrome_proxy_code:
             http_status = 0
             title = ""
@@ -1098,15 +1008,17 @@ RENDERED_SNAPSHOT_PLAYWRIGHT_JS = f"""() => {{
     }}
     sample = normText.slice(0, cutIdx);
   }}
+  const docUri = typeof document.documentURI === "string" ? document.documentURI : "";
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
+  const pageUrl = docUri.toLowerCase().startsWith("chrome-error://") ? docUri : locHref;
   return {{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
     innerText: sample,
     innerTextLen: cpLen,
     title: typeof document.title === "string" ? document.title : "",
-    url: locHref,
+    url: pageUrl,
   }};
 }}"""
 
@@ -1132,15 +1044,17 @@ RENDERED_SNAPSHOT_CDP_JS = f"""(() => {{
     }}
     sample = normText.slice(0, cutIdx);
   }}
+  const docUri = typeof document.documentURI === "string" ? document.documentURI : "";
   const locHref = (window.location && typeof window.location.href === "string")
     ? window.location.href
     : "";
+  const pageUrl = docUri.toLowerCase().startsWith("chrome-error://") ? docUri : locHref;
   return JSON.stringify({{
     html: docEl && typeof docEl.outerHTML === "string" ? docEl.outerHTML : "",
     innerText: sample,
     innerTextLen: cpLen,
     title: typeof document.title === "string" ? document.title : "",
-    url: locHref,
+    url: pageUrl,
   }});
 }})()"""
 

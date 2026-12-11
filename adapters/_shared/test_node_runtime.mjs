@@ -1576,111 +1576,55 @@ test("classifyErrorKind classifies explicit proxy tunnel failures without matchi
   );
 });
 
-test("buildScrapeResponse normalizes Chromium neterror proxy DOM without erasing ordinary articles", async () => {
+test("buildScrapeResponse normalizes chrome-error:// proxy pages without erasing ordinary HTTP pages", async () => {
+  const neterrorHtml =
+    '<html><head><title>dest.example.net</title></head><body id="t" class="neterror"><div id="main-frame-error"><p>There is something wrong with the proxy server.</p><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>';
   const srv = createAdapterServer({
     adapterSlug: "test-chrome-neterror",
     supportsScreenshots: false,
     scrapeFn: async (req) => {
-      if (req.url.includes("neterror-gt-attr")) {
+      if (req.url.includes("chrome-error-page")) {
         return {
           http_status: 200,
-          final_url: req.url,
-          html: '<html><body title="value > label" class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+          final_url: "chrome-error://chromewebdata/",
+          html: neterrorHtml,
         };
       }
-      if (req.url.includes("neterror")) {
+      if (req.url.includes("textarea-self-close")) {
         return {
           http_status: 200,
           final_url: req.url,
-          html: '<html><head><title>dest.example.net</title></head><body id="t" class="neterror"><div id="main-frame-error"><p>There is something wrong with the proxy server.</p><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
+          html: `<html><head><title>Docs</title></head><body><textarea/>${neterrorHtml}</body></html>`,
         };
       }
-      if (req.url.includes("quoted-gt-decoy")) {
+      if (req.url.includes("template-noscript")) {
         return {
           http_status: 200,
           final_url: req.url,
-          html: '<html><body title="example class=\'neterror\' > diagram"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-        };
-      }
-      if (req.url.includes("nbsp-class")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><body class="docs\u00a0neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-        };
-      }
-      if (req.url.includes("data-attr")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><body data-class="neterror"><div data-id="main-frame-error"><div data-class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-        };
-      }
-      if (req.url.includes("hyphen-class")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><body class="docs-neterror"><div id="main-frame-error"><div class="docs-error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-        };
-      }
-      if (req.url.includes("malformed-slash")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><body class="docs" / data-x="1"><div / id="x">ERR_PROXY_CONNECTION_FAILED</div></body></html>',
-        };
-      }
-      if (req.url.includes("dotted-tag")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><body class="neterror"><div.example-widget id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div.example-widget></body></html>',
-        };
-      }
-      if (req.url.includes("bogus-end-tag")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><head><title>Docs</title></head><body></1 <body class="neterror">><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></html>',
-        };
-      }
-      if (req.url.includes("textarea-example")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><head><title>Docs</title></head><body><textarea><body class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></textarea></body></html>',
-        };
-      }
-      if (req.url.includes("xmp-example")) {
-        return {
-          http_status: 200,
-          final_url: req.url,
-          html: '<html><head><title>Docs</title></head><body><xmp><body class="neterror"><div id="main-frame-error"><div class="error-code">ERR_PROXY_CONNECTION_FAILED</div></div></body></xmp></body></html>',
+          html: `<html><head><title>Docs</title></head><body><template><noscript></template></noscript></template>${neterrorHtml}</body></html>`,
         };
       }
       return {
         http_status: 200,
         final_url: req.url,
-        html: '<html><head><title>Docs</title></head><body><!-- id="main-frame-error" class="neterror" class="error-code" --><p>This site can\'t be reached. ERR_PROXY_CONNECTION_FAILED guide.</p></body></html>',
+        html: neterrorHtml,
       };
     },
   });
   await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
   try {
     const { port } = srv.address();
-    for (const errPath of ["neterror", "neterror-gt-attr"]) {
-      const rErr = await fetch(`http://127.0.0.1:${port}/scrape`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url: `https://example.com/${errPath}`, timeout_ms: 5000 }),
-      }).then((r) => r.json());
-      assert.equal(rErr.error_kind, "proxy_error");
-      assert.match(rErr.error_message, /ERR_PROXY_CONNECTION_FAILED/);
-      assert.equal(rErr.http_status, 0);
-      assert.equal(rErr.visible_text_sample, "");
-    }
+    const rErr = await fetch(`http://127.0.0.1:${port}/scrape`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/chrome-error-page", timeout_ms: 5000 }),
+    }).then((r) => r.json());
+    assert.equal(rErr.error_kind, "proxy_error");
+    assert.match(rErr.error_message, /ERR_PROXY_CONNECTION_FAILED/);
+    assert.equal(rErr.http_status, 0);
+    assert.equal(rErr.visible_text_sample, "");
 
-    for (const pathSuffix of ["docs", "data-attr", "hyphen-class", "quoted-gt-decoy", "nbsp-class", "malformed-slash", "dotted-tag", "bogus-end-tag", "textarea-example", "xmp-example"]) {
+    for (const pathSuffix of ["docs", "textarea-self-close", "template-noscript"]) {
       const rDoc = await fetch(`http://127.0.0.1:${port}/scrape`, {
         method: "POST",
         headers: { "content-type": "application/json" },
