@@ -466,12 +466,6 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             try:
                 from botasaurus_driver import cdp as b_cdp  # type: ignore
 
-                if hasattr(driver, "run_cdp_command") and hasattr(b_cdp, "page") and hasattr(b_cdp.page, "enable"):
-                    try:
-                        driver.run_cdp_command(b_cdp.page.enable())
-                    except Exception:
-                        pass
-
                 def _on_frame_navigated(event: Any) -> None:
                     try:
                         frame = getattr(event, "frame", None)
