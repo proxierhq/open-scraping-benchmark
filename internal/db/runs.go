@@ -660,6 +660,34 @@ func (s *Store) InsertAttempt(ctx context.Context, a Attempt) (int64, error) {
 // any newly staged unused screenshot remains in bench.pending_screenshot_deletions for
 // janitor cleanup and the existing attempt ID is returned.
 func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, bool, error) {
+	return s.insertAttemptIdempotent(ctx, a, "", 0, "")
+}
+
+// InsertAttemptIdempotentWithVersion atomically verifies any active job claim
+// (when jobID > 0), records the contender's observed runtime version on
+// bench.run_contender_rollups (when version != ""), and inserts the attempt
+// idempotently inside a single PostgreSQL transaction. Either both the attempt
+// and version commit together or both roll back on error/lease loss.
+func (s *Store) InsertAttemptIdempotentWithVersion(
+	ctx context.Context,
+	a Attempt,
+	version string,
+	jobID int64,
+	claimToken string,
+) (int64, bool, error) {
+	if jobID > 0 && !IsValidUUID(claimToken) {
+		return 0, false, ErrJobLeaseLost
+	}
+	return s.insertAttemptIdempotent(ctx, a, version, jobID, claimToken)
+}
+
+func (s *Store) insertAttemptIdempotent(
+	ctx context.Context,
+	a Attempt,
+	version string,
+	jobID int64,
+	claimToken string,
+) (int64, bool, error) {
 	if s == nil || s.pool == nil {
 		return 0, false, errors.New("db store pool is nil")
 	}
@@ -687,6 +715,59 @@ func (s *Store) InsertAttemptIdempotent(ctx context.Context, a Attempt) (int64, 
 		return 0, false, fmt.Errorf("begin insert attempt tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if jobID > 0 {
+		var lockedID int64
+		if err := tx.QueryRow(ctx, `
+			SELECT id
+			FROM bench.jobs
+			WHERE id = $1
+			  AND run_id = $2::uuid
+			  AND status = 'running'
+			  AND claim_token = $3::uuid
+			  AND lease_expires_at IS NOT NULL
+			FOR UPDATE
+		`, jobID, a.RunID, claimToken).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return 0, false, ErrJobLeaseLost
+			}
+			return 0, false, fmt.Errorf("verify active claim for run %s job %d: %w", a.RunID, jobID, err)
+		}
+
+		var unexpired bool
+		if err := tx.QueryRow(ctx, `
+			SELECT lease_expires_at > clock_timestamp()
+			FROM bench.jobs
+			WHERE id = $1
+		`, lockedID).Scan(&unexpired); err != nil {
+			return 0, false, fmt.Errorf("check active lease expiry for run %s job %d: %w", a.RunID, jobID, err)
+		}
+		if !unexpired {
+			return 0, false, ErrJobLeaseLost
+		}
+	}
+
+	trimmedVersion := strings.TrimSpace(version)
+	if trimmedVersion != "" {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('proxier-rollup:' || $1))`, a.RunID); err != nil {
+			return 0, false, fmt.Errorf("acquire rollup lock for run %s: %w", a.RunID, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO bench.run_contender_rollups (
+				run_id, contender_slug, installed_version,
+				total_attempts, pass_count, blocked_count, error_count,
+				success_rate
+			)
+			SELECT r.id, $2, $3, 0, 0, 0, 0, 0
+			FROM bench.runs r
+			WHERE r.id = $1::uuid
+			  AND r.status IN ('queued', 'running')
+			ON CONFLICT (run_id, contender_slug) DO UPDATE SET
+				installed_version = COALESCE(bench.run_contender_rollups.installed_version, EXCLUDED.installed_version)
+		`, a.RunID, a.ContenderSlug, trimmedVersion); err != nil {
+			return 0, false, fmt.Errorf("record run contender version (%s, %s): %w", a.RunID, a.ContenderSlug, err)
+		}
+	}
 
 	var id int64
 	inserted := true

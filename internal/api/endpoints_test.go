@@ -826,6 +826,78 @@ func TestLiveTestSSEStreamAndZeroLeakage(t *testing.T) {
 	}
 }
 
+func TestLiveTestEventsStreamEmitsRunningStatus(t *testing.T) {
+	store := newFakeBenchStore()
+	hub := runner.NewEventHub()
+
+	runID := "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+	host := "example.org"
+	targetURL := "https://example.org"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "live",
+		Status:         "queued",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+	}
+
+	handler := NewHandler(ServerOptions{
+		BenchStore:           store,
+		Events:               hub,
+		SSEHeartbeatInterval: 50 * time.Millisecond,
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		startedAt := time.Now().UTC()
+		hub.Publish(runID, runner.Event{
+			Type:  runner.EventTypeStatus,
+			RunID: runID,
+			Status: &runner.StatusPayload{
+				RunID:     runID,
+				Status:    "running",
+				StartedAt: &startedAt,
+			},
+		})
+		time.Sleep(20 * time.Millisecond)
+		completedAt := time.Now().UTC()
+		hub.Publish(runID, runner.Event{
+			Type:  runner.EventTypeDone,
+			RunID: runID,
+			Done: &runner.DonePayload{
+				RunID:       runID,
+				Status:      "completed",
+				CompletedAt: &completedAt,
+			},
+		})
+	}()
+
+	resp, err := http.Get(srv.URL + "/api/v1/live-tests/" + runID + "/events")
+	if err != nil {
+		t.Fatalf("GET SSE events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var body strings.Builder
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		body.WriteString(scanner.Text())
+		body.WriteByte('\n')
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("read SSE stream: %v", err)
+	}
+	text := body.String()
+	if !strings.Contains(text, "event: status\n") || !strings.Contains(text, `"status":"running"`) {
+		t.Fatalf("expected running status event in SSE stream, got:\n%s", text)
+	}
+	if !strings.Contains(text, "event: done\n") {
+		t.Fatalf("expected done event in SSE stream, got:\n%s", text)
+	}
+}
+
 func TestFlagsAndAdminInternalAPI(t *testing.T) {
 	store := newFakeBenchStore()
 	store.contenders["playwright"] = db.Contender{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true}

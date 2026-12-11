@@ -50,8 +50,11 @@ type memRunStore struct {
 	stagedScreenshots     map[string]bool
 	failInsertAfter       int // if > 0, fail InsertAttemptIdempotent once this many attempts have been inserted
 	failInsertOnce        bool
+	failVersionWriteErr   error
 	failMarkCompletedOnce bool
 	listRunVersionsErr    error
+	activeClaimJobID      int64
+	activeClaimToken      string
 	nextAttID             int64
 	nextJobID             int64
 }
@@ -80,7 +83,10 @@ func (m *memRunStore) MarkRunRunning(_ context.Context, runID string, startedAt 
 	defer m.mu.Unlock()
 	r := m.runs[runID]
 	r.Status = "running"
-	r.StartedAt = &startedAt
+	if r.StartedAt == nil {
+		cp := startedAt
+		r.StartedAt = &cp
+	}
 	return nil
 }
 
@@ -189,9 +195,23 @@ func (m *memRunStore) StagePendingScreenshotDeletion(_ context.Context, screensh
 }
 
 func (m *memRunStore) InsertAttemptIdempotent(_ context.Context, a db.Attempt) (int64, bool, error) {
+	return m.insertAttemptWithVersion(a, "", 0, "")
+}
+
+func (m *memRunStore) InsertAttemptIdempotentWithVersion(_ context.Context, a db.Attempt, version string, jobID int64, claimToken string) (int64, bool, error) {
+	return m.insertAttemptWithVersion(a, version, jobID, claimToken)
+}
+
+func (m *memRunStore) insertAttemptWithVersion(a db.Attempt, version string, jobID int64, claimToken string) (int64, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if jobID > 0 && m.activeClaimJobID > 0 && (jobID != m.activeClaimJobID || claimToken != m.activeClaimToken) {
+		return 0, false, db.ErrJobLeaseLost
+	}
+	if strings.TrimSpace(version) != "" && m.failVersionWriteErr != nil {
+		return 0, false, m.failVersionWriteErr
+	}
 	if m.failInsertAfter > 0 && len(m.attempts) >= m.failInsertAfter && !m.failInsertOnce {
 		m.failInsertOnce = true
 		return 0, false, errors.New("simulated transient db failure")
@@ -200,6 +220,9 @@ func (m *memRunStore) InsertAttemptIdempotent(_ context.Context, a db.Attempt) (
 	key := makeWorkKey(a.ContenderSlug, a.TargetID, a.TargetURL)
 	for _, existing := range m.attempts {
 		if existing.RunID == a.RunID && makeWorkKey(existing.ContenderSlug, existing.TargetID, existing.TargetURL) == key {
+			if v := strings.TrimSpace(version); v != "" {
+				m.recordRunContenderVersionLocked(a.RunID, a.ContenderSlug, v)
+			}
 			return existing.ID, false, nil
 		}
 	}
@@ -209,6 +232,9 @@ func (m *memRunStore) InsertAttemptIdempotent(_ context.Context, a db.Attempt) (
 	m.attempts = append(m.attempts, a)
 	if a.ScreenshotID != nil {
 		delete(m.stagedScreenshots, *a.ScreenshotID)
+	}
+	if v := strings.TrimSpace(version); v != "" {
+		m.recordRunContenderVersionLocked(a.RunID, a.ContenderSlug, v)
 	}
 	return a.ID, true, nil
 }
@@ -263,6 +289,33 @@ func (m *memRunStore) ListRunInstalledVersions(_ context.Context, runID string) 
 		}
 	}
 	return out, nil
+}
+
+func (m *memRunStore) recordRunContenderVersionLocked(runID, slug, version string) {
+	run, ok := m.runs[runID]
+	if !ok || (run.Status != "queued" && run.Status != "running") {
+		return
+	}
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return
+	}
+	existing := m.rollups[runID]
+	for i := range existing {
+		if existing[i].ContenderSlug == slug {
+			if existing[i].InstalledVersion == nil || strings.TrimSpace(*existing[i].InstalledVersion) == "" {
+				cp := v
+				existing[i].InstalledVersion = &cp
+			}
+			m.rollups[runID] = existing
+			return
+		}
+	}
+	cp := v
+	m.rollups[runID] = append(existing, metrics.ContenderRollup{
+		ContenderSlug:    slug,
+		InstalledVersion: &cp,
+	})
 }
 
 func (m *memRunStore) EnqueueJob(_ context.Context, jobType, runID string, _ any, maxAttempts int) (*db.Job, error) {
@@ -705,9 +758,9 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 		t.Fatalf("live test attempts = %+v, want strictly 1 attempt for playwright (excluding cloakbrowser)", store.attempts)
 	}
 
-	// Expect 1 attempt event + 1 done event.
+	// Expect 1 status ("running") event + 1 attempt event + 1 done event.
 	var events []Event
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		select {
 		case ev := <-evCh:
 			events = append(events, ev)
@@ -715,18 +768,21 @@ func TestRunnerLiveTestSSEOriginOnlyEgressProxyAnd24hTTL(t *testing.T) {
 			t.Fatalf("timed out waiting for event %d", i)
 		}
 	}
-	if events[0].Type != EventTypeAttempt || events[0].Attempt == nil {
-		t.Fatalf("event[0] = %+v, want attempt event", events[0])
+	if events[0].Type != EventTypeStatus || events[0].Status == nil || events[0].Status.Status != "running" {
+		t.Fatalf("event[0] = %+v, want running status event", events[0])
+	}
+	if events[1].Type != EventTypeAttempt || events[1].Attempt == nil {
+		t.Fatalf("event[1] = %+v, want attempt event", events[1])
 	}
 	// Verify origin-only privacy on SSE attempt payload!
-	if events[0].Attempt.TargetURL != "https://example.org" {
-		t.Fatalf("SSE attempt target_url = %q, want https://example.org", events[0].Attempt.TargetURL)
+	if events[1].Attempt.TargetURL != "https://example.org" {
+		t.Fatalf("SSE attempt target_url = %q, want https://example.org", events[1].Attempt.TargetURL)
 	}
-	if events[0].Attempt.FinalURL == nil || *events[0].Attempt.FinalURL != "https://www.example.org" {
-		t.Fatalf("SSE attempt final_url = %v, want https://www.example.org", events[0].Attempt.FinalURL)
+	if events[1].Attempt.FinalURL == nil || *events[1].Attempt.FinalURL != "https://www.example.org" {
+		t.Fatalf("SSE attempt final_url = %v, want https://www.example.org", events[1].Attempt.FinalURL)
 	}
-	if events[1].Type != EventTypeDone || events[1].Done == nil || events[1].Done.Status != "completed" {
-		t.Fatalf("event[1] = %+v, want completed done event", events[1])
+	if events[2].Type != EventTypeDone || events[2].Done == nil || events[2].Done.Status != "completed" {
+		t.Fatalf("event[2] = %+v, want completed done event", events[2])
 	}
 
 	raw, _ := json.Marshal(events)
@@ -2488,6 +2544,339 @@ func TestRunnerPolicySkippedRetryDoesNotStampOldAttemptsWithNewVersion(t *testin
 	}
 	if len(store.rollups[runID]) != 1 || store.rollups[runID][0].InstalledVersion != nil {
 		t.Fatalf("rollup installed_version = %+v, want nil when retry dispatched zero scrapes", store.rollups[runID])
+	}
+}
+
+func TestRunnerResumedRunPreservesContenderVersionsRecordedBeforeRestart(t *testing.T) {
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	fastDone := make(chan struct{})
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var phase atomic.Int32
+	phase.Store(1)
+
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "0.73.0",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          80,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer fastSrv.Close()
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "0.5.3",
+			})
+			return
+		}
+		if phase.Load() == 1 {
+			select {
+			case <-slowStarted:
+			default:
+				close(slowStarted)
+			}
+			// Wait until phase 1 context is cancelled (simulating process restart
+			// after fast contender finished and persisted its version).
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusRequestTimeout)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          120,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer slowSrv.Close()
+
+	store := newMemRunStore()
+	runID := "88888888-8888-8888-8888-888888888888"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "queued",
+		RunnerLocation: "EU (Helsinki)",
+		JudgeMode:      "none",
+	}
+	store.contenders = []db.Contender{
+		{Slug: "clearcote", DisplayName: "Clearcote", Kind: "browser", Enabled: true},
+		{Slug: "scrapling", DisplayName: "Scrapling", Kind: "browser", Enabled: true},
+	}
+	store.targets = []db.Target{
+		{ID: 1, Domain: "site.example.org", URL: "https://site.example.org/", Enabled: true},
+	}
+
+	r, err := New(Options{
+		Store:         store,
+		AdapterClient: adapter.NewClient(nil),
+		AdapterURL: func(c db.Contender) string {
+			if c.Slug == "clearcote" {
+				return fastSrv.URL
+			}
+			return slowSrv.URL
+		},
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Phase 1: fast contender finishes and persists its version, while slow
+	// contender is interrupted by a simulated process restart.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.ExecuteRun(ctx1, runID)
+	}()
+
+	<-slowStarted
+	// Cancel immediately as soon as clearcote's attempt commits (NOT waiting for
+	// any post-loop work) to verify there is zero restart window between attempt
+	// commit and durable version persistence.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		committed := len(store.attempts) > 0
+		store.mu.Unlock()
+		if committed {
+			close(fastDone)
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-fastDone:
+	default:
+		t.Fatal("timed out waiting for fast contender attempt to commit")
+	}
+	cancel1()
+	close(releaseSlow)
+	if err := <-errCh; err == nil {
+		t.Fatal("expected phase 1 ExecuteRun to return cancellation error")
+	}
+
+	// Phase 2: resumed worker executes only the remaining slow contender.
+	// Clearcote executes zero attempts in phase 2, yet its rollup must still
+	// preserve installed_version="0.73.0".
+	phase.Store(2)
+	if err := r.ExecuteRun(context.Background(), runID); err != nil {
+		t.Fatalf("phase 2 ExecuteRun: %v", err)
+	}
+
+	gotVersions := make(map[string]string)
+	for _, rollup := range store.rollups[runID] {
+		if rollup.InstalledVersion != nil {
+			gotVersions[rollup.ContenderSlug] = *rollup.InstalledVersion
+		}
+	}
+	if gotVersions["clearcote"] != "0.73.0" {
+		t.Fatalf("clearcote rollup version = %q, want 0.73.0 (all=%+v)", gotVersions["clearcote"], gotVersions)
+	}
+	if gotVersions["scrapling"] != "0.5.3" {
+		t.Fatalf("scrapling rollup version = %q, want 0.5.3 (all=%+v)", gotVersions["scrapling"], gotVersions)
+	}
+}
+
+func TestRunnerStaleLeaseCannotRecordContenderVersionAndRetryPreservesStartedAt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": "0.99.9",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          80,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	store := newMemRunStore()
+	runID := "99999999-9999-9999-9999-999999999999"
+	origStartedAt := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	retryNow := time.Date(2026, 6, 1, 10, 5, 0, 0, time.UTC)
+	targetURL := "https://site.example.org/"
+	host := "site.example.org"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "live",
+		Status:         "running",
+		TargetURL:      &targetURL,
+		NormalizedHost: &host,
+		StartedAt:      &origStartedAt,
+	}
+	store.contenders = []db.Contender{
+		{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true, LiveTestEnabled: true},
+	}
+	// Simulate another worker currently holding the active claim token.
+	store.activeClaimJobID = 42
+	store.activeClaimToken = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+	hub := NewEventHub()
+	evCh, unsub := hub.Subscribe(runID)
+	defer unsub()
+
+	r, err := New(Options{
+		Store:           store,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		Events:          hub,
+		RunnerMode:      "mock",
+		Now:             func() time.Time { return retryNow },
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Execute with a stale claim token: must fail with ErrJobLeaseLost without
+	// persisting the stale version or committing the attempt, AND the emitted
+	// running SSE event must preserve the original run StartedAt.
+	staleCtx := WithJobClaim(context.Background(), JobClaim{
+		JobID:      42,
+		ClaimToken: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+	})
+	err = r.ExecuteRun(staleCtx, runID)
+	if !errors.Is(err, db.ErrJobLeaseLost) {
+		t.Fatalf("ExecuteRun with stale claim err = %v, want ErrJobLeaseLost", err)
+	}
+	if versions, _ := store.ListRunInstalledVersions(context.Background(), runID); len(versions) != 0 {
+		t.Fatalf("stale worker persisted versions = %+v, want empty", versions)
+	}
+	if len(store.attempts) != 0 {
+		t.Fatalf("stale worker committed %d attempts, want 0", len(store.attempts))
+	}
+
+	select {
+	case ev := <-evCh:
+		if ev.Type != EventTypeStatus || ev.Status == nil || ev.Status.StartedAt == nil {
+			t.Fatalf("first SSE event = %+v, want status event with StartedAt", ev)
+		}
+		if !ev.Status.StartedAt.Equal(origStartedAt) {
+			t.Fatalf("SSE status started_at = %v, want preserved %v", ev.Status.StartedAt, origStartedAt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for status SSE event")
+	}
+}
+
+func TestRunnerAtomicAttemptAndVersionCommitRollsBackBothOnError(t *testing.T) {
+	var toolVer atomic.Value
+	toolVer.Store("1.0.0")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "ok",
+				"tool_version": toolVer.Load().(string),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(adapter.ScrapeResponse{
+			HTTPStatus:        200,
+			FinalURL:          "https://site.example.org/",
+			Title:             "Real Page",
+			VisibleTextSample: strings.Repeat("Product details and content. ", 20),
+			BodyBytes:         2048,
+			TimingMS:          80,
+			MemoryScope:       "container_cgroup",
+		})
+	}))
+	defer srv.Close()
+
+	// Case 1: Version write failure prevents attempt commit (no version-less attempt).
+	store1 := newMemRunStore()
+	runID1 := "aaaaaaaa-1111-1111-1111-111111111111"
+	store1.runs[runID1] = &db.Run{ID: runID1, RunType: "daily", Status: "queued", JudgeMode: "none"}
+	store1.contenders = []db.Contender{{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true}}
+	store1.targets = []db.Target{{ID: 1, Domain: "site.example.org", URL: "https://site.example.org/", Enabled: true}}
+	store1.failVersionWriteErr = errors.New("simulated version write error")
+
+	r1, err := New(Options{
+		Store:           store1,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	if err := r1.ExecuteRun(context.Background(), runID1); err == nil {
+		t.Fatal("expected ExecuteRun to fail when atomic version write fails")
+	}
+	if len(store1.attempts) != 0 {
+		t.Fatalf("attempts committed despite version write failure = %d, want 0", len(store1.attempts))
+	}
+
+	// Case 2: Attempt write failure rolls back version so retry after adapter
+	// upgrade records the upgraded version instead of reusing an orphaned one.
+	store2 := newMemRunStore()
+	runID2 := "bbbbbbbb-2222-2222-2222-222222222222"
+	store2.runs[runID2] = &db.Run{ID: runID2, RunType: "daily", Status: "queued", JudgeMode: "none"}
+	store2.contenders = []db.Contender{{Slug: "playwright", DisplayName: "Playwright", Kind: "browser", Enabled: true}}
+	store2.targets = []db.Target{{ID: 1, Domain: "site.example.org", URL: "https://site.example.org/", Enabled: true}}
+	store2.failInsertAfter = 0 // set below using a custom trigger
+	store2.failVersionWriteErr = errors.New("simulated attempt tx rollback")
+
+	r2, err := New(Options{
+		Store:           store2,
+		AdapterClient:   adapter.NewClient(nil),
+		AdapterURL:      func(db.Contender) string { return srv.URL },
+		LiveEgressProxy: &stubLiveEgressProxy{},
+		VerdictEngine:   verdict.NewEngine(nil),
+		RunnerMode:      "mock",
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	if err := r2.ExecuteRun(context.Background(), runID2); err == nil {
+		t.Fatal("expected first attempt tx to fail")
+	}
+	if versions, _ := store2.ListRunInstalledVersions(context.Background(), runID2); len(versions) != 0 {
+		t.Fatalf("rolled-back attempt left orphaned versions = %+v, want empty", versions)
+	}
+
+	// Now adapter upgrades to 2.0.0 and retry succeeds -> rollup must record 2.0.0.
+	toolVer.Store("2.0.0")
+	store2.failVersionWriteErr = nil
+	if err := r2.ExecuteRun(context.Background(), runID2); err != nil {
+		t.Fatalf("retry ExecuteRun: %v", err)
+	}
+	if len(store2.rollups[runID2]) != 1 || store2.rollups[runID2][0].InstalledVersion == nil || *store2.rollups[runID2][0].InstalledVersion != "2.0.0" {
+		t.Fatalf("rollup version after upgrade retry = %+v, want 2.0.0", store2.rollups[runID2])
 	}
 }
 
