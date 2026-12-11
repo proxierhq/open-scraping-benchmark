@@ -438,23 +438,30 @@ def _strip_urls(text: str) -> str:
     out: list[str] = []
     n = len(text)
     i = 0
-    lower = text.lower()
     while i < n:
-        if lower.startswith("http://", i) or lower.startswith("https://", i):
+        if text[i : i + 7].lower() == "http://" or text[i : i + 8].lower() == "https://":
             quoted = i > 0 and text[i - 1] == '"'
             if quoted:
                 j = i
                 closed_at = -1
+                seen_space = False
                 while j < n:
                     ch = text[j]
                     if ch in ("\n", "\r", "<", ">"):
                         break
+                    if ch.isspace():
+                        seen_space = True
+                        j += 1
+                        continue
                     if ch == "\\" and j + 1 < n and text[j + 1] not in ("\n", "\r"):
                         j += 2
                         continue
                     if ch == '"':
-                        if j + 1 >= n or text[j + 1].isspace() or text[j + 1] in (",", ":", "}", "]", ")"):
+                        if j + 1 >= n or text[j + 1].isspace() or text[j + 1] in (",", ":", ".", ";", "}", "]", ")"):
                             closed_at = j
+                            break
+                        if seen_space:
+                            # Unclosed URL quote followed by a separate quoted diagnostic token.
                             break
                     j += 1
                 if closed_at != -1:
@@ -1553,8 +1560,11 @@ def _reap_pending_procs() -> None:
             try:
                 if proc.poll() is None:
                     remaining.append(proc)
-            except Exception:
+            except ChildProcessError:
                 pass
+            except Exception:
+                if getattr(proc, "returncode", None) is None:
+                    remaining.append(proc)
         _UNREAPED_PROCS[:] = remaining
 
 

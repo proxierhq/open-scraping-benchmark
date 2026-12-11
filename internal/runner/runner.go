@@ -1095,6 +1095,18 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 				"status",
 				"status:",
 				"status=",
+				"httpstatus",
+				"httpstatus:",
+				"httpstatus=",
+				"http_status",
+				"http_status:",
+				"http_status=",
+				"status_code",
+				"status_code:",
+				"status_code=",
+				"statuscode",
+				"statuscode:",
+				"statuscode=",
 				"code",
 				"code:",
 				"http",
@@ -1120,7 +1132,10 @@ func isExplicitHTTP403ProxyDenial(s string) bool {
 				}
 			}
 			if parenWrapped {
-				for _, p := range []string{"failed", "denied", "rejected", "blocked"} {
+				if end+1 < len(s) && s[end+1] == ':' {
+					return true
+				}
+				for _, p := range []string{"failed", "denied", "rejected", "blocked", "resolution", "proxy", "tunnel", "connect"} {
 					if strings.HasSuffix(prefix, p) {
 						prevIdx := len(prefix) - len(p) - 1
 						if prevIdx < 0 || !isIdentOrHostChar(prefix[prevIdx]) {
@@ -1161,10 +1176,16 @@ func extractDiagnosticMessage(raw string) string {
 			if quoted {
 				j := i
 				closedAt := -1
+				seenSpace := false
 				for j < len(lower) {
 					r, size := utf8.DecodeRuneInString(lower[j:])
 					if r == '\n' || r == '\r' || r == '<' || r == '>' {
 						break
+					}
+					if unicode.IsSpace(r) {
+						seenSpace = true
+						j += size
+						continue
 					}
 					if r == '\\' && j+size < len(lower) {
 						nextR, nextSize := utf8.DecodeRuneInString(lower[j+size:])
@@ -1179,8 +1200,12 @@ func extractDiagnosticMessage(raw string) string {
 							break
 						}
 						next, _ := utf8.DecodeRuneInString(lower[j+size:])
-						if unicode.IsSpace(next) || next == ',' || next == ':' || next == '}' || next == ']' || next == ')' {
+						if unicode.IsSpace(next) || next == ',' || next == ':' || next == '.' || next == ';' || next == '}' || next == ']' || next == ')' {
 							closedAt = j
+							break
+						}
+						if seenSpace {
+							// Unclosed URL quote followed by a separate quoted diagnostic token.
 							break
 						}
 					}

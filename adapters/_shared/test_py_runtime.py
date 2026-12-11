@@ -3033,6 +3033,29 @@ if __name__ == "__main__":
             ),
             "network_error",
         )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('DNS resolution failed for "https://docs.example.com/?q=why geoip resolution failed".')
+            ),
+            "network_error",
+        )
+        self.assertEqual(
+            classify_error_kind(
+                RuntimeError('Error: "https://example.com/ failed: "ERR_TUNNEL_CONNECTION_FAILED"')
+            ),
+            "proxy_error",
+        )
+        # Unicode characters that expand in length under str.lower() (like U+0130 'İ')
+        # must never cause _strip_urls to desynchronize or hang.
+        from _shared.py_runtime import _detect_chrome_proxy_error_code
+
+        self.assertEqual(
+            _detect_chrome_proxy_error_code(
+                "chrome-error://chromewebdata/",
+                "İ" * 8 + " http://x ERR_TUNNEL_CONNECTION_FAILED",
+            ),
+            "ERR_TUNNEL_CONNECTION_FAILED",
+        )
         # Ordinary page navigation timeouts must remain timeout, even when the call-log URL
         # contains an error code string like /ERR_TUNNEL_CONNECTION_FAILED.
         self.assertEqual(
@@ -4060,12 +4083,16 @@ if __name__ == "__main__":
                 self.returncode: int | None = None
                 self.poll_count = 0
                 self.ready_to_reap = False
+                self.raise_on_next_poll = False
 
             def wait(self, timeout: float | None = None) -> int:
                 raise subprocess.TimeoutExpired(cmd=["python3"], timeout=timeout or 0.05)
 
             def poll(self) -> int | None:
                 self.poll_count += 1
+                if self.raise_on_next_poll:
+                    self.raise_on_next_poll = False
+                    raise InterruptedError("interrupted waitpid")
                 if self.ready_to_reap:
                     self.returncode = -signal.SIGKILL
                 return self.returncode
@@ -4083,6 +4110,12 @@ if __name__ == "__main__":
                 hard_stop=time.monotonic() + 0.1,
             )
 
+        self.assertIn(proc, py_runtime._UNREAPED_PROCS)
+        self.assertIsNone(proc.returncode)
+
+        # A transient poll() failure must retain ownership so the next pass still reaps it.
+        proc.raise_on_next_poll = True
+        py_runtime._reap_pending_procs()
         self.assertIn(proc, py_runtime._UNREAPED_PROCS)
         self.assertIsNone(proc.returncode)
 
