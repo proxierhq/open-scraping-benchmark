@@ -1333,20 +1333,45 @@ func TestClassifyTier1AuditHardeningWallsAndSafeNegatives(t *testing.T) {
 	})
 
 	t.Run("short editorial article with person or robot title still passes", func(t *testing.T) {
-		body := "Accessible sign-up flows should avoid brittle visual puzzles that lock out screen-reader users. " +
+		baseBody := "Accessible sign-up flows should avoid brittle visual puzzles that lock out screen-reader users. " +
 			"Are you a person or a robot? This short guide summarizes practical form labels, keyboard focus order, " +
 			"and clear error messaging so everyday visitors can finish forms without unnecessary friction or confusion."
-		got := ClassifyTier1(Input{
-			TargetURL:         "https://blog.example.org/accessible-forms",
-			FinalURL:          "https://blog.example.org/accessible-forms",
-			HTTPStatus:        200,
-			Title:             "Are You a Person or a Robot? A Guide to Accessible Forms",
-			ContentType:       "text/html",
-			BodyBytes:         4800,
-			VisibleTextSample: body,
-		})
-		if got.Outcome != Tier1Pass {
-			t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+		cases := []struct {
+			name string
+			url  string
+			body string
+		}{
+			{
+				name: "ordinary path",
+				url:  "https://blog.example.org/accessible-forms",
+				body: baseBody,
+			},
+			{
+				name: "captcha-prefixed editorial slug",
+				url:  "https://blog.example.org/captcha-accessibility",
+				body: baseBody,
+			},
+			{
+				name: "prose mentioning human verification",
+				url:  "https://blog.example.org/accessible-forms",
+				body: baseBody + " These practices make human verification more accessible.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ClassifyTier1(Input{
+					TargetURL:         tc.url,
+					FinalURL:          tc.url,
+					HTTPStatus:        200,
+					Title:             "Are You a Person or a Robot? A Guide to Accessible Forms",
+					ContentType:       "text/html",
+					BodyBytes:         4800,
+					VisibleTextSample: tc.body,
+				})
+				if got.Outcome != Tier1Pass {
+					t.Fatalf("got (%q, %q), want pass", got.Outcome, got.Reason)
+				}
+			})
 		}
 	})
 

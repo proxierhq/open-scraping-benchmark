@@ -3145,6 +3145,7 @@ if __name__ == "__main__":
                 "params": {
                     "type": "Document",
                     "frameId": "main-1",
+                    "loaderId": "loader-1",
                     "response": {
                         "status": 200,
                         "url": "https://dest.example.net/",
@@ -3154,46 +3155,169 @@ if __name__ == "__main__":
             }
         )
         self.assertEqual(sess.main_status, 200)
+        # Same-document history.pushState changes the URL while keeping loader-1.
+        sess._handle_event(
+            {
+                "method": "Page.navigatedWithinDocument",
+                "params": {"frameId": "main-1", "url": "https://dest.example.net/pushed"},
+            }
+        )
         sess._handle_event(
             {
                 "method": "Page.frameNavigated",
-                "params": {"frame": {"id": "main-1", "url": "chrome-error://chromewebdata/"}},
+                "params": {
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-err",
+                        "url": "chrome-error://chromewebdata/",
+                    }
+                },
             }
         )
         self.assertEqual(sess.final_url, "chrome-error://chromewebdata/")
         self.assertEqual(sess.main_status, 0)
         nav_seq_after_error = sess.nav_seq
-        # A subsequent main-frame commit (for example BackForwardCacheRestore) must clear the
-        # stale chrome-error:// URL and restore the cached HTTP status/headers so an ordinary
-        # document mentioning a proxy error code cannot be paired with chrome-error://.
+        # BackForwardCacheRestore after chrome-error:// restores loader-1 metadata even when
+        # the URL changed via history.pushState before leaving the page.
         sess._handle_event(
             {
                 "method": "Page.frameNavigated",
                 "params": {
                     "type": "BackForwardCacheRestore",
-                    "frame": {"id": "main-1", "url": "https://dest.example.net/"},
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-1",
+                        "url": "https://dest.example.net/pushed-step-2",
+                    },
                 },
             }
         )
-        self.assertEqual(sess.final_url, "https://dest.example.net/")
+        self.assertEqual(sess.final_url, "https://dest.example.net/pushed-step-2")
         self.assertEqual(sess.main_status, 200)
         self.assertEqual(sess.main_headers.get("content-type"), "text/html; charset=utf-8")
         self.assertGreater(sess.nav_seq, nav_seq_after_error)
 
-        # Also verify a fresh non-cached Page.frameNavigated clears a stale chrome-error:// URL.
+        # BackForwardCacheRestore after a 403 challenge page must restore loader-1's 200
+        # metadata and NEVER inherit the 403 status or headers.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-403",
+                    "response": {
+                        "status": 403,
+                        "url": "https://dest.example.net/challenge",
+                        "headers": {"cf-mitigated": "challenge"},
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.main_status, 403)
         sess._handle_event(
             {
                 "method": "Page.frameNavigated",
-                "params": {"frame": {"id": "main-1", "url": "chrome-error://chromewebdata/"}},
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-1",
+                        "url": "https://dest.example.net/pushed-step-3",
+                    },
+                },
+            }
+        )
+        self.assertEqual(sess.final_url, "https://dest.example.net/pushed-step-3")
+        self.assertEqual(sess.main_status, 200)
+        self.assertNotIn("cf-mitigated", sess.main_headers)
+
+        # Unseen loaderId on BackForwardCacheRestore must clear prior 403 metadata rather than
+        # inheriting it.
+        sess._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-403-b",
+                    "response": {
+                        "status": 403,
+                        "url": "https://dest.example.net/challenge-2",
+                        "headers": {"cf-mitigated": "challenge"},
+                    },
+                },
             }
         )
         sess._handle_event(
             {
                 "method": "Page.frameNavigated",
-                "params": {"frame": {"id": "main-1", "url": "https://docs.example.com/err"}},
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-unseen",
+                        "url": "https://docs.example.com/restored",
+                    },
+                },
             }
         )
-        self.assertEqual(sess.final_url, "https://docs.example.com/err")
+        self.assertEqual(sess.final_url, "https://docs.example.com/restored")
+        self.assertEqual(sess.main_status, 0)
+        self.assertEqual(sess.main_headers, {})
+
+        # Verify Obscura CDP session mirrors loader-keyed BackForwardCacheRestore handling.
+        from obscura.app import _ObscuraCDPSession
+
+        obs = _ObscuraCDPSession(_DummyWS())
+        obs._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-1",
+                    "requestId": "loader-1",
+                    "response": {
+                        "status": 200,
+                        "url": "https://dest.example.net/",
+                        "headers": {"content-type": "text/html"},
+                    },
+                },
+            }
+        )
+        obs._handle_event(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": "main-1",
+                    "loaderId": "loader-403",
+                    "requestId": "loader-403",
+                    "response": {
+                        "status": 403,
+                        "url": "https://dest.example.net/challenge",
+                        "headers": {"cf-mitigated": "challenge"},
+                    },
+                },
+            }
+        )
+        obs._handle_event(
+            {
+                "method": "Page.frameNavigated",
+                "params": {
+                    "type": "BackForwardCacheRestore",
+                    "frame": {
+                        "id": "main-1",
+                        "loaderId": "loader-1",
+                        "url": "https://dest.example.net/pushed-url",
+                    },
+                },
+            }
+        )
+        self.assertEqual(obs.final_url, "https://dest.example.net/pushed-url")
+        self.assertEqual(obs.main_status, 200)
+        self.assertNotIn("cf-mitigated", obs.main_headers)
 
         req = ScrapeRequest(url="https://dest.example.net/page", timeout_ms=5000)
         neterror_html = (

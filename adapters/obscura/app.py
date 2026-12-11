@@ -466,7 +466,9 @@ class _ObscuraCDPSession:
         self.main_headers: dict[str, Any] = {}
         self.final_url: str = ""
         self.nav_seq: int = 0
-        self._doc_responses: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._main_response_loader_id: str = ""
+        self._doc_responses_by_loader: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._doc_responses_by_url: dict[str, tuple[int, dict[str, Any]]] = {}
         self.load_fired: bool = False
         self.network_idle_fired: bool = False
         self.loading_failed_error: str = ""
@@ -502,10 +504,14 @@ class _ObscuraCDPSession:
                     self.main_status = status
                     raw_h = resp.get("headers")
                     self.main_headers = dict(raw_h) if isinstance(raw_h, dict) else {}
+                    resp_loader_id = loader_id.strip()
+                    self._main_response_loader_id = resp_loader_id
                     resp_url = str(resp.get("url") or "").strip()
                     if resp_url:
                         self.final_url = resp_url
-                        self._doc_responses[resp_url] = (status, dict(self.main_headers))
+                        self._doc_responses_by_url[resp_url] = (status, dict(self.main_headers))
+                    if resp_loader_id:
+                        self._doc_responses_by_loader[resp_loader_id] = (status, dict(self.main_headers))
                     self.nav_seq += 1
         elif method == "Network.loadingFailed":
             res_type = str(params.get("type") or "").lower()
@@ -520,25 +526,50 @@ class _ObscuraCDPSession:
             if not frame.get("parentId"):
                 if frame.get("id"):
                     self.main_frame_id = str(frame["id"])
-                lid = str(frame.get("loaderId") or "")
+                lid = str(frame.get("loaderId") or "").strip()
                 if lid and not lid.startswith("loader-blank-"):
                     self.main_loader_id = lid
                 nav_url = str(frame.get("url") or "").strip()
+                nav_type = str(params.get("type") or "")
                 was_chrome_error = self.final_url.lower().startswith("chrome-error://")
                 if nav_url.lower().startswith("chrome-error://"):
                     self.final_url = nav_url
                     self.main_status = 0
                     self.main_headers = {}
+                    self._main_response_loader_id = lid
                     self.nav_seq += 1
                 elif nav_url and (nav_url != "about:blank" or was_chrome_error):
                     changed = nav_url != self.final_url
                     self.final_url = nav_url
-                    if str(params.get("type") or "") == "BackForwardCacheRestore" or was_chrome_error:
-                        cached = self._doc_responses.get(nav_url)
+                    is_bfcache = nav_type == "BackForwardCacheRestore"
+                    loader_changed = bool(
+                        lid
+                        and self._main_response_loader_id
+                        and lid != self._main_response_loader_id
+                    )
+                    if is_bfcache or was_chrome_error or loader_changed:
+                        cached = self._doc_responses_by_loader.get(lid) if lid else None
+                        if cached is None and not lid:
+                            cached = self._doc_responses_by_url.get(nav_url)
                         if cached is not None:
                             self.main_status, cached_headers = cached
                             self.main_headers = dict(cached_headers)
-                    if changed or was_chrome_error:
+                            self._main_response_loader_id = lid
+                        elif is_bfcache or loader_changed:
+                            self.main_status = 0
+                            self.main_headers = {}
+                            self._main_response_loader_id = lid
+                    if changed or was_chrome_error or is_bfcache:
+                        self.nav_seq += 1
+        elif method == "Page.navigatedWithinDocument":
+            frame_id = str(params.get("frameId") or "")
+            if not self.main_frame_id or not frame_id or frame_id == self.main_frame_id:
+                nav_url = str(params.get("url") or "").strip()
+                if nav_url and nav_url != "about:blank" and not nav_url.lower().startswith("chrome-error://"):
+                    if nav_url != self.final_url:
+                        self.final_url = nav_url
+                        if self.main_status > 0:
+                            self._doc_responses_by_url[nav_url] = (self.main_status, dict(self.main_headers))
                         self.nav_seq += 1
         elif method == "Page.loadEventFired":
             self.load_fired = True
